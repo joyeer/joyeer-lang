@@ -1,8 +1,8 @@
 # 0038: Scope of the toolchain native-memory boundary
 
-- Status: proposed; no new native representation or compiler behavior
-- Plan: [0002](../plan/0002-c-interop.md#native-memory-implemented-boundary-and-remaining-design)
-- Existing contract: [§19.4.3–4](../../specs/19-c-interop.md#1943-restricted-buffer-imports),
+- Status: accepted (2026-11-29); no new native representation or compiler behavior
+- Spec: [§19.10 Scoped native memory](../../specs/19-c-interop.md#1910-scoped-native-memory),
+  [§19.4.3–4](../../specs/19-c-interop.md#1943-restricted-buffer-imports),
   [§19.6](../../specs/19-c-interop.md#196-ownership-errors-and-control-flow)
 
 ## Context
@@ -12,26 +12,40 @@ ownership. Existing authorized buffer forms and small wrappers cover most
 uses without exposing an address type or transferring foreign storage into a
 Joyeer container.
 
-## Proposal
+## Decision
 
-| Need | First boundary |
+Keep the existing buffer ABI and explicit wrappers. They use ordinary access
+effects and keep allocator and lifetime choices visible at the boundary, with
+no new allocation or abstraction in the compiler. A generic region or pointer
+type would also have to specify escape, aliasing, initialization, and
+representation rules. The current use cases do not require one.
+
+| Need | Supported boundary |
 |---|---|
-| Writable bytes and partial writes | Pass an initialized `[UInt8]` exclusively with `pointer:` and a separate length no larger than its count. A wrapper checks native status and returned count before publishing that prefix. No uninitialized tail is exposed. |
-| Scoped address and length | Borrowed buffer adapters already provide a pointer and a count for the duration of a call. Do not add a storable pointer, a generic region layout, or automatic lowering with another parameter order. Use an explicit scalar length and a bare byte pointer or an adapter for a native prototype that differs. |
-| Nullable pointers | An empty buffer may map to a null data pointer. It does not generally represent optional storage. Where a native API distinguishes absent from empty, use an explicit adapter with a presence flag; do not lower `Optional` as a C pointer. |
-| Native result ownership | Return into an initialized runtime-owned buffer or copy the completed result into one. Keep foreign allocator ownership on the native side; the adapter releases its allocation exactly once, including error paths. Arbitrary owned pointer results remain out of scope. |
-| Native resource handles | Wrap tokens behind private fields in a noncopyable owner. Publish an owner only after successful creation, invalidate it on consuming close, and release at most once. `System` file and process owners provide the existing pattern. |
-| C strings | Select encoding explicitly, reject interior NUL before calling a terminating-string API, and append one NUL to a new byte buffer. Borrow the resulting bytes for the call only, unless a separately reviewed native owner makes a copy or owns a stable buffer. |
-| Callbacks and foreign threads | No change to the already specified runtime intrinsics and runtime-created thread entry. Public callbacks, retention of managed buffers, and foreign-thread entry require their own contracts and are not implied by this proposal. |
+| Writable bytes and partial writes | Pass initialized `[UInt8]` exclusively with `pointer:`. Bound the native write extent in bytes by `count`, even for fixed-size or code-unit-sized writes. Publish only a prefix established to be valid; the array is not resized. |
+| Scoped address and length | Use the existing pointer-and-count ABI, or bare pointers with explicit length arguments matching the native prototype. No storable region or automatic argument reordering. |
+| Raw addresses and nullable pointers | No new pointer representation; existing `Int` addresses stay runtime-only. Empty buffers do not encode absence. Use a shim or an existing runtime address carrier for an explicit null; never lower `Optional` to a C pointer. |
+| Native result ownership | Use managed outputs or copy out. At native ownership transfer, arrange one release with the matching deallocator, even on error. Never install foreign storage in a managed handle or add owned pointer results. |
+| Native resource handles | Expose ownership only through a noncopyable wrapper. A consuming close takes over cleanup and reports failure without retrying a possibly recycled token. |
+| C strings | Select encoding and termination explicitly; reuse already suitable storage or build it. A Joyeer borrow lasts only for the call. Retaining APIs need separately owned native storage. |
+| Callbacks and cross-thread access | Keep only the existing runtime exceptions. No typed C callbacks, managed-buffer retention, cross-thread borrow, or general entry from foreign threads. |
 
-Keep the distinction between an authorized wrapper's obligations and a
-compiler-enforced lifetime. In particular, the compiler cannot verify that
-a C function matches the declared ABI, uses the declared extent, or does
-not retain the address. The proposal does not legitimize disguised address
-arithmetic in ordinary code or untrusted native modules.
+Use exact scalar widths or C shims, not target-selected C type aliases
+([§19.4.1](../../specs/19-c-interop.md#1941-target-c-data-models)). Native
+link metadata belongs to the build: CMake supplies bootstrap link inputs;
+fern follows [decision 0033](0033-native-library-names.md).
+Aggregates by value, unions, bit-fields, variadic calls, `long double`,
+and public FFI are outside this boundary. Any such extension needs a separate
+design; none is a prerequisite for the scoped wrappers.
 
-## Evidence and open work
+## Consequences
+
+Source access is checked, but the compiler cannot verify that a C definition
+matches its declared ABI, honors the extent, or does not retain an address.
+The wrapper owns those obligations; this is not a compiler-enforced lifetime
+or an expansion of native authorization.
 
 `JoyeerCInterop.Buffers*`, `JoyeerCInterop.Pointers*`, and the `System` owned
-resource tests exercise current wrapper patterns. Native x86-64 acceptance
-evidence and formal adoption of this boundary remain tracked in plan 0002.
+resource tests exercise current wrapper patterns. See the
+[native validation record](../impl/c-interop.md#native-validation-evidence)
+for platform results; they do not prove safety of arbitrary native code.

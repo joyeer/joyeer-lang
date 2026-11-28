@@ -73,7 +73,6 @@ iteration, a progress log, and deletion once every item is done. Start from the
 | Plan | Topic |
 |---|---|
 | [0001](plan/0001-package-manager.md) | Package manager: native and release gates, cache publication and cleanup, remote packages |
-| [0002](plan/0002-c-interop.md) | C interoperation: x86-64 ABI evidence and scoped native-memory contracts |
 
 ## Decisions
 
@@ -120,7 +119,7 @@ in the spec.
 | [0035](decisions/0035-fern-compiler-discovery.md) | Fern compiler precedence and macOS native Debug without `dsymutil` (pending macOS acceptance) |
 | [0036](decisions/0036-fern-remote-package-locking.md) | Remote package identity, integrity, locking, and offline/frozen modes (proposed) |
 | [0037](decisions/0037-fern-cache-publication.md) | Cache input identity, generation publication, and anchored cleanup (proposed) |
-| [0038](decisions/0038-scoped-native-memory.md) | Scoped native byte extents, explicit adapters, and resource ownership (proposed) |
+| [0038](decisions/0038-scoped-native-memory.md) | Scoped native byte extents, explicit adapters, and resource ownership |
 
 ## Conventions
 

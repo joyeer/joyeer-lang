@@ -36,7 +36,7 @@ showed that most of that is avoidable.
    - Strings are built from bytes by binding the runtime's existing
      `joyeer_string_clone_abi` with an `initializing String` output.
 3. **Raw addresses and a general unsafe layer.** Most flexible; contradicts
-   [§19.10](../../specs/19-c-interop.md#1910-deferred-memory-and-abi-extensions)
+   [§19.10](../../specs/19-c-interop.md#1910-scoped-native-memory)
    and the project's review-by-humans goal.
 
 ## Decision

@@ -3,7 +3,8 @@
 > **Status:** authorized scalar imports/exports implement every representation
 > in [§19.4](../../specs/19-c-interop.md#194-c-scalar-representations).
 > Imports also support the restricted buffer ABI below. Platform acceptance
-> is recorded separately below. General native addresses/output pointers, C aggregates,
+> is recorded separately below. See [§19.10](../../specs/19-c-interop.md#1910-scoped-native-memory)
+> for the explicit wrapper contracts. General native addresses/output pointers, C aggregates,
 > callbacks, variadic calls, and public user FFI remain unsupported.
 
 ## 1. Current scalar boundary
@@ -311,22 +312,38 @@ establish acceptance on other platforms or a complete implementation of §19.
 
 ### Native validation evidence
 
-Both Debug and Release passed the following native scalar and buffer gates
-with LLVM/LLD 22.1.8. Each count is for one configuration.
+The native scalar and buffer gates ran in both Debug and Release with
+LLVM/LLD 22.1.8. Each count is for one configuration.
 
-| Target | Build inputs | Unfiltered CTest | `c-interop` cases included |
+| Target | Build inputs | Unfiltered CTest | C interop evidence |
 |---|---|---:|---:|
+| Windows x64 | `5d75dad`, MSVC | 2200/2200 | [Named cases](#x86-64-scalar-and-buffer-coverage) |
+| Linux x86-64 | `5d75dad`, GCC 15, Ubuntu 26.04 (WSL2) | 2175/2175 | [Named cases](#x86-64-scalar-and-buffer-coverage) |
 | Windows ARM64 | `a362c88`, MSVC 14.52.37025 | 2260/2260 | 158/158 |
 | Linux AArch64 | `a362c88`, GCC 15.2, glibc 2.43, Ubuntu 26.04.1 (WSL2) | 2235/2235 | 158/158 |
 | macOS ARM64 | `5c21924e`, macOS 26.5 SDK and deployment target | 2230/2230 | 158/158 |
 
-The ARM64 Windows and Linux runs on 2026-11-28 included the C callers and
-callees, both static/shared providers, target-derived C types, mixed register
-and stack arguments, and signature/target rejection. The historical Windows
-x64 record below covered the initial `Int`/`Void` slice. Other full
-[x86-64 results](../decisions/0031-equatable.md#platform-validation) do not
-enumerate the scalar ABI cases; the per-target case evidence remains open in
-[plan 0002](../plan/0002-c-interop.md#platform-acceptance).
+The Windows ARM64 and Linux AArch64 runs on 2026-11-28 included the C callers
+and callees, both static/shared providers, target-derived C types, mixed
+register and stack arguments, and signature/target rejection.
+
+#### x86-64 scalar and buffer coverage
+
+The [native x86-64 runs at `5d75dad`](https://github.com/joyeer/joyeer-lang/commit/3588002e8fe844232f872c546df262295e68d1b2)
+used unfiltered `scripts/validate.py`: Windows passed 2200/2200 CTests and
+Linux passed 2175/2175, plus 7/7 `fern test` targets in each configuration.
+The report lists no skipped CTests; the Windows reruns it lists are outside
+the cases below. This is coverage verified from the original reports and the
+test registrations at the tested revision, not a new run or a historical
+count of the complete `c-interop` label.
+
+| Cases in each configuration | Coverage |
+|---|---|
+| `JoyeerCInterop.StaticDebug`, `StaticOptimized`, `SharedDebug`, `SharedOptimized` | [Both provider types](https://github.com/joyeer/joyeer-lang/blob/5d75dadece5e904aec2b2338117d59156487d3b4/tests/c-interop/CMakeLists.txt) link C callers and callees at `-O0 -gfull` and `-O2 -g0`. The [scalar assertions](https://github.com/joyeer/joyeer-lang/blob/5d75dadece5e904aec2b2338117d59156487d3b4/tests/c-interop/scalar-caller.c) cover every integer width, `Int`/`UInt`, `_Bool`, fixed-prototype floats, signed zero, extrema, infinities, NaNs, and mixed register and stack arguments. The C prototypes exercise Windows LLP64 and `BOOL` versus `_Bool`, Linux LP64, and each target's plain `char`, `size_t`, and `ptrdiff_t`. |
+| `JoyeerCInterop.BuffersDebug`, `BuffersOptimized`, `PointersDebug`, `PointersOptimized` | Borrowed and initializing buffers, writable and empty bare byte buffers, and allocation balance. |
+| `JoyeerCInterop.TargetArchitectureDebug`, `TargetArchitectureOptimized` | Assert the compiler's target architecture is x86-64 in both optimization profiles. |
+| `CInteropTest.EmitsEveryScalarWithTargetCArgumentAndResultConventions`, `RejectsUnsupportedNativeTypesAndAccessEffects`, `VerifierRejectsUnsupportedNativeSignatures` | Target-specific narrow argument/result extension and explicit rejection of unsupported signatures in the type checker and IR verifier. |
+| `ModuleServiceTest.RejectsANonHostTargetUnlessValidating` | Native executable, LLVM IR, and runtime object output reject a non-host target; source validation alone remains available. |
 
 #### macOS ARM64
 
@@ -354,7 +371,7 @@ for Homebrew package dependency limits. The earlier 817-pass/one-skip Debug
 result covered only the initial `Int`/`Void` slice and is not the current
 acceptance boundary.
 
-#### Windows x64
+#### Windows x64: initial `Int`/`Void` slice
 
 On native Windows x64 on 2026-10-19, with Windows 11 Enterprise build 26300,
 MSVC 19.51.36260 (toolset 14.51.36231), Windows SDK 10.0.28000.0,
