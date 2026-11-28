@@ -178,6 +178,10 @@ static int compile(int argc, HostChar** argv) {
         FILE* artifact = hostOpen(output, HOST_TEXT("wb"));
         if (!artifact) return failure("cannot create empty artifact");
         if (fclose(artifact) != 0) return failure("cannot close empty artifact");
+#ifndef _WIN32
+        // Test the executable-format error, not the permission check.
+        if (chmod(output, 0700) != 0) return failure("cannot make empty artifact executable");
+#endif
         return 0;
     }
     if (strcmp(action, "artifact-copy") == 0) return copyArtifact(argv[0], output, 1);
@@ -193,6 +197,15 @@ int hostMain(int argc, HostChar** argv) {
     if (argc == 4 && hostCompare(argv[1], HOST_TEXT("claim-run")) == 0)
         return claimRun(argv[2], argv[3]);
     if (argc != 3) return failure("action requires a path");
+    if (hostCompare(argv[1], HOST_TEXT("binary")) == 0) {
+        const unsigned char bytes[] = {'a', 0, 'b', 'c'};
+        FILE* file = hostOpen(argv[2], HOST_TEXT("wb"));
+        if (file == NULL) return failure("cannot open binary fixture");
+        const size_t written = fwrite(bytes, 1, sizeof(bytes), file);
+        const int closed = fclose(file);
+        if (written != sizeof(bytes) || closed != 0) return failure("cannot write binary fixture");
+        return 0;
+    }
 #ifdef _WIN32
     if (hostCompare(argv[1], HOST_TEXT("block-subdirectories")) == 0)
         return allowSubdirectories(argv[2], 0);

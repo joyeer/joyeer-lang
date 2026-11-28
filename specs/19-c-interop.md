@@ -284,6 +284,7 @@ function values (§5.6.1).
 | `joyeer_intrinsic_load_u8` / `_u16` / `_u32` / `_u64` | `(address: Int) -> UInt8` / `UInt16` / `UInt32` / `UInt64` | Little-endian load of that width |
 | `joyeer_intrinsic_store_u8` / `_u16` / `_u32` / `_u64` | `(address: Int, value: UInt8` / `UInt16` / `UInt32` / `UInt64`) `-> Void` | Little-endian store of that width |
 | `joyeer_intrinsic_atomic_add` | `(address: Int, delta: Int) -> Int` | Sequentially consistent add; returns the previous value |
+| `joyeer_intrinsic_atomic_add_relaxed` | `(address: Int, delta: Int) -> Int` | Atomically adds modulo 2^64 and returns the previous value of the word. System scope, with no acquire, release, or sequentially consistent ordering |
 | `joyeer_intrinsic_atomic_load` | `(address: Int) -> Int` | Sequentially consistent load of an 8-byte word |
 | `joyeer_intrinsic_atomic_exchange` | `(address: Int, value: Int) -> Int` | Sequentially consistent exchange; stores `value` and returns the previous value |
 | `joyeer_intrinsic_atomic_cmpxchg` | `(address: Int, expected: Int, desired: Int) -> Int` | Sequentially consistent compare-and-swap: stores `desired` if the word equals `expected`; returns the value found (so it succeeded when that equals `expected`) |
@@ -307,9 +308,12 @@ The generic layout intrinsics (`joyeer_intrinsic_size_of`, `_align_of`,
 `_move_in`, `_move_out`, `_destroy_at`, `_stack_slot`, `_needs_destroy`, `_callback_address`) are a separate family: they are not
 `@c_extern` imports and need no declaration (§20.12.5).
 
-Loads and stores need no alignment. The atomic add requires an 8-byte-aligned
-location. The operations assume a little-endian target; the supported targets
-are. An address from `address_of` is meaningful only while the array it came
+Non-atomic loads and stores need no alignment. The atomic operations require
+initialized, live, 8-byte-aligned storage, writable for operations that
+modify it. The relaxed add must not race plain or overlapping mixed-width
+accesses. Neither atomic add checks for signed overflow (§5.2).
+The operations assume a little-endian target; the supported targets are.
+An address from `address_of` is meaningful only while the array it came
 from is alive and unmodified in size, and the language does not track that.
 Nothing checks that an address points at memory the program may access: these
 operations can read and write anywhere, so a unit that uses them takes on the
@@ -317,15 +321,11 @@ obligations of C. They exist so that the runtime itself can be written in
 Joyeer ([decision 0005](../docs/decisions/0005-runtime-unsafe-memory.md)); they add
 no pointer type, no address arithmetic beyond `Int`, and no dereference syntax.
 
-#### 19.4.6 Runtime capabilities still proposed ⏳
+#### 19.4.6 Runtime bulk memory and system calls
 
-One operation the runtime plan ([runtime plan](../docs/plan/0008-runtime-in-joyeer.md)) may
-want has **no decision** yet and is rejected by the compiler: for a runtime that
-does not depend on the C library, a Linux system-call intrinsic. It would follow
-the rules of §19.4.5: a reserved symbol, an exact signature, and authorized units
-only. Byte comparison (`memcmp`) is deliberately not an intrinsic: LLVM has no
-inline form of it, so a runtime unit imports the C library's `memcmp` with
-`@c_extern` until it can compare words itself.
+The bulk-memory and Linux syscall intrinsics are listed in §19.4.5. Byte
+comparison (`memcmp`) is not an intrinsic: LLVM has no inline form of it,
+so a runtime unit that needs it uses a target-provided native binding.
 
 #### 19.4.7 Core units, `Never` results, data symbols and the program entry point
 
@@ -438,6 +438,10 @@ and any required archive extraction or dynamic-export policy. Neither
 annotation locates a library, compiles C, imports a header, or adds a native
 dependency to a module manifest.
 
+Toolchains may accept a concrete library artifact or a logical library name
+and search directories. Such inputs are build configuration, not part of a
+Joyeer native declaration; they do not grant native-binding authorization.
+
 The selected provider may be static or dynamically linked without changing
 the declaration. Library selection and runtime search/deployment policy
 belong to the build target. Explicit runtime loading and symbol lookup
@@ -514,7 +518,7 @@ bare byte pointers), output parameters, and owned native result storage need a s
 source representation and lifetime/initialization contract before they can
 appear in these signatures.
 
-The [memory-boundary proposal](../docs/plan/0002-c-interop.md#32-native-memory-design-needed-no-accepted-syntax)
+The [memory-boundary proposal](../docs/plan/0002-c-interop.md#native-memory-implemented-boundary-and-remaining-design)
 tracks those decisions separately, including whether a mechanism remains
 runtime-only. It is not an implicit approval of `Optional` pointer layouts,
 C-compatible ordinary structs, callbacks, variadic calls, or a general

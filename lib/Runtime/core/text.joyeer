@@ -23,6 +23,20 @@ private func store8(address: Int, value: UInt8): Void
 @c_extern(symbol: "joyeer_intrinsic_memcpy")
 private func copyBytes(destination: Int, source: Int, count: Int): Void
 
+@platform(windows)
+@c_extern(symbol: "joyeer_intrinsic_target_architecture")
+private func targetArchitecture(): Int
+
+@platform(windows)
+private func prefersPairedCopies(): Bool {
+    return targetArchitecture() == 2
+}
+
+@platform(linux, macos)
+private func prefersPairedCopies(): Bool {
+    return false
+}
+
 private let countOffset: Int = 8
 
 func stringBlockSize(count: Int): Int {
@@ -72,7 +86,40 @@ public func stringConcat(output: Int, leftData: Int, leftCount: Int, rightData: 
     }
     let count = leftCount + rightCount
     let data = allocate(size: stringBlockSize(count: count))
-    if leftCount != 0 { copyBytes(destination: data, source: leftData, count: leftCount) }
-    if rightCount != 0 { copyBytes(destination: data + leftCount, source: rightData, count: rightCount) }
+    if prefersPairedCopies() && leftCount >= 256 && rightCount >= 256 &&
+        leftCount <= 4096 && rightCount <= 4096 {
+        copyTwoRanges(leftData: leftData, leftCount: leftCount, rightData: rightData, rightCount: rightCount,
+            leftOutput: data, rightOutput: data + leftCount)
+    } else {
+        if leftCount != 0 { copyBytes(destination: data, source: leftData, count: leftCount) }
+        if rightCount != 0 { copyBytes(destination: data + leftCount, source: rightData, count: rightCount) }
+    }
     assign(output: output, data: data, count: count)
+}
+
+// Interleave full chunks so the processor can overlap the two independent
+// copies on Windows ARM64; the bulk copy is faster on Linux AArch64.
+private func copyTwoRanges(leftData: Int, leftCount: Int, rightData: Int, rightCount: Int,
+    leftOutput: Int, rightOutput: Int): Void {
+    let left = leftCount as UInt64
+    let right = rightCount as UInt64
+    let leftStart = leftData &as UInt64
+    let rightStart = rightData &as UInt64
+    let leftDestination = leftOutput &as UInt64
+    let rightDestination = rightOutput &as UInt64
+    let both = (if left < right { left } else { right }) & ~63
+    var offset: UInt64 = 0
+    while offset < both {
+        copyBytes(destination: (leftDestination + offset) &as Int, source: (leftStart + offset) &as Int, count: 64)
+        copyBytes(destination: (rightDestination + offset) &as Int, source: (rightStart + offset) &as Int, count: 64)
+        offset = offset + 64
+    }
+    if both != left {
+        copyBytes(destination: (leftDestination + both) &as Int, source: (leftStart + both) &as Int,
+            count: (left - both) as Int)
+    }
+    if both != right {
+        copyBytes(destination: (rightDestination + both) &as Int, source: (rightStart + both) &as Int,
+            count: (right - both) as Int)
+    }
 }

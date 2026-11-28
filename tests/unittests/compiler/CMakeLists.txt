@@ -38,7 +38,7 @@ target_compile_definitions(CompilerParserTests PRIVATE
 )
 
 joyeer_discover_tests(CompilerParserTests
-        PROPERTIES LABELS parser
+        PROPERTIES LABELS parser TIMEOUT 30
 )
 
 add_executable(CompilerNameResolutionTests
@@ -239,10 +239,6 @@ if(JOYEER_CLANG_EXECUTABLE)
     find_program(JOYEER_LLVM_PDBUTIL_EXECUTABLE
             NAMES llvm-pdbutil llvm-pdbutil.exe
             HINTS "${JOYEER_LLVM_BIN_DIR}"
-    )
-    find_program(JOYEER_DSYMUTIL_EXECUTABLE
-            NAMES dsymutil
-            HINTS "${JOYEER_LLVM_BIN_DIR}" /usr/bin
     )
     target_link_libraries(LLVMFixtureGenerator
             JoyeerCompilerCore
@@ -768,94 +764,97 @@ if(JOYEER_CLANG_EXECUTABLE)
     set_tests_properties(E2EExecutableTrailingReturn PROPERTIES
             LABELS "e2e;llvm-backend;runtime;semantic-analysis"
     )
+endif()
 
-    function(joyeer_add_entry_case name fixture expected_output expected_exit)
-        add_test(NAME ${name}
-                COMMAND ${CMAKE_COMMAND}
-                        -DJOYEER_EXECUTABLE=$<TARGET_FILE:joyeer>
-                        -DINPUT_FILE=${JOYEER_TESTS_DIR}/e2e/${fixture}.joyeer
-                        -DOUTPUT_FILE=${CMAKE_CURRENT_BINARY_DIR}/${name}${CMAKE_EXECUTABLE_SUFFIX}
-                        "-DEXPECTED_OUTPUT=${expected_output}"
-                        -DEXPECTED_EXIT_CODE=${expected_exit}
-                        ${ARGN}
-                        -P ${JOYEER_SOURCE_DIR}/scripts/cmake/verifyNativeExecutable.cmake
-        )
-        set_tests_properties(${name} PROPERTIES
-                LABELS "e2e;llvm-backend;runtime;entry"
-                TIMEOUT 60)
-    endfunction()
-
-    joyeer_add_entry_case(E2EEntryNoArguments entry_arguments "0\n" 0)
-    joyeer_add_entry_case(E2EEntryEmptyAndWhitespace entry_arguments
-            "2\n0\n\n5\n a b \n" 73
-            "-DPROGRAM_ARGUMENT_1=" "-DPROGRAM_ARGUMENT_2=a b"
-            -DPROGRAM_ARGUMENT_2_SURROUND_SPACES=ON)
-    string(ASCII 195 169 entry_accent)
-    joyeer_add_entry_case(E2EEntryUnicodeArgument entry_arguments
-            "2\n0\n\n3\nh${entry_accent}\n" 73
-            "-DPROGRAM_ARGUMENT_1=" "-DPROGRAM_ARGUMENT_2=h${entry_accent}")
-    joyeer_add_entry_case(E2EEntryUnoptimizedArguments entry_arguments
-            "2\n0\n\n3\na b\n" 73
-            "-DPROGRAM_ARGUMENT_1=" "-DPROGRAM_ARGUMENT_2=a b"
-            -DCOMPILER_ARGS=-O0)
-    # Quotes and backslashes survive the trip through the command line (the rules of the C
-    # runtime and CommandLineToArgvW, which the Windows entry point implements itself).
-    joyeer_add_entry_case(E2EEntryQuotesAndBackslashes entry_arguments
-            "2\n8\nsay \"hi\"\n7\nC:\\dir\\\n" 73
-            "-DPROGRAM_ARGUMENT_1=say \"hi\"" "-DPROGRAM_ARGUMENT_2=C:\\dir\\")
-    joyeer_add_entry_case(E2EEntryLegacyIgnoresArguments hello
-            "42\nnative\n8\n42\n" 0
-            "-DPROGRAM_ARGUMENT_1=" "-DPROGRAM_ARGUMENT_2=ignored")
-    if(UNIX)
-        joyeer_add_entry_case(E2EEntryPosixRawBytes entry_argument_bytes
-                "1\n1\n255\n" 0
-                -DPROGRAM_ARGUMENT_1_NON_UTF8=ON)
-    endif()
-    joyeer_add_entry_case(E2EEntryExitZero entry_exit_status "cleanup\n" 0)
-    joyeer_add_entry_case(E2EEntryExitOne entry_exit_status "cleanup\n" 1
-            -DPROGRAM_ARGUMENT_1=one)
-    joyeer_add_entry_case(E2EEntryExitMaximum entry_exit_status "cleanup\n" 255
-            -DPROGRAM_ARGUMENT_1=max)
-    joyeer_add_entry_case(E2EEntryExitNegative entry_exit_status "cleanup\n" 1
-            -DPROGRAM_ARGUMENT_1=negative
-            "-DEXPECTED_ERROR_PATTERN=entry returned exit code -1 outside 0")
-    joyeer_add_entry_case(E2EEntryExitOverflow entry_exit_status "cleanup\n" 1
-            -DPROGRAM_ARGUMENT_1=overflow
-            "-DEXPECTED_ERROR_PATTERN=entry returned exit code 256 outside 0")
-
-    add_test(NAME E2EEntryRejectsInvalidSignature
+# These fixtures use Joyeer's embedded linker, not the optional Clang oracle.
+function(joyeer_add_entry_case name fixture expected_output expected_exit)
+    add_test(NAME ${name}
             COMMAND ${CMAKE_COMMAND}
                     -DJOYEER_EXECUTABLE=$<TARGET_FILE:joyeer>
-                    -DINPUT_FILE=${JOYEER_TESTS_DIR}/e2e/err/invalid_entry_signature.joyeer
-                    "-DEXTRA_ARGS=-o;${CMAKE_CURRENT_BINARY_DIR}/invalid-entry${CMAKE_EXECUTABLE_SUFFIX}"
-                    -DEXPECTED_PATTERN=llvm.invalid-entry-point
-                    -P ${JOYEER_SOURCE_DIR}/scripts/cmake/expectCompilerFailure.cmake
+                    -DINPUT_FILE=${JOYEER_TESTS_DIR}/e2e/${fixture}.joyeer
+                    -DOUTPUT_FILE=${CMAKE_CURRENT_BINARY_DIR}/${name}${CMAKE_EXECUTABLE_SUFFIX}
+                    "-DEXPECTED_OUTPUT=${expected_output}"
+                    -DEXPECTED_EXIT_CODE=${expected_exit}
+                    ${ARGN}
+                    -P ${JOYEER_SOURCE_DIR}/scripts/cmake/verifyNativeExecutable.cmake
     )
-    set_tests_properties(E2EEntryRejectsInvalidSignature PROPERTIES
-            LABELS "e2e;llvm-backend;entry;diagnostics")
+    set_tests_properties(${name} PROPERTIES
+            LABELS "e2e;llvm-backend;runtime;entry"
+            TIMEOUT 60)
+endfunction()
 
-    add_test(NAME E2EEntryRejectsDuplicate
-            COMMAND ${CMAKE_COMMAND}
-                    -DJOYEER_EXECUTABLE=$<TARGET_FILE:joyeer>
-                    -DINPUT_FILE=${JOYEER_TESTS_DIR}/e2e/err/duplicate_entry.joyeer
-                    "-DEXTRA_ARGS=-o;${CMAKE_CURRENT_BINARY_DIR}/duplicate-entry${CMAKE_EXECUTABLE_SUFFIX}"
-                    -DEXPECTED_PATTERN=name-resolution.duplicate-declaration
-                    -P ${JOYEER_SOURCE_DIR}/scripts/cmake/expectCompilerFailure.cmake
-    )
-    set_tests_properties(E2EEntryRejectsDuplicate PROPERTIES
-            LABELS "e2e;name-resolution;entry;diagnostics")
+joyeer_add_entry_case(E2EEntryNoArguments entry_arguments "0\n" 0)
+joyeer_add_entry_case(E2EEntryEmptyAndWhitespace entry_arguments
+        "2\n0\n\n5\n a b \n" 73
+        "-DPROGRAM_ARGUMENT_1=" "-DPROGRAM_ARGUMENT_2=a b"
+        -DPROGRAM_ARGUMENT_2_SURROUND_SPACES=ON)
+string(ASCII 195 169 entry_accent)
+joyeer_add_entry_case(E2EEntryUnicodeArgument entry_arguments
+        "2\n0\n\n3\nh${entry_accent}\n" 73
+        "-DPROGRAM_ARGUMENT_1=" "-DPROGRAM_ARGUMENT_2=h${entry_accent}")
+joyeer_add_entry_case(E2EEntryUnoptimizedArguments entry_arguments
+        "2\n0\n\n3\na b\n" 73
+        "-DPROGRAM_ARGUMENT_1=" "-DPROGRAM_ARGUMENT_2=a b"
+        -DCOMPILER_ARGS=-O0)
+# Quotes and backslashes survive the trip through the command line (the rules of the C
+# runtime and CommandLineToArgvW, which the Windows entry point implements itself).
+joyeer_add_entry_case(E2EEntryQuotesAndBackslashes entry_arguments
+        "2\n8\nsay \"hi\"\n7\nC:\\dir\\\n" 73
+        "-DPROGRAM_ARGUMENT_1=say \"hi\"" "-DPROGRAM_ARGUMENT_2=C:\\dir\\")
+joyeer_add_entry_case(E2EEntryLegacyIgnoresArguments hello
+        "42\nnative\n8\n42\n" 0
+        "-DPROGRAM_ARGUMENT_1=" "-DPROGRAM_ARGUMENT_2=ignored")
+if(UNIX)
+    joyeer_add_entry_case(E2EEntryPosixRawBytes entry_argument_bytes
+            "1\n1\n255\n" 0
+            -DPROGRAM_ARGUMENT_1_NON_UTF8=ON)
+endif()
+joyeer_add_entry_case(E2EEntryExitZero entry_exit_status "cleanup\n" 0)
+joyeer_add_entry_case(E2EEntryExitOne entry_exit_status "cleanup\n" 1
+        -DPROGRAM_ARGUMENT_1=one)
+joyeer_add_entry_case(E2EEntryExitMaximum entry_exit_status "cleanup\n" 255
+        -DPROGRAM_ARGUMENT_1=max)
+joyeer_add_entry_case(E2EEntryExitNegative entry_exit_status "cleanup\n" 1
+        -DPROGRAM_ARGUMENT_1=negative
+        "-DEXPECTED_ERROR_PATTERN=entry returned exit code -1 outside 0")
+joyeer_add_entry_case(E2EEntryExitOverflow entry_exit_status "cleanup\n" 1
+        -DPROGRAM_ARGUMENT_1=overflow
+        "-DEXPECTED_ERROR_PATTERN=entry returned exit code 256 outside 0")
 
-    add_test(NAME E2EEntryRejectsMissing
-            COMMAND ${CMAKE_COMMAND}
-                    -DJOYEER_EXECUTABLE=$<TARGET_FILE:joyeer>
-                    -DINPUT_FILE=${JOYEER_TESTS_DIR}/e2e/err/missing_entry.joyeer
-                    "-DEXTRA_ARGS=-o;${CMAKE_CURRENT_BINARY_DIR}/missing-entry${CMAKE_EXECUTABLE_SUFFIX}"
-                    -DEXPECTED_PATTERN=linker.missing-entry-point
-                    -P ${JOYEER_SOURCE_DIR}/scripts/cmake/expectCompilerFailure.cmake
-    )
-    set_tests_properties(E2EEntryRejectsMissing PROPERTIES
-            LABELS "e2e;llvm-backend;entry;diagnostics")
+add_test(NAME E2EEntryRejectsInvalidSignature
+        COMMAND ${CMAKE_COMMAND}
+                -DJOYEER_EXECUTABLE=$<TARGET_FILE:joyeer>
+                -DINPUT_FILE=${JOYEER_TESTS_DIR}/e2e/err/invalid_entry_signature.joyeer
+                "-DEXTRA_ARGS=-o;${CMAKE_CURRENT_BINARY_DIR}/invalid-entry${CMAKE_EXECUTABLE_SUFFIX}"
+                -DEXPECTED_PATTERN=llvm.invalid-entry-point
+                -P ${JOYEER_SOURCE_DIR}/scripts/cmake/expectCompilerFailure.cmake
+)
+set_tests_properties(E2EEntryRejectsInvalidSignature PROPERTIES
+        LABELS "e2e;llvm-backend;entry;diagnostics")
 
+add_test(NAME E2EEntryRejectsDuplicate
+        COMMAND ${CMAKE_COMMAND}
+                -DJOYEER_EXECUTABLE=$<TARGET_FILE:joyeer>
+                -DINPUT_FILE=${JOYEER_TESTS_DIR}/e2e/err/duplicate_entry.joyeer
+                "-DEXTRA_ARGS=-o;${CMAKE_CURRENT_BINARY_DIR}/duplicate-entry${CMAKE_EXECUTABLE_SUFFIX}"
+                -DEXPECTED_PATTERN=name-resolution.duplicate-declaration
+                -P ${JOYEER_SOURCE_DIR}/scripts/cmake/expectCompilerFailure.cmake
+)
+set_tests_properties(E2EEntryRejectsDuplicate PROPERTIES
+        LABELS "e2e;name-resolution;entry;diagnostics")
+
+add_test(NAME E2EEntryRejectsMissing
+        COMMAND ${CMAKE_COMMAND}
+                -DJOYEER_EXECUTABLE=$<TARGET_FILE:joyeer>
+                -DINPUT_FILE=${JOYEER_TESTS_DIR}/e2e/err/missing_entry.joyeer
+                "-DEXTRA_ARGS=-o;${CMAKE_CURRENT_BINARY_DIR}/missing-entry${CMAKE_EXECUTABLE_SUFFIX}"
+                -DEXPECTED_PATTERN=linker.missing-entry-point
+                -P ${JOYEER_SOURCE_DIR}/scripts/cmake/expectCompilerFailure.cmake
+)
+set_tests_properties(E2EEntryRejectsMissing PROPERTIES
+        LABELS "e2e;llvm-backend;entry;diagnostics")
+
+if(JOYEER_CLANG_EXECUTABLE)
     add_test(NAME E2EExecutableDeferredInitialization
             COMMAND ${CMAKE_COMMAND}
                     -DJOYEER_EXECUTABLE=$<TARGET_FILE:joyeer>
@@ -1049,7 +1048,7 @@ if(JOYEER_CLANG_EXECUTABLE)
                         -DJOYEER_EXECUTABLE=$<TARGET_FILE:joyeer>
                         -DINPUT_FILE=${JOYEER_TESTS_DIR}/e2e/deinit.joyeer
                         -DOUTPUT_FILE=${CMAKE_CURRENT_BINARY_DIR}/joyeer-native-deinit-gfull-O${level}${CMAKE_EXECUTABLE_SUFFIX}
-                        "-DCOMPILER_ARGS=-O${level};-gfull"
+                        "-DCOMPILER_ARGS=-O${level};${joyeer_test_native_debug}"
                         -DEXPECTED_OUTPUT=10\n2\n1\n20\n100\n3\n100\n4\n200\n200\n5\n6\n30\n40\n8\n7\n
                         -P ${JOYEER_SOURCE_DIR}/scripts/cmake/verifyNativeExecutable.cmake
         )
@@ -1375,7 +1374,7 @@ none
                     -DJOYEER_EXECUTABLE=$<TARGET_FILE:joyeer>
                     -DINPUT_FILE=${JOYEER_TESTS_DIR}/e2e/methods.joyeer
                     -DOUTPUT_FILE=${CMAKE_CURRENT_BINARY_DIR}/methods-debug${CMAKE_EXECUTABLE_SUFFIX}
-                    "-DCOMPILER_ARGS=-O0;-gfull"
+                    "-DCOMPILER_ARGS=-O0;${joyeer_test_native_debug}"
                     "-DEXPECTED_OUTPUT=${methods_output}"
                     -P ${JOYEER_SOURCE_DIR}/scripts/cmake/verifyNativeExecutable.cmake
     )
@@ -1395,7 +1394,7 @@ none
                     -DJOYEER_EXECUTABLE=$<TARGET_FILE:joyeer>
                     -DINPUT_FILE=${JOYEER_TESTS_DIR}/e2e/propagation.joyeer
                     -DOUTPUT_FILE=${CMAKE_CURRENT_BINARY_DIR}/propagation-debug${CMAKE_EXECUTABLE_SUFFIX}
-                    "-DCOMPILER_ARGS=-O0;-gfull"
+                    "-DCOMPILER_ARGS=-O0;${joyeer_test_native_debug}"
                     "-DEXPECTED_OUTPUT=${propagation_output}"
                     -P ${JOYEER_SOURCE_DIR}/scripts/cmake/verifyNativeExecutable.cmake
     )
@@ -1427,7 +1426,7 @@ none
                     -DJOYEER_EXECUTABLE=$<TARGET_FILE:joyeer>
                     -DINPUT_FILE=${JOYEER_TESTS_DIR}/e2e/control_flow_arithmetic.joyeer
                     -DOUTPUT_FILE=${CMAKE_CURRENT_BINARY_DIR}/control-flow-arithmetic-debug${CMAKE_EXECUTABLE_SUFFIX}
-                    "-DCOMPILER_ARGS=-O0;-gfull"
+                    "-DCOMPILER_ARGS=-O0;${joyeer_test_native_debug}"
                     "-DEXPECTED_OUTPUT=control flow arithmetic ok\n"
                     -P ${JOYEER_SOURCE_DIR}/scripts/cmake/verifyNativeExecutable.cmake
     )
@@ -1439,7 +1438,7 @@ none
                     -DJOYEER_EXECUTABLE=$<TARGET_FILE:joyeer>
                     -DINPUT_FILE=${JOYEER_TESTS_DIR}/e2e/dictionary_get.joyeer
                     -DOUTPUT_FILE=${CMAKE_CURRENT_BINARY_DIR}/dictionary-get-debug${CMAKE_EXECUTABLE_SUFFIX}
-                    "-DCOMPILER_ARGS=-O0;-gfull"
+                    "-DCOMPILER_ARGS=-O0;${joyeer_test_native_debug}"
                     "-DEXPECTED_OUTPUT=dictionary get ok\n"
                     -P ${JOYEER_SOURCE_DIR}/scripts/cmake/verifyNativeExecutable.cmake
     )
@@ -1454,7 +1453,7 @@ none
                         -DJOYEER_EXECUTABLE=$<TARGET_FILE:joyeer>
                         -DINPUT_FILE=${JOYEER_TESTS_DIR}/e2e/dict_debug_scopes.joyeer
                         -DOUTPUT_FILE=${CMAKE_CURRENT_BINARY_DIR}/dict-debug-scopes-O${level}${CMAKE_EXECUTABLE_SUFFIX}
-                        "-DCOMPILER_ARGS=-O${level};-gfull"
+                        "-DCOMPILER_ARGS=-O${level};${joyeer_test_native_debug}"
                         "-DEXPECTED_OUTPUT=6\nagain\n2\none\nchanged\nv\nnone\n29\n3\n"
                         -P ${JOYEER_SOURCE_DIR}/scripts/cmake/verifyNativeExecutable.cmake
         )
@@ -1462,9 +1461,9 @@ none
                 LABELS "e2e;llvm-backend;runtime;debug-info;optimization"
                 TIMEOUT 60)
     endforeach()
-    # The verification runs: a debug location corrupted after optimization (a test-build fault injection) fails the
-    # compile instead of reaching the object file. Only where the backend was built with its test hooks.
-    if(JOYEER_BACKEND_TEST_HOOKS)
+    # The executable fixture deliberately tests full native debug information.
+    # IR-only and non-debug configurations cannot exercise this injection.
+    if(JOYEER_BACKEND_TEST_HOOKS AND (NOT APPLE OR JOYEER_DSYMUTIL_EXECUTABLE))
         add_test(NAME E2EOptimizedDebugInfoIsVerified
                 COMMAND ${CMAKE_COMMAND}
                         -DJOYEER_EXECUTABLE=$<TARGET_FILE:joyeer>
@@ -1484,7 +1483,7 @@ none
                     -DJOYEER_EXECUTABLE=$<TARGET_FILE:joyeer>
                     -DINPUT_FILE=${JOYEER_TESTS_DIR}/e2e/unit_values.joyeer
                     -DOUTPUT_FILE=${CMAKE_CURRENT_BINARY_DIR}/unit-values-debug${CMAKE_EXECUTABLE_SUFFIX}
-                    "-DCOMPILER_ARGS=-O0;-gfull"
+                    "-DCOMPILER_ARGS=-O0;${joyeer_test_native_debug}"
                     "-DEXPECTED_OUTPUT=${unit_values_output}"
                     -P ${JOYEER_SOURCE_DIR}/scripts/cmake/verifyNativeExecutable.cmake
     )
@@ -1790,7 +1789,7 @@ abcdabcd
                     -DJOYEER_EXECUTABLE=$<TARGET_FILE:joyeer>
                     -DINPUT_FILE=${JOYEER_TESTS_DIR}/e2e/typed_array_access.joyeer
                     -DOUTPUT_FILE=${CMAKE_CURRENT_BINARY_DIR}/joyeer-checked-debug${CMAKE_EXECUTABLE_SUFFIX}
-                    "-DCOMPILER_ARGS=-O3;-gfull"
+                    "-DCOMPILER_ARGS=-O3;${joyeer_test_native_debug}"
                     "-DEXPECTED_OUTPUT=${typed_array_output}"
                     -P ${JOYEER_SOURCE_DIR}/scripts/cmake/verifyNativeExecutable.cmake
     )
@@ -1947,12 +1946,17 @@ abcdabcd
         if(fixture IN_LIST joyeer_equivalence_excluded)
             continue()
         endif()
+        set(equivalence_args)
+        if(fixture STREQUAL "stdin_lines")
+            list(APPEND equivalence_args "-DPROGRAM_STDIN_FILE=${JOYEER_TESTS_DIR}/e2e/stdin_lines_input.txt")
+        endif()
         add_test(NAME E2EOptimizationEquivalence_${fixture}
                 COMMAND ${CMAKE_COMMAND}
                         -DJOYEER_EXECUTABLE=$<TARGET_FILE:joyeer>
                         -DINPUT_FILE=${fixture_path}
                         -DOUTPUT_PREFIX=${CMAKE_CURRENT_BINARY_DIR}/equivalence-${fixture}
                         -DCMAKE_EXECUTABLE_SUFFIX=${CMAKE_EXECUTABLE_SUFFIX}
+                        ${equivalence_args}
                         -P ${JOYEER_SOURCE_DIR}/scripts/cmake/verifyOptimizationEquivalence.cmake
         )
         set_tests_properties(E2EOptimizationEquivalence_${fixture} PROPERTIES
@@ -1974,6 +1978,49 @@ endfunction()
 
 add_joyeer_rejected_regression(ParserGenericsRejectsMissingConstraint parser
         generic_constraint parser.expected-type)
+function(add_joyeer_deferred_regression fixture stage diagnostic)
+    add_joyeer_rejected_regression("DiagnosticsRejectsDeferred.${fixture}" "${stage}"
+            "deferred_${fixture}" "${diagnostic}")
+endfunction()
+
+add_joyeer_deferred_regression(coalescing parser "lexer[.]unsupported-syntax.*'[?][?]'")
+add_joyeer_deferred_regression(optional_chaining parser "lexer[.]unsupported-syntax.*'[?][.]'")
+add_joyeer_deferred_regression(interpolation parser "lexer[.]invalid-string-escape")
+add_joyeer_deferred_regression(parameter_default parser "parser[.]missing-comma.*function parameters")
+add_joyeer_deferred_regression(import_alias parser "parser[.]same-line-items")
+add_joyeer_deferred_regression(import_wildcard parser "parser[.]expected-token.*module name component")
+add_joyeer_deferred_regression(import_reexport parser "parser[.]expected-declaration.*'import'")
+add_joyeer_deferred_regression(init parser "lexer[.]unsupported-syntax.*'init'")
+add_joyeer_deferred_regression(enum_deinit parser "parser[.]invalid-deinit.*not in an enum")
+add_joyeer_deferred_regression(inout_iteration parser "parser[.]unsupported-syntax.*inout iteration")
+add_joyeer_deferred_regression(labeled_loop parser "parser[.]same-line-items")
+add_joyeer_deferred_regression(protocol_refinement parser "parser[.]expected-block.*protocol body")
+add_joyeer_deferred_regression(conditional_conformance parser "lexer[.]unsupported-syntax.*'where'")
+add_joyeer_deferred_regression(explicit_type_arguments parser "parser[.]chained-comparison")
+add_joyeer_deferred_regression(record_literal parser "parser[.]same-line-items")
+add_joyeer_deferred_regression(wrapping_arithmetic parser "parser[.]expected-expression.*after '&'")
+add_joyeer_deferred_regression(logical_compound_assignment parser "lexer[.]unsupported-syntax.*'&&='")
+add_joyeer_deferred_regression(trailing_closure parser "parser[.]same-line-items")
+add_joyeer_deferred_regression(match_guard parser "lexer[.]unsupported-syntax.*'where'")
+add_joyeer_deferred_regression(range_pattern parser "parser[.]expected-token.*after the match pattern")
+add_joyeer_deferred_regression(alternative_pattern parser "parser[.]expected-token.*after the match pattern")
+add_joyeer_deferred_regression(cast_pattern parser "parser[.]expected-token.*after the match pattern, found 'as'")
+add_joyeer_deferred_regression(contract_clauses parser "parser[.]expected-block.*'requires'")
+add_joyeer_deferred_regression(tuple_binding parser "parser[.]expected-token.*expected a binding name")
+add_joyeer_deferred_regression(tuple_expression parser "parser[.]expected-token.*to close the parenthesized expression")
+add_joyeer_deferred_regression(tuple_pattern parser "parser[.]expected-pattern.*expected a match pattern")
+add_joyeer_deferred_regression(existential parser "parser[.]missing-comma.*between function parameters")
+add_joyeer_deferred_regression(top_level_expression parser "parser[.]expected-declaration.*top-level declaration")
+add_joyeer_deferred_regression(extension_field parser "parser[.]unsupported-syntax.*only methods")
+add_joyeer_deferred_regression(implicit_self name-resolution "name-resolution[.]undefined-name.*'count'")
+add_joyeer_deferred_regression(builtin_extension name-resolution "name-resolution[.]invalid-extension-target")
+add_joyeer_deferred_regression(foreign_extension name-resolution "name-resolution[.]invalid-extension-target.*same module")
+add_joyeer_deferred_regression(integer_to_float_cast type-checking "type-checking[.]invalid-operator-operands.*'as'.*'Double'")
+
+foreach(annotation IN ITEMS spec property)
+    add_joyeer_rejected_regression(TypeRejectsDeferredAnnotation_${annotation} type-checking
+            deferred_contract_annotations "type-checking[.]invalid-annotation[]]: unknown annotation '@${annotation}'")
+endforeach()
 add_joyeer_rejected_regression(NameResolutionGenericsRejectsEscapedParameter name-resolution
         generic_scope name-resolution.undefined-type)
 add_joyeer_rejected_regression(TypeGenericsRejectsUnboundedCopy type-checking

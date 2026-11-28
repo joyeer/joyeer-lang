@@ -22,7 +22,7 @@ The first draft of this decision chose a ticket lock over the atomic add, one st
 
 | State | Where | Written by | Verdict |
 |---|---|---|---|
-| leak counter | slot 0 | every alloc and free | atomic add (sequentially consistent); unchanged |
+| leak counter | slot 0 | every alloc and free | sequentially consistent atomic add; Windows ARM64 uses relaxed add and a sequentially consistent snapshot load |
 | allocator state: bump pointer, region end, free-list heads, lazy first region | slot 1 | `allocate`, `reallocate`, `release` | **allocator lock** (slot 12) |
 | large-block mappings | the OS | `take`, `give` | lock-free: each is its own mapping |
 | output state block (mapped on first use), stdout buffer, terminal flag | slot 2 | `print`, `putBytes`, flush | **output lock** (slot 13) |
@@ -127,8 +127,22 @@ before `execve`; rejecting `runProcess` while tasks exist at compile time (0013 
 
 ### The counter
 
-The leak counter is a sequentially consistent atomic add (§19.4.5); `docs/impl/runtime.md`, which
-said "relaxed", is corrected.
+The Windows ARM64 R0 follow-up changes only slot 0's updates on that target
+from sequentially consistent to relaxed atomic adds (§19.4.5).
+Every successful allocation increments
+once, every non-null free decrements once and checks the previous value for
+underflow, and a live reallocation is count-neutral. Each valid free has a
+matching increment ordered before it by the same thread or by a synchronized
+ownership handoff. The word's modification order preserves those edges;
+the underflow check is accounting, not address or ownership validation.
+
+On that target the existing sequentially consistent atomic load reads the
+balance without writing it; elsewhere the sequentially consistent add-zero
+is unchanged. During concurrent activity the result is a snapshot, not a way
+to publish data or wait for another thread; the final leak check follows
+cleanup and any necessary joins. Do not mix plain and atomic accesses to
+slot 0. Locks, thread count, panic synchronization, and all other atomics
+keep their existing ordering.
 
 ## What changed from the draft
 

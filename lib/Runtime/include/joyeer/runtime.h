@@ -53,7 +53,7 @@ JOYEER_NORETURN void joyeer_panic_bytes(const uint8_t* data, int64_t count);
 void* joyeer_alloc(size_t size);
 void* joyeer_realloc(void* address, size_t oldSize, size_t newSize);
 void joyeer_free(void* address, size_t size);
-// Blocks allocated and not yet freed.
+// Snapshot of blocks allocated and not yet freed; does not synchronize their contents.
 int64_t joyeer_runtime_active_allocations(void);
 
 // The process's standard streams, written in Joyeer straight over the operating system

@@ -30,6 +30,7 @@ enum class Operation {
     store32,
     store64,
     atomicAdd,
+    atomicAddRelaxed,
     atomicLoad,
     atomicExchange,
     atomicCompareExchange,
@@ -62,7 +63,7 @@ struct Descriptor {
 
 using typing::TypeKind;
 
-inline constexpr std::array<Descriptor, 28> table {{
+inline constexpr std::array<Descriptor, 29> table {{
     { "joyeer_intrinsic_address_of", Operation::addressOf, TypeKind::integer,
       { TypeKind::structure, TypeKind::error }, 1, true },
     { "joyeer_intrinsic_load_u8", Operation::load8, TypeKind::uint8,
@@ -82,6 +83,8 @@ inline constexpr std::array<Descriptor, 28> table {{
     { "joyeer_intrinsic_store_u64", Operation::store64, TypeKind::voidType,
       { TypeKind::integer, TypeKind::uint64 }, 2, false },
     { "joyeer_intrinsic_atomic_add", Operation::atomicAdd, TypeKind::integer,
+      { TypeKind::integer, TypeKind::integer }, 2, false },
+    { "joyeer_intrinsic_atomic_add_relaxed", Operation::atomicAddRelaxed, TypeKind::integer,
       { TypeKind::integer, TypeKind::integer }, 2, false },
     // The other sequentially consistent atomics (spec §19.4.5) a runtime lock needs: a load, an
     // exchange that returns the previous value, and a compare-and-swap that returns the value it

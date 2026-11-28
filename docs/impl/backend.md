@@ -339,8 +339,13 @@ sysroot is the compiler executable's directory unless `--sysroot <dir>`
 overrides it. Standard modules are loaded only when imported, may import each
 other, and bring their native archives into the link only then. `--print-sysroot`
 prints the root, and `--no-stdlib` disables the lookup. A supplied module with a
-standard module's name takes precedence over the toolchain's copy. See
-[toolchain library resolution](../plan/0006-toolchain-libraries.md).
+standard module's name takes precedence over the toolchain's copy. The index's
+compiler version, target and configuration must match the running compiler
+(`toolchain.library-mismatch`). Standard-module native library paths must be
+relative without parent traversal (`toolchain.library-invalid`). The runtime
+archive stays relative to the compiler executable even with `--sysroot`.
+Neither lookup searches environment variables or `PATH`. See
+[toolchain library staging and validation](../building.md#toolchain-library-layout).
 
 CLI source paths resolve against the process working directory, including
 dependency paths, not against the first source file or another module.
@@ -436,7 +441,12 @@ enable line tables in the host format; `-gfull` adds lexical scopes, source
 variables, and physical type metadata. `-gdwarf` selects DWARF 4, and
 `-gcodeview` selects CodeView on Windows. Format selection and enable/disable
 options compose in command-line order; for example `-gdwarf -g0 -g` produces
-DWARF line tables. Debug and optimization are orthogonal: `-O0` marks the
+DWARF line tables. `-gauto` is `-gfull` except for macOS executable output:
+if the selected compiler has no configured `dsymutil` path or that file
+is missing, it emits a native executable without debug information. A
+later explicit debug option cancels the fallback, and a configured tool
+that fails still causes a build error. LLVM IR and object output do not
+need `dsymutil`. Debug and optimization are orthogonal: `-O0` marks the
 compile unit unoptimized, while `-O1`…`-O3` carry optimized debug flags without
 changing the emitted pre-optimization instructions.
 
@@ -516,11 +526,10 @@ calling-convention, and initialization contract.
 
 ## 4. Runtime boundary
 
-The C11 [runtime](runtime.md) owns process startup, checked
-arithmetic and bounds helpers, value storage, collections, printing and
-allocation-balance checking. It is a static archive linked into generated
-programs, not a dependency on LLVM/LLD. The
-[runtime plan](../plan/0008-runtime-in-joyeer.md) replaces it with Joyeer.
+The [runtime](runtime.md) owns process startup, value storage, collections,
+printing, panics, and allocation-balance checking. The build-tree compiler
+emits the Joyeer objects for the static archive linked into generated
+programs. The archive has no LLVM/LLD dependency.
 
 The emitter calls the runtime only for `print`, the byte conversions, string,
 array and dictionary operations, ownership helpers, panics and the program
@@ -618,8 +627,9 @@ they do not assert that native linking is Unicode-complete.
 The Clang executable is an optional test tool, not a product linker. The
 independent textual-IR oracle and many native-executable regression tests are
 registered only when `JOYEER_CLANG_EXECUTABLE` is found at configuration time.
-Check the configure message and discovered tests before treating a label run
-as the full native acceptance suite.
+`E2EEntry*` is an exception: those fixtures use the embedded linker and
+register without the Clang driver. Check the configure message and
+discovered tests before treating a label run as the full native acceptance suite.
 
 When available, those tests use Clang to independently validate textual IR
 and the host's `joyeer-backend` shared library to compile and link native
@@ -643,6 +653,8 @@ Optimization tests verify the default and all accepted CLI levels, then
 compile at `-O2` and prove checked integer overflow and array bounds still
 terminate with their runtime diagnostics. Runtime traps and ownership-heavy
 end-to-end tests are detailed in [runtime validation](runtime.md#limits-and-validation).
+`E2EOptimizationEquivalence_*` also compares stdout, stderr, and exit status
+of self-contained native fixtures at `-O0` through `-O3`.
 
 ---
 

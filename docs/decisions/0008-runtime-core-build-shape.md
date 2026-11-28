@@ -1,14 +1,15 @@
 # 0008: How the Joyeer runtime core is built and linked
 
-- Status: accepted and implemented (decided and built 2026-11-07). Verified on
-  Windows x64 Debug and Release; Linux and macOS have not built it.
+- Status: accepted and implemented (decided and built 2026-11-07). See the
+  [runtime migration validation](../impl/runtime.md#runtime-migration-validation)
+  for platform evidence.
 - Spec: none. This is a build contract; the language rules it relies on are
   [§19.4.5](../../specs/19-c-interop.md#1945-compiler-intrinsics).
 
 ## Context
 
-[The runtime plan](../plan/0008-runtime-in-joyeer.md) moves the runtime from C into
-Joyeer one function at a time. Stage 1 needs the first Joyeer objects inside
+The runtime migration moved the runtime from C into Joyeer one function at
+a time. Stage 1 needed the first Joyeer objects inside
 `JoyeerRuntime` beside the C ones, without a second runtime archive, without
 making the compiler wait for the runtime, and without letting a function have two
 providers.
@@ -70,6 +71,6 @@ providers.
   ordinary binding; the bulk-memory intrinsics (plan stage 3.2) replace it.
 - **Performance.** At `-O2` on Windows x64 the Joyeer equality and ordering match
   the C baseline within run-to-run noise (1 KiB: 34.2 ns before and after).
-- **Not verified:** Linux and macOS builds, ELF archive grouping and Windows
-  whole-archive linking of the object beyond the existing test executables. Those
-  are part of platform acceptance (plan stage 9).
+- The final archive contains only Joyeer-emitted members; the
+  [runtime implementation notes](../impl/runtime.md) describe their layout
+  and the acceptance evidence.

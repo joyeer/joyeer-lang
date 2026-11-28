@@ -20,12 +20,23 @@
 #include <string>
 
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #include <fcntl.h>
 #include <io.h>
 #else
 #include <csignal>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
+#endif
+#if defined(__linux__)
+#include <sys/resource.h>
 #endif
 
 namespace {
@@ -800,9 +811,8 @@ TEST(RuntimeTest, DeepClonesAndRecursivelyDestroysDictionaryEntries) {
 }
 
 // Black-box coverage of the exported ABI. These tests name only functions that
-// runtime.h declares (through the helpers above), so they hold for any provider
-// of the runtime: the C implementation today, Joyeer objects later (see
-// docs/plan/0008-runtime-in-joyeer.md).
+// runtime.h declares (through the helpers above), so they hold for any
+// compatible runtime provider.
 
 std::string capturedStdout(void (*produce)()) {
     std::fflush(stdout);
@@ -1028,6 +1038,93 @@ TEST(RuntimeBlackBoxTest, ComparesStringsForEqualityByLengthAndContent) {
     EXPECT_EQ(joyeer_runtime_active_allocations(), 0);
 }
 
+TEST(RuntimeBlackBoxTest, StringComparisonCoversBothEndsOfAnUnalignedShortPrefix) {
+    alignas(8) std::array<uint8_t, 24> left {};
+    alignas(8) std::array<uint8_t, 24> right {};
+    const auto* lhs = left.data() + 1;
+    const auto* rhs = right.data() + 3;
+    for (int64_t count = 7; count <= 17; ++count) {
+        SCOPED_TRACE(count);
+        right[3 + count] = 0xff;
+        EXPECT_TRUE(joyeer_string_equal_abi(lhs, count, rhs, count));
+        EXPECT_EQ(joyeer_string_compare_abi(lhs, count, rhs, count), 0);
+        EXPECT_EQ(joyeer_string_compare_abi(lhs, count, rhs, count + 1), -1);
+        EXPECT_EQ(joyeer_string_compare_abi(rhs, count + 1, lhs, count), 1);
+        right[3 + count] = 0;
+        for (int64_t index = 0; index < count; ++index) {
+            SCOPED_TRACE(index);
+            right[3 + index] = 0xff;
+            EXPECT_FALSE(joyeer_string_equal_abi(lhs, count, rhs, count));
+            EXPECT_EQ(joyeer_string_compare_abi(lhs, count, rhs, count), -1);
+            EXPECT_EQ(joyeer_string_compare_abi(rhs, count, lhs, count), 1);
+            right[3 + index] = 0;
+        }
+    }
+
+    left[1] = 0x80;
+    right[3] = 0x7f;
+    right[3 + 7] = 0xff;
+    EXPECT_EQ(joyeer_string_compare_abi(lhs, 8, rhs, 8), 1);
+    left[1] = right[3] = right[3 + 7] = 0;
+    left[1 + 8] = 0x80;
+    right[3 + 8] = 0x7f;
+    right[3 + 9] = 0xff;
+    EXPECT_EQ(joyeer_string_compare_abi(lhs, 10, rhs, 10), 1);
+}
+
+TEST(RuntimeBlackBoxTest, StringComparisonDoesNotReadPastTheShorterInput) {
+#if defined(_WIN32)
+    SYSTEM_INFO info {};
+    GetSystemInfo(&info);
+    const auto pageSize = static_cast<size_t>(info.dwPageSize);
+    auto* pages = static_cast<uint8_t*>(
+            VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    ASSERT_NE(pages, nullptr);
+    DWORD oldProtection;
+    const bool protectedPage = VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &oldProtection) != 0;
+#else
+    const auto hostPageSize = sysconf(_SC_PAGESIZE);
+    ASSERT_GT(hostPageSize, 0);
+    const auto pageSize = static_cast<size_t>(hostPageSize);
+    auto* pages = static_cast<uint8_t*>(
+            mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    ASSERT_NE(pages, MAP_FAILED);
+    const bool protectedPage = mprotect(pages + pageSize, pageSize, PROT_NONE) == 0;
+#endif
+    EXPECT_TRUE(protectedPage);
+    if (protectedPage) {
+        std::array<uint8_t, 24> other {};
+        auto* guard = pages + pageSize;
+        EXPECT_TRUE(joyeer_string_equal_abi(nullptr, 0, guard, 0));
+        EXPECT_TRUE(joyeer_string_equal_abi(guard, 0, nullptr, 0));
+        EXPECT_EQ(joyeer_string_compare_abi(nullptr, 0, guard, 0), 0);
+        EXPECT_EQ(joyeer_string_compare_abi(guard, 0, nullptr, 0), 0);
+        for (int64_t count = 7; count <= 17; ++count) {
+            SCOPED_TRACE(count);
+            auto* end = guard - count;
+            EXPECT_TRUE(joyeer_string_equal_abi(end, count, other.data(), count));
+            EXPECT_TRUE(joyeer_string_equal_abi(other.data(), count, end, count));
+            EXPECT_EQ(joyeer_string_compare_abi(end, count, other.data(), count), 0);
+            EXPECT_EQ(joyeer_string_compare_abi(other.data(), count, end, count), 0);
+            EXPECT_EQ(joyeer_string_compare_abi(end, count, other.data(), count + 1), -1);
+            EXPECT_EQ(joyeer_string_compare_abi(other.data(), count + 1, end, count), 1);
+            end[count - 1] = 0xff;
+            EXPECT_FALSE(joyeer_string_equal_abi(end, count, other.data(), count));
+            EXPECT_FALSE(joyeer_string_equal_abi(other.data(), count, end, count));
+            EXPECT_EQ(joyeer_string_compare_abi(end, count, other.data(), count), 1);
+            EXPECT_EQ(joyeer_string_compare_abi(other.data(), count, end, count), -1);
+            EXPECT_EQ(joyeer_string_compare_abi(end, count, other.data(), count + 1), 1);
+            EXPECT_EQ(joyeer_string_compare_abi(other.data(), count + 1, end, count), -1);
+            end[count - 1] = 0;
+        }
+    }
+#if defined(_WIN32)
+    EXPECT_NE(VirtualFree(pages, 0, MEM_RELEASE), 0);
+#else
+    EXPECT_EQ(munmap(pages, pageSize * 2), 0);
+#endif
+}
+
 TEST(RuntimeBlackBoxTest, ComparisonAllocatesNothingAndConcatenationAllocatesOnce) {
     const auto baseline = joyeer_runtime_active_allocations();
     const std::string left = "left";
@@ -1065,6 +1162,32 @@ TEST(RuntimeBlackBoxTest, ConcatenationPreservesEveryByteAndIgnoresSourceLifetim
     joyeer_string_destroy_abi(&joined);
     EXPECT_EQ(joined.data, nullptr);
     EXPECT_EQ(joined.count, 0);
+}
+
+TEST(RuntimeBlackBoxTest, ConcatenationPreservesUnequalBlockTailsAndUnalignedInputs) {
+    alignas(8) std::array<uint8_t, 4098> left {};
+    alignas(8) std::array<uint8_t, 4101> right {};
+    for (size_t i = 0; i < left.size(); ++i) left[i] = static_cast<uint8_t>(i * 13 + i / 256);
+    for (size_t i = 0; i < right.size(); ++i) right[i] = static_cast<uint8_t>(i * 7 + i / 256 + 1);
+    for (const int64_t leftSize : {255, 256, 257, 1024, 4095, 4096, 4097}) {
+        SCOPED_TRACE(leftSize);
+        for (const int64_t rightSize : {0, 255, 257, 319, 1024, 1025, 4096, 4097}) {
+            SCOPED_TRACE(rightSize);
+            const auto baseline = joyeer_runtime_active_allocations();
+            JoyeerString joined {};
+            joyeer_string_concat_abi(&joined, left.data() + 1, leftSize,
+                    rightSize != 0 ? right.data() + 3 : nullptr, rightSize);
+            EXPECT_EQ(joyeer_runtime_active_allocations(), baseline + 1);
+            EXPECT_EQ(joined.count, leftSize + rightSize);
+            EXPECT_NE(joined.data, nullptr);
+            if (joined.data && joined.count == leftSize + rightSize) {
+                EXPECT_EQ(std::memcmp(joined.data, left.data() + 1, leftSize), 0);
+                EXPECT_EQ(std::memcmp(joined.data + leftSize, right.data() + 3, rightSize), 0);
+            }
+            joyeer_string_destroy_abi(&joined);
+            EXPECT_EQ(joyeer_runtime_active_allocations(), baseline);
+        }
+    }
 }
 
 TEST(RuntimeBlackBoxTest, ConvertsByteValuesToOneByteStrings) {
@@ -1207,6 +1330,71 @@ TEST(RuntimeBlackBoxTest, AllocatorBlocksAreAlignedAndReused) {
     EXPECT_EQ(joyeer_runtime_active_allocations(), baseline);
 }
 
+#if defined(__linux__)
+TEST(RuntimeBlackBoxTest, AllocatorGrowsWithinTheDedicatedMappingBeforeRemapping) {
+    const auto baseline = joyeer_runtime_active_allocations();
+    const auto hostPageSize = sysconf(_SC_PAGESIZE);
+    ASSERT_GT(hostPageSize, 0);
+    const auto pageSize = static_cast<uintptr_t>(hostPageSize);
+    constexpr size_t initial = 32768;
+    constexpr size_t promoted = 64 * 1024;
+    constexpr size_t withinMapping = 1024 * 1024;
+    constexpr size_t beyondMapping = 2 * withinMapping;
+    auto* block = static_cast<uint8_t*>(joyeer_alloc(initial));
+    std::memset(block, 0x5a, initial);
+    auto* reserved = static_cast<uint8_t*>(joyeer_realloc(block, initial, promoted));
+    const auto reservedAddress = reinterpret_cast<uintptr_t>(reserved);
+    auto* grown = static_cast<uint8_t*>(joyeer_realloc(reserved, promoted, withinMapping));
+    if (reservedAddress % pageSize != 0) {
+        EXPECT_EQ(reinterpret_cast<uintptr_t>(grown), reservedAddress);
+    }
+    EXPECT_TRUE(std::all_of(grown, grown + initial, [](uint8_t byte) { return byte == 0x5a; }));
+    grown[withinMapping - 1] = 0xa5;
+
+    grown = static_cast<uint8_t*>(joyeer_realloc(grown, withinMapping, beyondMapping));
+    EXPECT_TRUE(std::all_of(grown, grown + initial, [](uint8_t byte) { return byte == 0x5a; }));
+    EXPECT_EQ(grown[withinMapping - 1], 0xa5);
+    EXPECT_EQ(joyeer_runtime_active_allocations(), baseline + 1);
+    grown[beyondMapping - 1] = 0x3c;
+    const auto tail = reinterpret_cast<uintptr_t>(grown + beyondMapping - 1) & ~(pageSize - 1);
+    joyeer_free(grown, beyondMapping);
+    unsigned char resident;
+    EXPECT_EQ(mincore(reinterpret_cast<void*>(tail), pageSize, &resident), -1);
+    EXPECT_EQ(errno, ENOMEM);
+    EXPECT_EQ(joyeer_runtime_active_allocations(), baseline);
+}
+
+TEST(RuntimeBlackBoxDeathTest, AllocatorCanGrowWhenOnlyTheRequestedMappingFits) {
+    EXPECT_EXIT({
+        constexpr size_t initial = 32768;
+        constexpr size_t grown = 64 * 1024;
+        auto* block = static_cast<uint8_t*>(joyeer_alloc(initial));
+        block[0] = 0x5a;
+        std::ifstream statm("/proc/self/statm");
+        rlim_t pages = 0;
+        statm >> pages;
+        statm.close();
+        const auto pageSize = sysconf(_SC_PAGESIZE);
+        rlimit limit {};
+        if (pages == 0 || pageSize <= 0 || getrlimit(RLIMIT_AS, &limit) != 0) std::exit(2);
+        const auto cap = pages * static_cast<rlim_t>(pageSize) + 5 * 1024 * 1024 / 2;
+        limit.rlim_cur = std::min(limit.rlim_cur, cap);
+        if (setrlimit(RLIMIT_AS, &limit) != 0) std::exit(2);
+        auto* direct = static_cast<uint8_t*>(joyeer_alloc(grown));
+        direct[grown - 1] = 1;
+        joyeer_free(direct, grown);
+        block = static_cast<uint8_t*>(joyeer_realloc(block, initial, grown));
+        if (block[0] != 0x5a) std::exit(3);
+        block[grown - 1] = 0xa5;
+        auto* other = static_cast<uint8_t*>(joyeer_alloc(1024 * 1024));
+        other[0] = 0x66;
+        joyeer_free(other, 1024 * 1024);
+        joyeer_free(block, grown);
+        std::exit(0);
+    }, testing::ExitedWithCode(0), "");
+}
+#endif
+
 TEST(RuntimeBlackBoxTest, AllocatorSurvivesRandomAllocationReallocationAndFree) {
     struct Block {
         uint8_t* data;
@@ -1314,6 +1502,112 @@ TEST(RuntimeBlackBoxTest, GrowsArraysFromFourThenDoubles) {
     }
     joyeer_array_destroy_abi(&array);
     EXPECT_EQ(joyeer_runtime_active_allocations(), 0);
+}
+
+TEST(RuntimeBlackBoxDeathTest, CollectionSizeOverflowTrapsBeforeAllocatingOrScanning) {
+    const auto maximum = std::numeric_limits<int64_t>::max();
+    JoyeerArray array {};
+    EXPECT_EXIT(joyeer_array_create_owned_abi(&array, nullptr, maximum, 8, nullptr, nullptr),
+                testing::ExitedWithCode(1), "integer multiplication overflow");
+    const IntEntry first { 17, 42 };
+    auto dictionary = createDictionary(
+            &first, 1, sizeof(int64_t), sizeof(int64_t),
+            sizeof(IntEntry), offsetof(IntEntry, value), JOYEER_DICTIONARY_KEY_INT);
+    EXPECT_EXIT(
+            static_cast<void>(joyeer_dictionary_find_abi(
+                    dictionary.data, maximum, &first.key, sizeof(first.key), JOYEER_DICTIONARY_KEY_INT)),
+            testing::ExitedWithCode(1), "integer multiplication overflow");
+    EXPECT_EXIT(
+            static_cast<void>(joyeer_dictionary_find_abi(
+                    dictionary.data, maximum / static_cast<int64_t>(sizeof(IntEntry)) + 1,
+                    &first.key, sizeof(first.key), JOYEER_DICTIONARY_KEY_INT)),
+            testing::ExitedWithCode(1), "integer addition overflow");
+    joyeer_dictionary_destroy_abi(&dictionary);
+}
+
+TEST(RuntimeBlackBoxDeathTest, ArrayAppendChecksTheWriteOffsetBeforeCopying) {
+    const int64_t value = 7;
+    auto array = createArray(&value, 1, sizeof(value));
+    EXPECT_EXIT({
+        array.count = int64_t{1} << 60;
+        array.capacity = array.count + 1;
+        joyeer_array_append_owned_abi(&array, &value);
+    }, testing::ExitedWithCode(1), "integer multiplication overflow");
+    EXPECT_EXIT({
+        array.count = std::numeric_limits<int64_t>::max() / 8;
+        array.capacity = array.count + 1;
+        joyeer_array_append_owned_abi(&array, &value);
+    }, testing::ExitedWithCode(1), "integer addition overflow");
+    joyeer_array_destroy_abi(&array);
+}
+
+TEST(RuntimeBlackBoxDeathTest, ArrayDestroyChecksTheLastAddressBeforeDispatch) {
+    EXPECT_EXIT({
+        int64_t value = 7;
+        JoyeerArray array {};
+        joyeer_array_create_owned_abi(&array, &value, 1, sizeof(value), nullptr,
+            [](void*) { std::exit(42); });
+        array.count = std::numeric_limits<int64_t>::max() / 8 + 1;
+        joyeer_array_destroy_abi(&array);
+    }, testing::ExitedWithCode(1), "integer addition overflow");
+}
+
+TEST(RuntimeBlackBoxTest, ArrayCallbacksKeepTheirOrderAndZeroStrideBehavior) {
+    static std::vector<int64_t> calls;
+    calls.clear();
+    const auto clone = [](void* to, const void* from) {
+        int64_t value;
+        std::memcpy(&value, from, sizeof(value));
+        calls.push_back(value);
+        std::memcpy(to, from, sizeof(value));
+    };
+    const auto destroy = [](void* element) {
+        int64_t value;
+        std::memcpy(&value, element, sizeof(value));
+        calls.push_back(-value);
+    };
+    const std::array<int64_t, 4> values {1, 2, 3, 4};
+    JoyeerArray source {};
+    JoyeerArray copy {};
+    joyeer_array_create_owned_abi(&source, values.data(), values.size(), sizeof(values[0]), clone, destroy);
+    joyeer_array_clone_abi(&copy, source.data, source.count);
+    joyeer_array_destroy_abi(&copy);
+    joyeer_array_destroy_abi(&source);
+    EXPECT_EQ(calls, (std::vector<int64_t>{1, 2, 3, 4, -4, -3, -2, -1, -4, -3, -2, -1}));
+
+    static std::vector<uintptr_t> zeroStrideAddresses;
+    zeroStrideAddresses.clear();
+    joyeer_array_create_owned_abi(&source, nullptr, 3, 0,
+            [](void*, const void*) { ADD_FAILURE() << "zero-stride clone called its callback"; },
+            [](void* element) { zeroStrideAddresses.push_back(reinterpret_cast<uintptr_t>(element)); });
+    joyeer_array_clone_abi(&copy, source.data, source.count);
+    const auto sourceData = reinterpret_cast<uintptr_t>(source.data);
+    const auto copyData = reinterpret_cast<uintptr_t>(copy.data);
+    ASSERT_NE(sourceData, copyData);
+    joyeer_array_destroy_abi(&copy);
+    joyeer_array_destroy_abi(&source);
+    EXPECT_EQ(zeroStrideAddresses,
+            (std::vector<uintptr_t>{copyData, copyData, copyData, sourceData, sourceData, sourceData}));
+    EXPECT_EQ(joyeer_runtime_active_allocations(), 0);
+}
+
+TEST(RuntimeBlackBoxTest, AppendsUnalignedEightByteElementsAcrossGrowth) {
+    JoyeerArray array {};
+    joyeer_array_create_owned_abi(&array, nullptr, 0, 8, nullptr, nullptr);
+    alignas(8) std::array<uint8_t, 9> input {};
+    const auto* unaligned = input.data() + 1;
+    for (uint8_t first = 0; first < 17; ++first) {
+        input[1] = first;
+        input[8] = 255 - first;
+        joyeer_array_append_owned_abi(&array, unaligned);
+    }
+    ASSERT_EQ(array.count, 17);
+    const auto* bytes = static_cast<const uint8_t*>(array.data);
+    for (int index = 0; index < 17; ++index) {
+        EXPECT_EQ(bytes[index * 8], index);
+        EXPECT_EQ(bytes[index * 8 + 7], 255 - index);
+    }
+    joyeer_array_destroy_abi(&array);
 }
 
 TEST(RuntimeBlackBoxTest, ClonesAnEmptyArrayAndKeepsItIndependent) {

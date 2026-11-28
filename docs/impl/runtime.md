@@ -1,6 +1,6 @@
 # Runtime Implementation
 
-The runtime is declared in `lib/Runtime/include/joyeer/runtime.h`. Almost all of it is Joyeer
+The runtime is declared in `lib/Runtime/include/joyeer/runtime.h`. It is written in Joyeer
 (`lib/Runtime/core/`): UTF-8 validation, string equality and ordering, owned strings,
 arrays, dictionaries, the native buffer helpers, `print` for every scalar,
 `joyeer_panic`, the allocator with its leak counter, and the program entry. The
@@ -14,8 +14,7 @@ The runtime is not offered as separately selectable `abi`, `core`, or `std`
 profiles. Programs depend on the target's C runtime and startup/link inputs;
 freestanding, kernel, embedded, and no-libc profiles are not supported.
 
-The [runtime plan](../plan/0008-runtime-in-joyeer.md) tracks the remaining
-runtime work. The [standard modules](../../specs/12-modules.md#125-standard-modules)
+The [standard modules](../../specs/12-modules.md#125-standard-modules)
 are distinct from the runtime archive and use the [fern](fern.md) source-module workflow.
 The [C binding implementation](c-interop.md) supports the restricted
 by-value scalar runtime-source boundary of [§19](../../specs/19-c-interop.md).
@@ -36,6 +35,37 @@ operation. String byte reads and `count`, concatenation, equality, ordering and 
 functions of the collections prelude ([0028](../decisions/0028-ir-opcode-set.md)); a byte read is an inline bounds
 check and load, and the others call `joyeer_string_concat_abi`, `joyeer_string_equal_abi`,
 `joyeer_string_compare_abi` and the owned-array creation API by their Int signatures.
+String ordering normalizes a nonzero `memcmp` result to -1 or 1. Length
+breaks ties when the common prefix is equal, including when it is empty.
+On Windows ARM64, equality and ordering for an 8- to 16-byte range
+compare two unaligned words covering the common prefix without reading past
+either input.
+Ordering byte-swaps the first unequal word to compare its bytes in order.
+See the [macOS ARM64 comparison](../../tests/perf/README.md#r0-on-macos-arm64).
+On Windows ARM64, concatenation interleaves 64-byte copies when both inputs
+are 256 to 4096 bytes; the remaining bytes and other sizes use bulk copy.
+The result still owns one tracked allocation. Other targets use bulk copy
+for the entire concatenation.
+
+Dictionary lookup and replacement share a linear scan. It checks the signed
+last-entry address before reading any key, then advances by the nonnegative
+stride; the Int-key path loads the search key once. Array byte offsets use
+the compiler's checked signed multiply, and eight-byte appends use unaligned
+load/store intrinsics instead of an out-of-line copy. These paths preserve
+the public C ABI and the existing destruction callbacks. See the
+[AArch64 comparison](../../tests/perf/README.md#collection-hot-path-follow-up).
+
+The allocator computes the same small classes with a fixed shift per octave
+instead of dividing by a variable stride. When Linux must move a growing
+block into a dedicated mapping, it can first try reserving a 2 MiB span if
+`RLIMIT_AS` is unlimited and allocator scratch storage is already available.
+A 16-byte address offset distinguishes a successful reservation from a
+normal mapping; the allocator
+uses the original base and full span to resize or unmap it. If the reserve
+does not fit, a page-rounded allocation is still tried. Linux can use
+`mremap` for further growth, falling back to allocate/copy/free on failure.
+No mapping is retained after destruction, and reallocation does not change
+the live-block count. Other hosts still use page-rounded dedicated mappings.
 
 The [contract functions](../../specs/09-contracts.md#92-standard-checks) are
 ordinary bundled Joyeer functions. They pass a borrowed message to
@@ -58,6 +88,41 @@ the C arithmetic operation. The generated LLVM checks have the same behavior
 at every optimization level. Diagnostics distinguish `integer division by
 zero`, `integer remainder by zero`, `integer division overflow`, and `integer
 remainder overflow`.
+
+## Runtime migration validation
+
+The static archive contains only Joyeer-emitted objects (`RuntimeArchiveMembers`).
+The per-object symbol gates check the exported `runtime.h`/`native.h` ABI
+and allowed imports. The linked `System` gates check Win32-only own-entry
+programs on Windows, glibc startup plus compiler support on Linux, and
+libSystem without stdio on macOS. See [decision 0011](../decisions/0011-runtime-without-the-c-library.md)
+for the allowed dependencies.
+
+The native x86-64 Debug and Release [validator results](../decisions/0031-equatable.md#platform-validation)
+are from Windows and Linux (WSL2) at `5d75dad`. The
+[macOS ARM64 validation](fern.md#macos-arm64-toolchain-validation) records
+the newer SDK and descriptor/no-stdio results.
+
+Plan 0008 closed on 2026-11-28. The Windows ARM64 performance follow-up used
+`6dc9e736` plus the target-scoped tuning and LLVM/LLD 22.1.8. The final
+unfiltered `scripts/validate.py` runs on Windows 11 build 26730 (MSVC
+14.52.37025) and Ubuntu 26.04.1/WSL2 passed without retries:
+
+| Platform | Debug CTest | Release CTest | Root `fern test` per configuration |
+|---|---:|---:|---:|
+| Windows ARM64 | 2319/2319 | 2318/2318 | 7/7 |
+| Linux AArch64 | 2297/2297 | 2296/2296 | 7/7 |
+
+These runs included the archive and per-object symbol gates and the
+platform's linked `System` import checks. The Windows run also covered own
+entry and the ARM64 private memory helpers; Linux covered the AArch64
+startup-import rejection fixtures.
+
+The [R0 performance results](../../tests/perf/README.md#r0-on-windows-x64)
+compare all twelve rows against the frozen C runtime at `-O2`, on the same
+machine for each pair. All five platforms met the 10% limit without a
+performance exception. A benchmark does not replace an unfiltered native
+Debug and Release validation or certify another architecture.
 
 ## Threads
 
@@ -161,7 +226,10 @@ layout and clone/destroy callbacks. On the current 64-bit layout, private
 headers occupy 24 bytes for arrays and 72 bytes for dictionaries, before
 payload and allocator overhead. These callbacks can introduce indirect
 calls without source-level protocol dispatch. Allocation/free updates a
-sequentially consistent atomic balance counter; this is accounting, not reference counting.
+atomic balance counter; this is accounting, not reference counting or
+synchronization of other state. Windows ARM64 uses relaxed updates and a
+sequentially consistent snapshot load; other targets keep sequentially
+consistent adds ([decision 0017](../decisions/0017-runtime-thread-safety.md#the-counter)).
 
 Joyeer IR `copy`, `take`, and `destroy` operations lower to generated per-type
 LLVM helpers, which recurse through structs and tagged payloads and call
@@ -187,6 +255,10 @@ The library transfers a type-correct `T` through a typed stack slot to `joyeer_a
 the runtime grows geometrically and retains element clone/destroy callbacks.
 Borrowed heap-backed elements are cloned before transfer; owned temporaries
 move directly into the array.
+
+The legacy C array callbacks clone in forward order and destroy in reverse.
+Their normal walks check bounds before walking the stride; zero-sized elements
+still skip cloning and call the destroy callback once per live element.
 
 The library `deinit` destroys the live range last to first, preserving the linear range guard before any
 zero-address return. A live handle then clears its count and invokes `joyeer_array_destroy_abi` to free
@@ -283,20 +355,23 @@ Windows and UTF-8 on POSIX. Contents are never validated and remain arbitrary
 bytes.
 
 Owned file and directory APIs use `deinit` to release their native tokens.
-Windows uses non-inheritable handles; Linux uses close-on-exec descriptors.
-On macOS, `openx_np` acquires file descriptors with `O_CLOEXEC`. Readers use
-`fdopen`; writers use descriptor I/O so an interrupted buffered write cannot
-duplicate bytes on retry. `opendir` supplies a close-on-exec directory stream.
+Windows uses non-inheritable handles; Linux and macOS use close-on-exec file
+descriptors. macOS uses the fixed-signature `openx_np` to avoid variadic
+`open` and set close-on-exec atomically; exclusive creation applies the process
+umask to mode `0666`. `opendir` supplies a close-on-exec directory stream.
+`replaceFile` publishes a closed file with `MoveFileExW`, `renameat`, or
+`rename`, without a cross-filesystem copy fallback. It does not flush data
+or metadata or coordinate competing lockfile writers.
 Directory enumeration uses the same cursor for the owned API and
 `listDirectory`. [Process owners](../../specs/18-host.md#183-child-processes)
 are created by the same launcher as `runProcess`; the scoped owner consumes
 and reaps the child on explicit wait or on normal destruction.
 
 Host queries live in `lib/System/queries*.joyeer`. Windows uses wide
-environment and directory APIs, `GetTickCount64`, and `FILETIME`; POSIX
-queries the native environment, directory and `clock_gettime` without a
-host subprocess. Linux uses raw calls and the inherited environment vector,
-not libc. See the [validation record](supported-features.md#standard-library-validation).
+environment, directory, and process-image APIs, `GetTickCount64`, and
+`FILETIME`. Linux uses raw calls (including `/proc/self/exe`) and the inherited
+environment vector, not libc. macOS queries the current process image with
+`proc_pidpath`. See the [validation record](supported-features.md#standard-library-validation).
 
 What the runtime still provides to them:
 
@@ -320,12 +395,34 @@ the whole of `System` now calls only `kernel32`, including the legacy narrow-pat
 codes). On Linux the file, directory and process operations are system calls
 (`filesystem_linux.joyeer`, `process_linux.joyeer`); macOS calls libSystem.
 
-On macOS ARM64, file I/O still uses stdio. The file primitives check the
-stream error even after a short transfer. They clear `EINTR` before
-returning progress so the next call can resume without repeating bytes.
-The [native fixture](../../tests/lib/System/macos-fixture.c) checks the
-filesystem and spawn layouts against the SDK headers and injects `EINTR`
-before and after partial file transfers and before `waitpid` succeeds.
+The macOS file primitives retry `openx_np`, `read`, and `write` on `EINTR`
+and return short successful transfers as progress. They close each descriptor
+once and capture `errno` before cleanup. The
+[native fixture](../../tests/lib/System/macos-fixture.c) checks the filesystem
+and spawn layouts against the SDK headers and injects `EINTR` before and after
+short transfers and before `waitpid` succeeds. The native descriptor and Mach-O
+no-stdio checks passed at `-O0` and `-O2` in Debug and Release in the
+[repaired macOS ARM64 working tree](fern.md#macos-arm64-toolchain-validation).
+
+The end-to-end filesystem and process cases passed on Windows ARM64 and Linux
+AArch64 (WSL2) in both Debug and Release, compiling the fixtures at `-O0`,
+`-O2`, and with full debug information. The child saw the exact inherited
+value, including its space and `=`. The assertions distinguish an absent file
+from an absent parent (Windows codes 2 and 3, Linux `ENOENT` 2 for both),
+preserve the directory-read and exclusive-create error codes, and distinguish
+an absent executable from a non-directory working path.
+
+### Linux filesystem layout
+
+On 2026-11-28, Clang 22.1.8 compiled layout assertions for both
+`x86_64-linux-gnu` and `aarch64-linux-gnu` against the installed Linux UAPI
+`linux/stat.h` and the upstream
+[`linux/dirent.h` from v6.18](https://github.com/torvalds/linux/blob/v6.18/include/linux/dirent.h).
+`struct statx` is 256 bytes with a two-byte `stx_mode` at offset 28;
+`struct linux_dirent64` has a two-byte `d_reclen` at offset 16 and `d_name`
+starts at offset 19. These are the offsets `filesystem_linux.joyeer` uses.
+The assertions check both target layouts; native `System` tests on AArch64
+under WSL2 separately exercised both syscalls.
 
 ### Reader allocation costs
 
@@ -387,6 +484,7 @@ cover both `main` forms, empty and spaced arguments, Unicode arguments,
 POSIX raw bytes, normal and out-of-range statuses, and missing, duplicate,
 or invalid signatures. Windows-only entry tests reject unpaired high and low
 UTF-16 surrogates and verify supplementary Unicode conversion and cleanup.
+The 15 POSIX `E2EEntry*` cases no longer depend on Clang driver discovery.
 The [native executable test helper](../../scripts/cmake/verifyNativeExecutable.cmake)
 captures Joyeer compiler and program output with explicit UTF-8 encoding.
 On Windows this avoids CMake's policy-dependent `AUTO` decoding through the
@@ -407,15 +505,37 @@ End-to-end fixtures (`tests/e2e/filesystem.joyeer`, `process.joyeer`,
 outputs, unit successes, optimization levels and full debug emission. Compiler
 unit tests check that the host enumerations are prelude types and that no host
 function is.
+On POSIX, `Fern.HostFailures` distinguishes `ENOEXEC` for an executable file
+in an invalid format from `EACCES` for a file without execute permission. It
+also checks that a signaled program or compiler is reported as such, rather
+than as an ordinary nonzero exit.
 Many end-to-end tests are registered only when `JOYEER_CLANG_EXECUTABLE`
 was found during CMake configuration; see
 [backend validation](backend.md#6-validation) before treating a label
 run as the complete acceptance suite.
 
+`GeneratedOwnership` generates programs that exercise moves, loops,
+branches, early returns, and `?` at `-O0` and `-O2`. It checks program output
+and the allocation-balance check on normal exit; this does not replace
+[ASan checks for the generated runtime core](../building.md#full-platform-validation).
+
 `E2EExecutableStdinLinesO0`/`O2` feed standard input to a compiled program.
 Moss's `Moss.Serve` test and the live-pipe check in
 [the serve contract](../../tools/moss/docs/jvm.md#persistent-session-moss-serve)
 depend on `readStdinLine` flushing standard output before it blocks.
+
+On 2026-11-28, `4e2c2cad` plus the test audit changes were validated on a
+native Apple M3 Pro with macOS SDK 26.5 and LLVM/LLD 22.1.8. The unfiltered
+validator passed 2293/2293 CTests in Debug and 2292/2292 in Release, with
+7/7 `fern test` targets in each. A separate Debug build without the optional
+Clang driver passed all 15 entry cases and `Fern.HostFailures`; separate
+sanitizer builds passed all six runtime ASan cases at `-O0` and `-O2`.
+
+The historical [Linux x86-64 results](../decisions/0031-equatable.md#platform-validation)
+record aggregate CTest counts, not whether the formerly conditional entry
+cases ran. The audit did not recover case-level logs or rerun that platform.
+The next native x86-64 validation should record the registered tests and
+per-case results.
 
 ## Channels
 

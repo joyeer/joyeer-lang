@@ -1,12 +1,10 @@
 # 0011: The runtime without the C library (Tier 2)
 
-- Status: accepted and implemented in stage 10 of the
-  [runtime plan](../plan/0008-runtime-in-joyeer.md) (decided and built 2026-11-08). Verified on
-  Windows x64 and Linux x86-64 (Ubuntu under WSL2, the full suite). See
-  [final platform validation](0023-library-concurrency.md#final-platform-validation)
-  for subsequent native platform acceptance.
-- Spec: [§19.4.6](../../specs/19-c-interop.md#1947-core-units-never-results-data-symbols-and-the-program-entry-point)
-  gains the syscall and target-architecture intrinsics when 10.2 lands.
+- Status: accepted and implemented (decided and built 2026-11-08). See the
+  [runtime migration validation](../impl/runtime.md#runtime-migration-validation)
+  for the native platform gates.
+- Spec: [§19.4.5](../../specs/19-c-interop.md#1945-compiler-intrinsics)
+  defines the syscall and target-architecture intrinsics.
 
 ## Context
 
@@ -61,6 +59,17 @@ A caller that passes a size other than the block's last requested size would cor
 free list. During 10.1 the allocator was temporarily built with a size header that
 panicked on a mismatch and the whole test suite was run; the callers in the runtime,
 `System`, the native helpers and the C interop fixtures all passed correct sizes.
+
+**Linux growth follow-up.** A growing block that must move can try to reserve
+2 MiB while live, but only if `RLIMIT_AS` is unlimited and allocator scratch
+storage is already available. If the query or reserve fails, it uses an exact
+page-rounded allocation. Ordinary allocation still maps the requested size
+rounded to pages. The reserved kind keeps a 16-byte offset from the base, so the
+size-argument ABI can recover its mapping extent without a size header.
+`madvise(MADV_HUGEPAGE)` is a hint, not a requirement, and
+`mremap(MREMAP_MAYMOVE)` can preserve pages on subsequent growth, with the
+same allocate/copy/free fallback if it fails. No mapping is cached after
+release; the allocation counter is unchanged.
 
 **D10: the system-call intrinsic (10.2).** `joyeer_intrinsic_syscall(number, a1, a2,
 a3, a4, a5, a6): Int` lowers to inline assembly (`syscall` on x86-64, `svc #0` on
@@ -121,8 +130,9 @@ errno of the step, as `posix_spawn` did, and the child leaves with `exit_group`.
 environment for `execve` is the block after `argv`, whose address the entry keeps in static
 slot 16. A file descriptor opened by `System` is no longer inherited by a child (the C
 streams were), which is the safer behaviour. macOS keeps its libSystem calls (there is no
-stable system-call ABI to use), so the POSIX files hold the code the platforms share and the
-macOS operations. The tests check with `llvm-nm` that a Linux program using each part of
+stable system-call ABI to use). File I/O uses `openx_np` with `O_CLOEXEC`,
+`read`, `write`, and `close`; it does not need a `FILE *`. The tests check with
+`llvm-nm` that a Linux program using each part of
 `System` needs only `__libc_start_main` and its startup companions and `memcpy`, `memset`,
 `memmove` and `memcmp`.
 `joyeer_stdin_discard` drops buffered input for a program, or a test, that redirects its own.
@@ -141,5 +151,8 @@ macOS operations. The tests check with `llvm-nm` that a Linux program using each
 
 ## Evidence
 
-The plan's own table (§2) and the platform facts it rests on: Apple does not support
-raw system calls; the Windows CRT startup is needed only by code that uses the CRT.
+The [native platform gates](../impl/runtime.md#runtime-migration-validation)
+and [same-host R0 results](../../tests/perf/README.md#r0-on-windows-x64)
+record functional and performance validation separately. The library
+`Array` and `Dict` still call the measured ABI; their R0 rows were not
+exempted on account of moving the public types into the library.
