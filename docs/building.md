@@ -200,18 +200,6 @@ fern workflows) and `InstalledCompilerNativeHello`. See the
 [macOS ARM64 relocation results](impl/fern.md#macos-arm64-toolchain-validation).
 These layout gates do not establish standalone distributable packaging.
 
-### Native validation workflow
-
-Local native runs of [`scripts/validate.py`](#full-platform-validation)
-satisfy the validation gates; CI runners are not required. The optional
-[Native validation workflow](../.github/workflows/validate.yml) supports
-weekly and manual runs on the default branch. To opt in, set the repository
-variable `JOYEER_NATIVE_RUNNERS` to `enabled` after provisioning self-hosted
-runners with the `joyeer-native` label, the native toolchains above,
-`LLVM_HOME`, and Python 3.9+. On Windows set `JOYEER_VCVARSALL` to the installed
-`vcvarsall.bat`. The workflow does not acquire compilers or SDKs or run
-untrusted pull request code on self-hosted runners.
-
 ## Local Debug installation
 
 After building a native Debug preset:
