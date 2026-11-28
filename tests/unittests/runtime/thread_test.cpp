@@ -100,6 +100,29 @@ TEST(RuntimeThreadTest, AWriteBeforeExitIsSeenAfterJoin) {
     }
 }
 
+TEST(RuntimeThreadTest, AllocationBalanceFollowsBlocksAcrossThreadJoins) {
+    const auto baseline = joyeer_runtime_active_allocations();
+    constexpr int64_t bytes = 1024;
+    for (int round = 0; round < 4; ++round) {
+        JoyeerString message {};
+        auto thread = makeThread();
+        ASSERT_EQ(joyeer_thread_start_abi(&thread, [](void* result) {
+            uint8_t input[bytes] {};
+            input[bytes - 1] = 0x7f;
+            joyeer_string_clone_abi(static_cast<JoyeerString*>(result), input, bytes);
+        }, &message), 0);
+        ASSERT_EQ(joyeer_thread_join_abi(&thread), 0);
+        EXPECT_EQ(joyeer_runtime_active_allocations(), baseline + 1);
+        EXPECT_EQ(message.count, bytes);
+        EXPECT_NE(message.data, nullptr);
+        if (message.data != nullptr) {
+            if (message.count == bytes) EXPECT_EQ(message.data[bytes - 1], 0x7f);
+            joyeer_string_destroy_abi(&message);
+        }
+        EXPECT_EQ(joyeer_runtime_active_allocations(), baseline);
+    }
+}
+
 struct Counter {
     Lock lock = makeLock();
     long long value = 0; // deliberately not atomic: only the mutex protects it

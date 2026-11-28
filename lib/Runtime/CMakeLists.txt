@@ -1,4 +1,4 @@
-# The runtime is Joyeer (docs/plan/0008-runtime-in-joyeer.md): "core" modules compiled
+# The runtime is Joyeer (docs/impl/runtime.md): "core" modules compiled
 # by the just-built compiler into separate archive members, including the core
 # (everything but the entry), the entry (the program startup logic and, on Windows, the
 # own entry point `joyeer_start`) and the main wrappers (the C `main` / `wmain`). They are

@@ -358,6 +358,42 @@ func use(): Int {
     EXPECT_EQ(emitted.text.find("@joyeer_intrinsic"), std::string::npos);
 }
 
+TEST_F(CInteropTest, LowersRelaxedAtomicAddWithoutChangingSequentialAdd) {
+    ASSERT_NO_FATAL_FAILURE(lower(R"(
+@c_extern(symbol: "joyeer_intrinsic_atomic_add")
+func sequentialAdd(address: Int, delta: Int): Int
+@c_extern(symbol: "joyeer_intrinsic_atomic_add_relaxed")
+func relaxedAdd(address: Int, delta: Int): Int
+func update(address: Int): Int {
+    let before = relaxedAdd(address: address, delta: 1)
+    return before + sequentialAdd(address: address, delta: -1)
+}
+@c_export(symbol: "update_native")
+func exportedUpdate(address: Int, delta: Int): Int {
+    return relaxedAdd(address: address, delta: delta)
+}
+)"));
+    joyeer::llvmbackend::wire::Writer writer;
+    writer(*module);
+    joyeer::ir::Module decoded;
+    joyeer::llvmbackend::wire::Reader reader(writer.bytes);
+    reader(decoded);
+    ASSERT_TRUE(reader.succeeded());
+    ASSERT_TRUE(joyeer::ir::Verifier().verify(decoded).succeeded());
+    const auto emitted = joyeer::llvmbackend::Emitter().emit(decoded);
+    ASSERT_TRUE(emitted.succeeded()) << joyeer::llvmbackend::dump(emitted.diagnostics);
+    EXPECT_NE(emitted.text.find("i64 1 monotonic, align 8"), std::string::npos);
+    EXPECT_NE(emitted.text.find("i64 -1 seq_cst, align 8"), std::string::npos);
+    EXPECT_EQ(emitted.text.find("@joyeer_intrinsic"), std::string::npos);
+
+    auto& binding = function("relaxedAdd");
+    binding.runtimeContext = false;
+    EXPECT_FALSE(joyeer::ir::Verifier().verify(*module).succeeded());
+    binding.runtimeContext = true;
+    function("exportedUpdate").nativeBinding->symbol = binding.nativeBinding->symbol;
+    EXPECT_FALSE(joyeer::ir::Verifier().verify(*module).succeeded());
+}
+
 // Core units (spec 19.4.6) may use only scalars, because everything else lowers
 // to a call into the runtime that they are part of.
 TEST_F(CInteropTest, AcceptsScalarOnlyCodeInACoreUnit) {
@@ -892,6 +928,7 @@ TEST_F(CInteropTest, RejectsUnknownMismatchedOrMisplacedIntrinsics) {
             "@c_extern(symbol: \"joyeer_intrinsic_store_u16\")\nfunc f(address: Int, value: UInt32): Void\n",
             "@c_extern(symbol: \"joyeer_intrinsic_store_u16\")\nfunc f(address: Int, value: UInt16): Int\n",
             "@c_extern(symbol: \"joyeer_intrinsic_atomic_add\")\nfunc f(address: Int, delta: Int64): Int\n",
+            "@c_extern(symbol: \"joyeer_intrinsic_atomic_add_relaxed\")\nfunc f(address: Int, delta: Int64): Int\n",
             "@c_extern(symbol: \"joyeer_intrinsic_atomic_load\")\nfunc f(address: Int, extra: Int): Int\n",
             "@c_extern(symbol: \"joyeer_intrinsic_atomic_load\")\nfunc f(address: Int): UInt64\n",
             "@c_extern(symbol: \"joyeer_intrinsic_atomic_exchange\")\nfunc f(address: Int, value: Int64): Int\n",

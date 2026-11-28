@@ -20,15 +20,22 @@
 #include <string>
 
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #include <fcntl.h>
 #include <io.h>
 #else
 #include <csignal>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 #if defined(__linux__)
-#include <sys/mman.h>
 #include <sys/resource.h>
 #endif
 
@@ -804,9 +811,8 @@ TEST(RuntimeTest, DeepClonesAndRecursivelyDestroysDictionaryEntries) {
 }
 
 // Black-box coverage of the exported ABI. These tests name only functions that
-// runtime.h declares (through the helpers above), so they hold for any provider
-// of the runtime: the C implementation today, Joyeer objects later (see
-// docs/plan/0008-runtime-in-joyeer.md).
+// runtime.h declares (through the helpers above), so they hold for any
+// compatible runtime provider.
 
 std::string capturedStdout(void (*produce)()) {
     std::fflush(stdout);
@@ -1032,6 +1038,93 @@ TEST(RuntimeBlackBoxTest, ComparesStringsForEqualityByLengthAndContent) {
     EXPECT_EQ(joyeer_runtime_active_allocations(), 0);
 }
 
+TEST(RuntimeBlackBoxTest, StringComparisonCoversBothEndsOfAnUnalignedShortPrefix) {
+    alignas(8) std::array<uint8_t, 24> left {};
+    alignas(8) std::array<uint8_t, 24> right {};
+    const auto* lhs = left.data() + 1;
+    const auto* rhs = right.data() + 3;
+    for (int64_t count = 7; count <= 17; ++count) {
+        SCOPED_TRACE(count);
+        right[3 + count] = 0xff;
+        EXPECT_TRUE(joyeer_string_equal_abi(lhs, count, rhs, count));
+        EXPECT_EQ(joyeer_string_compare_abi(lhs, count, rhs, count), 0);
+        EXPECT_EQ(joyeer_string_compare_abi(lhs, count, rhs, count + 1), -1);
+        EXPECT_EQ(joyeer_string_compare_abi(rhs, count + 1, lhs, count), 1);
+        right[3 + count] = 0;
+        for (int64_t index = 0; index < count; ++index) {
+            SCOPED_TRACE(index);
+            right[3 + index] = 0xff;
+            EXPECT_FALSE(joyeer_string_equal_abi(lhs, count, rhs, count));
+            EXPECT_EQ(joyeer_string_compare_abi(lhs, count, rhs, count), -1);
+            EXPECT_EQ(joyeer_string_compare_abi(rhs, count, lhs, count), 1);
+            right[3 + index] = 0;
+        }
+    }
+
+    left[1] = 0x80;
+    right[3] = 0x7f;
+    right[3 + 7] = 0xff;
+    EXPECT_EQ(joyeer_string_compare_abi(lhs, 8, rhs, 8), 1);
+    left[1] = right[3] = right[3 + 7] = 0;
+    left[1 + 8] = 0x80;
+    right[3 + 8] = 0x7f;
+    right[3 + 9] = 0xff;
+    EXPECT_EQ(joyeer_string_compare_abi(lhs, 10, rhs, 10), 1);
+}
+
+TEST(RuntimeBlackBoxTest, StringComparisonDoesNotReadPastTheShorterInput) {
+#if defined(_WIN32)
+    SYSTEM_INFO info {};
+    GetSystemInfo(&info);
+    const auto pageSize = static_cast<size_t>(info.dwPageSize);
+    auto* pages = static_cast<uint8_t*>(
+            VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    ASSERT_NE(pages, nullptr);
+    DWORD oldProtection;
+    const bool protectedPage = VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &oldProtection) != 0;
+#else
+    const auto hostPageSize = sysconf(_SC_PAGESIZE);
+    ASSERT_GT(hostPageSize, 0);
+    const auto pageSize = static_cast<size_t>(hostPageSize);
+    auto* pages = static_cast<uint8_t*>(
+            mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    ASSERT_NE(pages, MAP_FAILED);
+    const bool protectedPage = mprotect(pages + pageSize, pageSize, PROT_NONE) == 0;
+#endif
+    EXPECT_TRUE(protectedPage);
+    if (protectedPage) {
+        std::array<uint8_t, 24> other {};
+        auto* guard = pages + pageSize;
+        EXPECT_TRUE(joyeer_string_equal_abi(nullptr, 0, guard, 0));
+        EXPECT_TRUE(joyeer_string_equal_abi(guard, 0, nullptr, 0));
+        EXPECT_EQ(joyeer_string_compare_abi(nullptr, 0, guard, 0), 0);
+        EXPECT_EQ(joyeer_string_compare_abi(guard, 0, nullptr, 0), 0);
+        for (int64_t count = 7; count <= 17; ++count) {
+            SCOPED_TRACE(count);
+            auto* end = guard - count;
+            EXPECT_TRUE(joyeer_string_equal_abi(end, count, other.data(), count));
+            EXPECT_TRUE(joyeer_string_equal_abi(other.data(), count, end, count));
+            EXPECT_EQ(joyeer_string_compare_abi(end, count, other.data(), count), 0);
+            EXPECT_EQ(joyeer_string_compare_abi(other.data(), count, end, count), 0);
+            EXPECT_EQ(joyeer_string_compare_abi(end, count, other.data(), count + 1), -1);
+            EXPECT_EQ(joyeer_string_compare_abi(other.data(), count + 1, end, count), 1);
+            end[count - 1] = 0xff;
+            EXPECT_FALSE(joyeer_string_equal_abi(end, count, other.data(), count));
+            EXPECT_FALSE(joyeer_string_equal_abi(other.data(), count, end, count));
+            EXPECT_EQ(joyeer_string_compare_abi(end, count, other.data(), count), 1);
+            EXPECT_EQ(joyeer_string_compare_abi(other.data(), count, end, count), -1);
+            EXPECT_EQ(joyeer_string_compare_abi(end, count, other.data(), count + 1), 1);
+            EXPECT_EQ(joyeer_string_compare_abi(other.data(), count + 1, end, count), -1);
+            end[count - 1] = 0;
+        }
+    }
+#if defined(_WIN32)
+    EXPECT_NE(VirtualFree(pages, 0, MEM_RELEASE), 0);
+#else
+    EXPECT_EQ(munmap(pages, pageSize * 2), 0);
+#endif
+}
+
 TEST(RuntimeBlackBoxTest, ComparisonAllocatesNothingAndConcatenationAllocatesOnce) {
     const auto baseline = joyeer_runtime_active_allocations();
     const std::string left = "left";
@@ -1069,6 +1162,32 @@ TEST(RuntimeBlackBoxTest, ConcatenationPreservesEveryByteAndIgnoresSourceLifetim
     joyeer_string_destroy_abi(&joined);
     EXPECT_EQ(joined.data, nullptr);
     EXPECT_EQ(joined.count, 0);
+}
+
+TEST(RuntimeBlackBoxTest, ConcatenationPreservesUnequalBlockTailsAndUnalignedInputs) {
+    alignas(8) std::array<uint8_t, 4098> left {};
+    alignas(8) std::array<uint8_t, 4101> right {};
+    for (size_t i = 0; i < left.size(); ++i) left[i] = static_cast<uint8_t>(i * 13 + i / 256);
+    for (size_t i = 0; i < right.size(); ++i) right[i] = static_cast<uint8_t>(i * 7 + i / 256 + 1);
+    for (const int64_t leftSize : {255, 256, 257, 1024, 4095, 4096, 4097}) {
+        SCOPED_TRACE(leftSize);
+        for (const int64_t rightSize : {0, 255, 257, 319, 1024, 1025, 4096, 4097}) {
+            SCOPED_TRACE(rightSize);
+            const auto baseline = joyeer_runtime_active_allocations();
+            JoyeerString joined {};
+            joyeer_string_concat_abi(&joined, left.data() + 1, leftSize,
+                    rightSize != 0 ? right.data() + 3 : nullptr, rightSize);
+            EXPECT_EQ(joyeer_runtime_active_allocations(), baseline + 1);
+            EXPECT_EQ(joined.count, leftSize + rightSize);
+            EXPECT_NE(joined.data, nullptr);
+            if (joined.data && joined.count == leftSize + rightSize) {
+                EXPECT_EQ(std::memcmp(joined.data, left.data() + 1, leftSize), 0);
+                EXPECT_EQ(std::memcmp(joined.data + leftSize, right.data() + 3, rightSize), 0);
+            }
+            joyeer_string_destroy_abi(&joined);
+            EXPECT_EQ(joyeer_runtime_active_allocations(), baseline);
+        }
+    }
 }
 
 TEST(RuntimeBlackBoxTest, ConvertsByteValuesToOneByteStrings) {

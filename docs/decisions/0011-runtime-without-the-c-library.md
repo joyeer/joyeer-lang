@@ -1,9 +1,8 @@
 # 0011: The runtime without the C library (Tier 2)
 
-- Status: accepted and implemented in stage 10 of the
-  [runtime plan](../plan/0008-runtime-in-joyeer.md) (decided and built 2026-11-08). Verified on
-  Windows x64 and Linux x86-64 (Ubuntu under WSL2, the full suite), and on
-  [Windows ARM64 and Linux AArch64 (WSL2)](../building.md#toolchain-library-layout).
+- Status: accepted and implemented (decided and built 2026-11-08). See the
+  [runtime migration validation](../impl/runtime.md#runtime-migration-validation)
+  for the native platform gates.
 - Spec: [§19.4.5](../../specs/19-c-interop.md#1945-compiler-intrinsics)
   defines the syscall and target-architecture intrinsics.
 
@@ -152,7 +151,8 @@ stable system-call ABI to use). File I/O uses `openx_np` with `O_CLOEXEC`,
 
 ## Evidence
 
-The [platform gates and performance status](../plan/0008-runtime-in-joyeer.md) distinguish
-native execution from cross-target inspection. The [Linux AArch64 R0 comparison](../../tests/perf/README.md#r0-on-linux-aarch64)
-exceeds the performance limit on several rows. The library `Array` and `Dict` still call
-the measured ABI, so those rows are not exempt merely because the types are now library code.
+The [native platform gates](../impl/runtime.md#runtime-migration-validation)
+and [same-host R0 results](../../tests/perf/README.md#r0-on-windows-x64)
+record functional and performance validation separately. The library
+`Array` and `Dict` still call the measured ABI; their R0 rows were not
+exempted on account of moving the public types into the library.

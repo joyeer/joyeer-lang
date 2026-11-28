@@ -8,8 +8,8 @@
 
 `print` of a `Double` wrote `%.17g` and of a `Float` `%.9g` through `printf`, which a
 Joyeer runtime cannot call (variadic) and a libc-free runtime (Tier 2) cannot
-depend on. [The runtime plan](../plan/0008-runtime-in-joyeer.md) D6 asked for the same
-bytes from Joyeer code, proven against the C library.
+depend on. The runtime migration required the same bytes from Joyeer code,
+proven against the C library.
 
 ## Decision
 

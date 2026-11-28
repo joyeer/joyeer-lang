@@ -12,7 +12,7 @@ A C boundary for the toolchain-controlled runtime context that is accepted on ev
 with designed contracts for native memory before any source syntax is added. This plan does not add
 user FFI.
 
-Related: [runtime-in-joyeer](0008-runtime-in-joyeer.md),
+Related: [runtime implementation](../impl/runtime.md),
 [standard modules](../../specs/12-modules.md#125-standard-modules), and
 [decision 0033](../decisions/0033-native-library-names.md) (supplying link inputs).
 

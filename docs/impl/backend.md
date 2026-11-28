@@ -526,11 +526,10 @@ calling-convention, and initialization contract.
 
 ## 4. Runtime boundary
 
-The C11 [runtime](runtime.md) owns process startup, checked
-arithmetic and bounds helpers, value storage, collections, printing and
-allocation-balance checking. It is a static archive linked into generated
-programs, not a dependency on LLVM/LLD. The
-[runtime plan](../plan/0008-runtime-in-joyeer.md) replaces it with Joyeer.
+The [runtime](runtime.md) owns process startup, value storage, collections,
+printing, panics, and allocation-balance checking. The build-tree compiler
+emits the Joyeer objects for the static archive linked into generated
+programs. The archive has no LLVM/LLD dependency.
 
 The emitter calls the runtime only for `print`, the byte conversions, string,
 array and dictionary operations, ownership helpers, panics and the program

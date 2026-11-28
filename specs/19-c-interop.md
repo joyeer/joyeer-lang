@@ -284,6 +284,7 @@ function values (§5.6.1).
 | `joyeer_intrinsic_load_u8` / `_u16` / `_u32` / `_u64` | `(address: Int) -> UInt8` / `UInt16` / `UInt32` / `UInt64` | Little-endian load of that width |
 | `joyeer_intrinsic_store_u8` / `_u16` / `_u32` / `_u64` | `(address: Int, value: UInt8` / `UInt16` / `UInt32` / `UInt64`) `-> Void` | Little-endian store of that width |
 | `joyeer_intrinsic_atomic_add` | `(address: Int, delta: Int) -> Int` | Sequentially consistent add; returns the previous value |
+| `joyeer_intrinsic_atomic_add_relaxed` | `(address: Int, delta: Int) -> Int` | Atomically adds modulo 2^64 and returns the previous value of the word. System scope, with no acquire, release, or sequentially consistent ordering |
 | `joyeer_intrinsic_atomic_load` | `(address: Int) -> Int` | Sequentially consistent load of an 8-byte word |
 | `joyeer_intrinsic_atomic_exchange` | `(address: Int, value: Int) -> Int` | Sequentially consistent exchange; stores `value` and returns the previous value |
 | `joyeer_intrinsic_atomic_cmpxchg` | `(address: Int, expected: Int, desired: Int) -> Int` | Sequentially consistent compare-and-swap: stores `desired` if the word equals `expected`; returns the value found (so it succeeded when that equals `expected`) |
@@ -307,9 +308,12 @@ The generic layout intrinsics (`joyeer_intrinsic_size_of`, `_align_of`,
 `_move_in`, `_move_out`, `_destroy_at`, `_stack_slot`, `_needs_destroy`, `_callback_address`) are a separate family: they are not
 `@c_extern` imports and need no declaration (§20.12.5).
 
-Loads and stores need no alignment. The atomic add requires an 8-byte-aligned
-location. The operations assume a little-endian target; the supported targets
-are. An address from `address_of` is meaningful only while the array it came
+Non-atomic loads and stores need no alignment. The atomic operations require
+initialized, live, 8-byte-aligned storage, writable for operations that
+modify it. The relaxed add must not race plain or overlapping mixed-width
+accesses. Neither atomic add checks for signed overflow (§5.2).
+The operations assume a little-endian target; the supported targets are.
+An address from `address_of` is meaningful only while the array it came
 from is alive and unmodified in size, and the language does not track that.
 Nothing checks that an address points at memory the program may access: these
 operations can read and write anywhere, so a unit that uses them takes on the

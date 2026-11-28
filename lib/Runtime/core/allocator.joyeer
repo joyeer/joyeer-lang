@@ -36,8 +36,28 @@ private func literalAddress(text: String): Int
 @c_extern(symbol: "joyeer_intrinsic_static_slot")
 private func staticSlot(index: Int): Int
 
+@c_extern(symbol: "joyeer_intrinsic_atomic_add_relaxed")
+private func atomicAddRelaxed(address: Int, delta: Int): Int
+
 @c_extern(symbol: "joyeer_intrinsic_atomic_add")
 private func atomicAdd(address: Int, delta: Int): Int
+
+@platform(windows)
+@c_extern(symbol: "joyeer_intrinsic_target_architecture")
+private func targetArchitecture(): Int
+
+@c_extern(symbol: "joyeer_intrinsic_atomic_load")
+private func atomicLoad(address: Int): Int
+
+@platform(windows)
+private func prefersRelaxedAccounting(): Bool {
+    return targetArchitecture() == 2
+}
+
+@platform(linux, macos)
+private func prefersRelaxedAccounting(): Bool {
+    return false
+}
 
 @c_extern(symbol: "joyeer_intrinsic_load_u64")
 private func load64(address: Int): UInt64
@@ -155,7 +175,9 @@ private func request(size: Int): Int {
 }
 
 private func count(delta: Int): Int {
-    return atomicAdd(address: staticSlot(index: counterSlot), delta: delta)
+    let address = staticSlot(index: counterSlot)
+    if prefersRelaxedAccounting() { return atomicAddRelaxed(address: address, delta: delta) }
+    return atomicAdd(address: address, delta: delta)
 }
 
 // The allocator state, created with the first region on first use.
@@ -373,5 +395,6 @@ public func release(address: Int, size: Int): Void {
 
 @c_export(symbol: "joyeer_runtime_active_allocations")
 public func activeAllocations(): Int {
+    if prefersRelaxedAccounting() { return atomicLoad(address: staticSlot(index: counterSlot)) }
     return count(delta: 0)
 }

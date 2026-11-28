@@ -1,6 +1,6 @@
 # Runtime Implementation
 
-The runtime is declared in `lib/Runtime/include/joyeer/runtime.h`. Almost all of it is Joyeer
+The runtime is declared in `lib/Runtime/include/joyeer/runtime.h`. It is written in Joyeer
 (`lib/Runtime/core/`): UTF-8 validation, string equality and ordering, owned strings,
 arrays, dictionaries, the native buffer helpers, `print` for every scalar,
 `joyeer_panic`, the allocator with its leak counter, and the program entry. The
@@ -14,8 +14,7 @@ The runtime is not offered as separately selectable `abi`, `core`, or `std`
 profiles. Programs depend on the target's C runtime and startup/link inputs;
 freestanding, kernel, embedded, and no-libc profiles are not supported.
 
-The [runtime plan](../plan/0008-runtime-in-joyeer.md) tracks the remaining
-runtime work. The [standard modules](../../specs/12-modules.md#125-standard-modules)
+The [standard modules](../../specs/12-modules.md#125-standard-modules)
 are distinct from the runtime archive and use the [fern](fern.md) source-module workflow.
 The [C binding implementation](c-interop.md) supports the restricted
 by-value scalar runtime-source boundary of [§19](../../specs/19-c-interop.md).
@@ -38,7 +37,15 @@ check and load, and the others call `joyeer_string_concat_abi`, `joyeer_string_e
 `joyeer_string_compare_abi` and the owned-array creation API by their Int signatures.
 String ordering normalizes a nonzero `memcmp` result to -1 or 1. Length
 breaks ties when the common prefix is equal, including when it is empty.
+On Windows ARM64, equality and ordering for an 8- to 16-byte range
+compare two unaligned words covering the common prefix without reading past
+either input.
+Ordering byte-swaps the first unequal word to compare its bytes in order.
 See the [macOS ARM64 comparison](../../tests/perf/README.md#r0-on-macos-arm64).
+On Windows ARM64, concatenation interleaves 64-byte copies when both inputs
+are 256 to 4096 bytes; the remaining bytes and other sizes use bulk copy.
+The result still owns one tracked allocation. Other targets use bulk copy
+for the entire concatenation.
 
 Dictionary lookup and replacement share a linear scan. It checks the signed
 last-entry address before reading any key, then advances by the nonnegative
@@ -81,6 +88,41 @@ the C arithmetic operation. The generated LLVM checks have the same behavior
 at every optimization level. Diagnostics distinguish `integer division by
 zero`, `integer remainder by zero`, `integer division overflow`, and `integer
 remainder overflow`.
+
+## Runtime migration validation
+
+The static archive contains only Joyeer-emitted objects (`RuntimeArchiveMembers`).
+The per-object symbol gates check the exported `runtime.h`/`native.h` ABI
+and allowed imports. The linked `System` gates check Win32-only own-entry
+programs on Windows, glibc startup plus compiler support on Linux, and
+libSystem without stdio on macOS. See [decision 0011](../decisions/0011-runtime-without-the-c-library.md)
+for the allowed dependencies.
+
+The native x86-64 Debug and Release [validator results](../decisions/0031-equatable.md#platform-validation)
+are from Windows and Linux (WSL2) at `5d75dad`. The
+[macOS ARM64 validation](fern.md#macos-arm64-toolchain-validation) records
+the newer SDK and descriptor/no-stdio results.
+
+Plan 0008 closed on 2026-11-28. The Windows ARM64 performance follow-up used
+`6dc9e736` plus the target-scoped tuning and LLVM/LLD 22.1.8. The final
+unfiltered `scripts/validate.py` runs on Windows 11 build 26730 (MSVC
+14.52.37025) and Ubuntu 26.04.1/WSL2 passed without retries:
+
+| Platform | Debug CTest | Release CTest | Root `fern test` per configuration |
+|---|---:|---:|---:|
+| Windows ARM64 | 2319/2319 | 2318/2318 | 7/7 |
+| Linux AArch64 | 2297/2297 | 2296/2296 | 7/7 |
+
+These runs included the archive and per-object symbol gates and the
+platform's linked `System` import checks. The Windows run also covered own
+entry and the ARM64 private memory helpers; Linux covered the AArch64
+startup-import rejection fixtures.
+
+The [R0 performance results](../../tests/perf/README.md#r0-on-windows-x64)
+compare all twelve rows against the frozen C runtime at `-O2`, on the same
+machine for each pair. All five platforms met the 10% limit without a
+performance exception. A benchmark does not replace an unfiltered native
+Debug and Release validation or certify another architecture.
 
 ## Threads
 
@@ -184,7 +226,10 @@ layout and clone/destroy callbacks. On the current 64-bit layout, private
 headers occupy 24 bytes for arrays and 72 bytes for dictionaries, before
 payload and allocator overhead. These callbacks can introduce indirect
 calls without source-level protocol dispatch. Allocation/free updates a
-sequentially consistent atomic balance counter; this is accounting, not reference counting.
+atomic balance counter; this is accounting, not reference counting or
+synchronization of other state. Windows ARM64 uses relaxed updates and a
+sequentially consistent snapshot load; other targets keep sequentially
+consistent adds ([decision 0017](../decisions/0017-runtime-thread-safety.md#the-counter)).
 
 Joyeer IR `copy`, `take`, and `destroy` operations lower to generated per-type
 LLVM helpers, which recurse through structs and tagged payloads and call

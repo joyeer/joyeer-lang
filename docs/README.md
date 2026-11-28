@@ -21,7 +21,7 @@ Explanations and plans do not add language rules or implementation guarantees.
 | Use the first local project-manager version | [impl/fern.md](impl/fern.md) |
 | Use the optional miniz-backed ZIP library | [Compression](impl/compression.md) |
 | Disassemble Java classes and JARs with an AI agent | [moss](../tools/moss/README.md) and its [skill](../tools/moss/skills/moss/SKILL.md) |
-| Track runtime work and see the public library | [Runtime in Joyeer](plan/0008-runtime-in-joyeer.md) and [Standard modules](../specs/12-modules.md#125-standard-modules) |
+| Understand the runtime and public library | [Runtime implementation](impl/runtime.md) and [Standard modules](../specs/12-modules.md#125-standard-modules) |
 | See how the compiler finds the standard library | [Compiler CLI](impl/backend.md#2-cli) |
 | See a larger program (a Markdown web server over the provisional [TCP API](../specs/18-host.md#186-tcp-networking)) | [example/](../example/README.md) |
 | Build from source | [building.md](building.md) |
@@ -74,7 +74,6 @@ iteration, a progress log, and deletion once every item is done. Start from the
 |---|---|
 | [0001](plan/0001-package-manager.md) | Package manager: native and release gates, cache publication and cleanup, remote packages |
 | [0002](plan/0002-c-interop.md) | C interoperation: x86-64 ABI evidence and scoped native-memory contracts |
-| [0008](plan/0008-runtime-in-joyeer.md) | The runtime in Joyeer: remaining platform evidence, the R0 performance gate, and macOS `System` without stdio |
 
 ## Decisions
 

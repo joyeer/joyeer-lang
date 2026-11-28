@@ -55,6 +55,153 @@ be compared against a baseline on the same machine and configuration.
 Record the numbers in the decision or the pull request that changes the runtime, with the machine,
 the operating system and the build configuration.
 
+### R0 on Windows x64
+
+On 2026-11-27, the `456b78d9` harness was compiled once with
+`cl /O2 /Ob2 /MT` and linked against the frozen C runtime and the
+`00b245a3` Release Joyeer archive on an AMD EPYC 7763. The C runtime
+used the same flags and did not include `entry.c`. Fifteen full pairs
+alternated A/B order on one pinned core; minima and medians agree
+within about 1% in every row.
+
+| Benchmark | C median (ns/op) | Joyeer median (ns/op) | Joyeer / C |
+|---|---:|---:|---:|
+| String equal, equal, 16 B | 5.63 | 5.63 | 1.00 |
+| String compare, last byte differs, 16 B | 5.32 | 6.26 | 1.18 |
+| String concat + destroy, 16 B | 43.50 | 21.97 | 0.51 |
+| String clone + destroy, 16 B | 40.80 | 18.81 | 0.46 |
+| String equal, equal, 1024 B | 33.90 | 33.88 | 1.00 |
+| String compare, last byte differs, 1024 B | 34.35 | 34.56 | 1.01 |
+| String concat + destroy, 1024 B | 74.11 | 40.89 | 0.55 |
+| String clone + destroy, 1024 B | 57.08 | 28.13 | 0.49 |
+| Array append, grow from empty (`Int`) | 8.88 | 9.27 | 1.04 |
+| Array clone + destroy, 1000 elements with callbacks | 5.72 | 3.13 | 0.55 |
+| Dictionary set, 1000 distinct `Int` keys | 1394.60 | 1370.00 | 0.98 |
+| Dictionary find, last of 1000 `Int` keys | 2806.00 | 2658.75 | 0.95 |
+
+Both ordering implementations call the same `libvcruntime` `memcmp`
+and run nearly the same instructions on the negative-result path. Moving
+the C comparator from 64-byte alignment to offsets 16, 32, or 48 changed
+its cost from 5.32 to 5.95 ns/op at every offset, so the 6.26 ns Joyeer
+result is 1.05 times C there. Shifting C equality had the reverse effect:
+6.26 ns/op versus the original 5.63. No runtime change or exception was
+needed for these placement effects.
+
+### R0 on Linux x86-64
+
+On 2026-11-28, both benchmark executables ran natively on the same AMD EPYC
+9V74 KVM guest (Ubuntu 24.04.5, kernel `6.12.115-adc.2`, glibc 2.39,
+transparent huge pages in `madvise` mode). GCC/G++ 13.3.0 built the frozen
+`456b78d9` C `runtime.c` and one harness object at `-O2`. Each executable
+linked that harness object against its own runtime with GNU ld 2.42.
+The `6dc9e736` candidate was emitted as x86-64 ELF at `-O2 -g0` by the
+unmodified runtime sources and compiler built on AArch64 WSL2. The installed
+LLVM 22.1.8 X86 backend was registered and selected with a temporary
+build-only shim; execution and timing did not use emulation. This is native
+benchmark evidence, not a new full native compiler validation.
+
+The repeat below used the original unpadded executables, pinned to CPU 1
+for 15 full pairs, reversing A/B order each round. Each value summarizes
+the harness's best of seven repetitions per run. Both smokes and every
+full run exited successfully with a balanced allocator.
+
+| Benchmark | C median/min (ns/op) | Joyeer median/min (ns/op) | Joyeer / C median/min |
+|---|---:|---:|---:|
+| String equal, equal, 16 B | 3.84 / 3.83 | 3.56 / 3.55 | 0.927 / 0.927 |
+| String compare, last byte differs, 16 B | 4.36 / 4.10 | 4.63 / 4.36 | 1.062 / 1.063 |
+| String concat + destroy, 16 B | 16.80 / 16.66 | 14.77 / 14.48 | 0.879 / 0.869 |
+| String clone + destroy, 16 B | 13.62 / 13.51 | 12.11 / 11.48 | 0.889 / 0.850 |
+| String equal, equal, 1024 B | 12.32 / 12.22 | 12.73 / 12.60 | 1.033 / 1.031 |
+| String compare, last byte differs, 1024 B | 10.82 / 10.64 | 10.71 / 10.53 | 0.990 / 0.990 |
+| String concat + destroy, 1024 B | 42.08 / 41.18 | 31.36 / 30.94 | 0.745 / 0.751 |
+| String clone + destroy, 1024 B | 21.04 / 20.74 | 20.18 / 19.74 | 0.959 / 0.952 |
+| Array append, grow from empty (`Int`) | 7.00 / 6.32 | 4.03 / 3.99 | 0.576 / 0.631 |
+| Array clone + destroy, 1000 elements with callbacks | 3.02 / 3.02 | 2.74 / 2.74 | 0.907 / 0.907 |
+| Dictionary set, 1000 distinct `Int` keys | 559.64 / 559.08 | 210.60 / 209.64 | 0.376 / 0.375 |
+| Dictionary find, last of 1000 `Int` keys | 1369.64 / 1362.31 | 387.61 / 387.40 | 0.283 / 0.284 |
+
+The first 15 pairs passed all median ratios but missed the short unequal
+compare by minimum (4.37 / 3.91 ns, ratio 1.118). The C minimum did not
+recur. A diagnostic relink of the same objects matched the comparator
+entry offsets modulo 64, verified the function bodies and glibc were
+unchanged, and ran 15 full pairs per placement alongside the unpadded
+repeat. None of the 60 placement-matched compare pairs exceeded 1.10.
+
+| Matched offset | C median/min (ns/op) | Joyeer median/min (ns/op) | Joyeer / C median/min |
+|---|---:|---:|---:|
+| 0 | 4.37 / 4.09 | 4.06 / 3.64 | 0.929 / 0.890 |
+| 16 | 4.36 / 4.09 | 4.36 / 4.09 | 1.000 / 1.000 |
+| 32 | 4.69 / 4.64 | 4.37 / 4.09 | 0.932 / 0.881 |
+| 48 | 4.90 / 4.64 | 4.64 / 4.37 | 0.947 / 0.942 |
+
+The unpadded repeat passes all rows by both median and minimum. The
+placement sweep shows layout sensitivity, but does not prove that entry
+alignment alone caused the original miss. No code change or performance
+exception was used. The Windows ARM64 tuning does not change the Linux
+x86-64 Release instructions or relocations in any of the five runtime
+archive members.
+
+### R0 on Windows ARM64
+
+On 2026-11-28, a Snapdragon X Elite X1E80100 running Windows 11 build 26730
+compared the `456b78d9` C runtime with the `6dc9e736` Release Joyeer archive
+(LLVM 22.1.8). MSVC ARM64 14.52.37025 compiled `runtime.c` and one harness
+object with `/O2 /Ob2 /MT`; the same harness object linked against each
+runtime. The first run used 15 full pairs pinned to CPU 3, reversing A/B
+order each round. Every run exited successfully with a balanced allocator.
+
+| Benchmark | C median/min (ns/op) | Joyeer median/min (ns/op) | Joyeer / C median/min |
+|---|---:|---:|---:|
+| String equal, equal, 16 B | 4.07 / 3.43 | 4.79 / 4.48 | 1.177 / 1.306 |
+| String compare, last byte differs, 16 B | 4.15 / 3.46 | 4.59 / 4.08 | 1.106 / 1.179 |
+| String concat + destroy, 16 B | 40.74 / 35.09 | 28.40 / 25.75 | 0.697 / 0.734 |
+| String clone + destroy, 16 B | 35.23 / 29.15 | 27.40 / 26.57 | 0.778 / 0.911 |
+| String equal, equal, 1024 B | 49.75 / 43.78 | 49.68 / 34.94 | 0.999 / 0.798 |
+| String compare, last byte differs, 1024 B | 48.13 / 44.77 | 47.58 / 31.35 | 0.989 / 0.700 |
+| String concat + destroy, 1024 B | 85.83 / 71.26 | 112.37 / 69.36 | 1.309 / 0.973 |
+| String clone + destroy, 1024 B | 65.49 / 59.91 | 87.60 / 83.85 | 1.338 / 1.400 |
+| Array append, grow from empty (`Int`) | 13.80 / 9.51 | 12.83 / 10.56 | 0.930 / 1.110 |
+| Array clone + destroy, 1000 elements with callbacks | 3.36 / 3.06 | 1.81 / 1.79 | 0.539 / 0.585 |
+| Dictionary set, 1000 distinct `Int` keys | 609.00 / 606.00 | 185.80 / 184.70 | 0.305 / 0.305 |
+| Dictionary find, last of 1000 `Int` keys | 1392.60 / 1184.80 | 333.75 / 318.60 | 0.240 / 0.269 |
+
+An independent ten-round run on that core with the same unmodified
+executables reproduced the short equality/ordering misses (1.110 and
+1.114 by median) and 1024-byte concat and clone misses (1.303 and 1.359
+by median). The array append miss did not reproduce (1.009 by median,
+0.745 by minimum).
+
+#### Windows ARM64 tuning
+
+Short comparisons cover 8 to 16 bytes with two unaligned word loads per
+input, and order the first differing word by its bytes. Medium
+concatenation interleaves 64-byte copies when both inputs are 256 to 4096
+bytes. The allocation counter uses relaxed atomic updates on this target
+only; the locks and thread lifecycle keep their original ordering.
+
+The final Windows-only build from `6dc9e736` plus these changes was linked
+against the same harness. A transitional build on CPU 3 passed all median
+ratios but produced several minimum misses in an unstable clock period;
+an earlier candidate on CPU 8 also had a 1.191 median for 1024-byte
+concat. The final unpadded build, 15 full pairs pinned to CPU 8 with
+alternating order, meets the threshold by both median and minimum.
+All runs finished with a balanced allocator, and no exceptions were used.
+
+| Benchmark | C median/min (ns/op) | Joyeer median/min (ns/op) | Joyeer / C median/min |
+|---|---:|---:|---:|
+| String equal, equal, 16 B | 7.62 / 7.61 | 5.92 / 5.92 | 0.777 / 0.778 |
+| String compare, last byte differs, 16 B | 7.62 / 7.61 | 6.77 / 6.77 | 0.888 / 0.890 |
+| String concat + destroy, 16 B | 70.40 / 70.30 | 54.33 / 47.87 | 0.772 / 0.681 |
+| String clone + destroy, 16 B | 63.66 / 63.58 | 54.25 / 54.18 | 0.852 / 0.852 |
+| String equal, equal, 1024 B | 88.17 / 88.10 | 89.03 / 88.93 | 1.010 / 1.009 |
+| String compare, last byte differs, 1024 B | 87.32 / 87.23 | 89.00 / 88.95 | 1.019 / 1.020 |
+| String concat + destroy, 1024 B | 159.16 / 158.94 | 171.36 / 163.51 | 1.077 / 1.029 |
+| String clone + destroy, 1024 B | 117.85 / 117.75 | 129.03 / 126.31 | 1.095 / 1.073 |
+| Array append, grow from empty (`Int`) | 22.95 / 22.33 | 21.47 / 20.12 | 0.936 / 0.901 |
+| Array clone + destroy, 1000 elements with callbacks | 8.84 / 8.83 | 5.17 / 5.17 | 0.585 / 0.586 |
+| Dictionary set, 1000 distinct `Int` keys | 1746.20 / 1743.20 | 531.70 / 478.90 | 0.304 / 0.275 |
+| Dictionary find, last of 1000 `Int` keys | 3413.00 / 3410.50 | 902.40 / 899.85 | 0.264 / 0.264 |
+
 ### R0 on macOS ARM64
 
 On 2026-11-28 on a native Apple M3 Pro (`Mac15,6`, macOS 27.0.1 build 26A434),
@@ -118,7 +265,7 @@ This does not satisfy the 10% gate. AArch64 disassembly shows the candidate
 append includes a division for the explicit overflow precheck in `byteCount`,
 which the C baseline checks with multiply-high. It is a profiling lead, not
 proof that the precheck accounts for all the gaps. The Linux x86-64 and macOS
-ARM64 performance gates are separate.
+ARM64 results are separate.
 
 #### Collection hot-path follow-up
 
@@ -196,6 +343,13 @@ unchanged: opportunistic Linux mapping reservation and remapping avoid growth
 copies. The allocator computes the same small classes with constant shifts
 instead of a variable division; it does not specialize string clone for the
 benchmark size. Neither change removes arithmetic overflow checks.
+
+The Windows ARM64 tuning was kept off Linux: applying the short-compare
+changes here shifted unrelated code and regressed 1024-byte clone despite
+keeping the same clone algorithm. After restoring the original Linux
+paths, the linked Release text was byte-identical to the `6dc9e736`
+control. The final 15 pinned pairs against frozen C passed every row,
+with a slowest median/minimum ratio of 1.053/1.048 (1024-byte concat).
 
 ## Comparing two builds
 

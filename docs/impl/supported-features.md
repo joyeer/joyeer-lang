@@ -150,9 +150,9 @@ the filesystem retry and prefix-reader changes based on `8289622` passed
 CTest 2023/2023 and `fern test` 7/7 in each configuration, without reruns,
 using LLVM 22.1.8 and SDK 26.5. The run covered Compression, moss, and the
 macOS ABI, exact error-code and interrupted-call checks. Intel and universal
-macOS builds are rejected at configure time. Windows and Linux platform
-acceptance beyond the recorded runs is tracked in the
-[runtime plan](../plan/0008-runtime-in-joyeer.md#phase-3-remaining-platforms).
+macOS builds are rejected at configure time. See the
+[runtime migration validation](runtime.md#runtime-migration-validation) for
+the platform and import checks.
 See [reader allocation costs](runtime.md#reader-allocation-costs) for the
 measured prefix and stdin tradeoffs.
 

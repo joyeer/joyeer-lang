@@ -14,10 +14,46 @@
 @c_extern(symbol: "memcmp")
 private func memoryCompare(left: Int, right: Int, count: Int): Int32
 
+@platform(windows)
+@c_extern(symbol: "joyeer_intrinsic_target_architecture")
+private func targetArchitecture(): Int
+
+@platform(windows)
+private func prefersShortWordCompare(): Bool {
+    return targetArchitecture() == 2
+}
+
+@platform(linux, macos)
+private func prefersShortWordCompare(): Bool {
+    return false
+}
+
+@c_extern(symbol: "joyeer_intrinsic_load_u64")
+private func load64(address: Int): UInt64
+
+// An unsigned comparison must consider the first byte first, not last.
+private func byteOrderWord(word: UInt64): UInt64 {
+    let pairsMask: UInt64 = 71777214294589695 // 0x00ff00ff00ff00ff
+    let halvesMask: UInt64 = 281470681808895 // 0x0000ffff0000ffff
+    let pairs = ((word >> 8) & pairsMask) | ((word & pairsMask) << 8)
+    let halves = ((pairs >> 16) & halvesMask) | ((pairs & halvesMask) << 16)
+    return (halves >> 32) | (halves << 32)
+}
+
+// For a prefix of 8 to 16 bytes, the head and tail cover it without reading past
+// either range. The overlapping bytes in the tail agree if the head was equal.
+private func lastWord(address: Int, count: Int): UInt64 {
+    return load64(address: ((address &as UInt64) + ((count - 8) as UInt64)) &as Int)
+}
+
 @c_export(symbol: "joyeer_string_equal_abi")
 public func stringEqual(leftData: Int, leftCount: Int, rightData: Int, rightCount: Int): Bool {
     if leftCount != rightCount { return false }
     if leftCount == 0 { return true }
+    if prefersShortWordCompare() && leftCount >= 8 && leftCount <= 16 {
+        return load64(address: leftData) == load64(address: rightData) &&
+            lastWord(address: leftData, count: leftCount) == lastWord(address: rightData, count: leftCount)
+    }
     return memoryCompare(left: leftData, right: rightData, count: leftCount) == 0
 }
 
@@ -27,7 +63,18 @@ public func stringEqual(leftData: Int, leftCount: Int, rightData: Int, rightCoun
 public func stringCompare(leftData: Int, leftCount: Int, rightData: Int, rightCount: Int): Int {
     var common = rightCount
     if leftCount < rightCount { common = leftCount }
-    if common != 0 {
+    if prefersShortWordCompare() && common >= 8 && common <= 16 {
+        let leftHead = load64(address: leftData)
+        let rightHead = load64(address: rightData)
+        if leftHead != rightHead {
+            return if byteOrderWord(word: leftHead) < byteOrderWord(word: rightHead) { -1 } else { 1 }
+        }
+        let leftTail = lastWord(address: leftData, count: common)
+        let rightTail = lastWord(address: rightData, count: common)
+        if leftTail != rightTail {
+            return if byteOrderWord(word: leftTail) < byteOrderWord(word: rightTail) { -1 } else { 1 }
+        }
+    } else if common != 0 {
         let order = memoryCompare(left: leftData, right: rightData, count: common)
         if order != 0 {
             if order < 0 { return -1 }

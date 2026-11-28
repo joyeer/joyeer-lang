@@ -170,8 +170,10 @@ llvm::Value* Builder::emitIntrinsic(const intrinsic::Descriptor& descriptor,
             builder.CreateAlignedStore(arguments[1], address, llvm::MaybeAlign(1));
             return nullptr;
         case Operation::atomicAdd:
+        case Operation::atomicAddRelaxed:
             return builder.CreateAtomicRMW(llvm::AtomicRMWInst::Add, address, arguments[1],
-                    llvm::MaybeAlign(8), llvm::AtomicOrdering::SequentiallyConsistent);
+                    llvm::MaybeAlign(8), descriptor.operation == Operation::atomicAdd
+                            ? llvm::AtomicOrdering::SequentiallyConsistent : llvm::AtomicOrdering::Monotonic);
         case Operation::atomicLoad: {
             auto* load = builder.CreateAlignedLoad(builder.getInt64Ty(), address, llvm::MaybeAlign(8), temporary());
             load->setAtomic(llvm::AtomicOrdering::SequentiallyConsistent);
