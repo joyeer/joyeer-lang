@@ -8,11 +8,9 @@ general-purpose unsafe system.
 both annotations, bodyless imports, C-callable scalar exports, all §19.4 mappings,
 and the restricted buffer imports in §19.4.3.
 The example in §19.2 requires an explicitly authorized compilation context;
-it is not an ordinary application program. Native platform acceptance and
-the still-unsupported memory extensions are recorded in the
-[C binding implementation](../docs/impl/c-interop.md),
-[implemented surface](../docs/impl/supported-features.md) and the separate
-[implementation plan](../docs/plan/0002-c-interop.md).
+it is not an ordinary application program. Native platform acceptance is
+recorded in the [C binding implementation](../docs/impl/c-interop.md).
+Section 19.10 defines the limits of the supported memory adapters.
 
 ### 19.1 Scope and authorization
 
@@ -174,12 +172,10 @@ is admissible only when its underlying type has one of the specified scalar
 representations. Similar names or sizes do not establish compatibility for
 an enum, aggregate, or pointer.
 
-This revision introduces no C-specific source aliases. Whether to add
-target-selected names such as `CInt`, `CLong`, or `CChar` remains a separate
-proposal; those names are not reserved here. A binding author must select
-the target-correct fixed-width type or use a C shim with an explicit
-fixed-width interface. Unknown target properties must be diagnosed rather
-than guessed.
+This boundary does not add C-specific source aliases such as `CInt`, `CLong`,
+or `CChar`; those names are not reserved. A binding author must select the
+target-correct fixed-width type or use a C shim with an explicit fixed-width
+interface. Unknown target properties must be diagnosed rather than guessed.
 
 #### 19.4.2 Calling convention requirements
 
@@ -242,27 +238,29 @@ distinct parameter, and the parameter must be a `[UInt8]` that is borrowing or
 `inout`. Without `pointer:`, a borrowed `[UInt8]` keeps the pointer-and-count
 form of §19.4.3, and an `inout` `[UInt8]` is rejected.
 
+For example, on supported POSIX targets `read` takes its byte limit as `size_t`:
+
 ```joyeer
 @c_extern(symbol: "read", pointer: "buffer")
-func nativeRead(descriptor: Int32, buffer: inout [UInt8], count: Int): Int
+func nativeRead(descriptor: Int32, buffer: inout [UInt8], count: UInt64): Int64
 ```
 
 A borrowed buffer crosses as `const uint8_t*`; an `inout` buffer as `uint8_t*`
 to the array's own storage, which native code may write in place. The count of
-bytes valid at that address is the array's `count`; the signature carries any
-length the C function needs as an ordinary scalar parameter, and the binding
-author must not let it exceed the array's count. The native function must not
+bytes valid at that address is the array's `count`. The binding author must
+bound any native access to those bytes, whether its extent is fixed by the
+prototype or supplied as a scalar argument (§19.10). The native function must not
 retain the pointer, resize the array, or write beyond the count, and the
 compiler cannot check that it does not. An empty array may pass a null pointer.
-No NUL terminator is implied; a caller that needs a C string appends the `0`
-byte itself. Exclusivity and initialization rules for `inout` are those of
+No string terminator is implied; see §19.10 for explicit adapters.
+Exclusivity and initialization rules for `inout` are those of
 ordinary calls. Repeated declarations of one symbol must agree on which
 parameters are bare pointers and on their access effects.
 
-This lets a binding fill C structures that are laid out in a `[UInt8]` and read
-back with ordinary indexing. It is a deliberately small step toward the
-byte address-and-length pairs of §19.10, remains runtime-only, and adds no
-source-level pointer value, address arithmetic, or dereference.
+This lets a binding fill C structures laid out in a `[UInt8]` and read them back
+with ordinary indexing. For explicit address and length arguments, see §19.10.
+This form remains runtime-only and adds no source-level pointer value, address
+arithmetic, or dereference.
 
 #### 19.4.5 Compiler intrinsics
 
@@ -390,9 +388,8 @@ boundary. In particular:
 
 In particular, `String` is not `char*`: its current implementation preserves
 arbitrary bytes, including NUL and invalid UTF-8. Neither a string's storage
-layout nor its longer-term text design grants a C-string conversion.
-An explicit future C-string adapter must define encoding, terminators,
-embedded-NUL handling, ownership, and lifetime.
+layout nor its longer-term text design grants a C-string conversion. An explicit
+adapter must follow §19.10.
 
 ### 19.6 Ownership, errors, and control flow
 
@@ -489,8 +486,7 @@ int64_t joyeer_native_identity(int64_t value);
 int64_t joyeer_rt_identity(int64_t value);
 ```
 
-The broader scalar design also admits these declarations in an authorized
-runtime context; they are not part of the plan's first implementation slice:
+The scalar boundary also admits these declarations in an authorized runtime context:
 
 ```joyeer
 @c_extern(symbol: "joyeer_native_ready")
@@ -507,19 +503,71 @@ _Bool joyeer_native_ready(void);
 double joyeer_native_sample(float value, double scale);
 ```
 
-### 19.10 Deferred memory and ABI extensions
+### 19.10 Scoped native memory
 
-No address type, address-taking expression, dereference syntax, nullable
-pointer syntax, or public `unsafe` block is introduced here. The runtime-only
-`Int`-address intrinsics of §19.4.5 are not a pointer type.
-The no-reference model in [§4.8](04-memory.md#48-no-reference-types) remains
-unchanged. Raw addresses, general address-and-length pairs (§19.4.4 admits only
-bare byte pointers), output parameters, and owned native result storage need a separate accepted
-source representation and lifetime/initialization contract before they can
-appear in these signatures.
+The existing authorized buffer forms and explicit wrappers are the native-memory
+boundary ([decision 0038](../docs/decisions/0038-scoped-native-memory.md)). A
+buffer adapter lends access to caller storage only for the call; it does not
+pin the storage or grant the callee ownership. Joyeer enforces source access
+and initialization, not the native prototype, extent, alignment, or lifetime.
+The binding author is responsible for those parts of the native contract.
 
-The [memory-boundary proposal](../docs/plan/0002-c-interop.md#native-memory-implemented-boundary-and-remaining-design)
-tracks those decisions separately, including whether a mechanism remains
-runtime-only. It is not an implicit approval of `Optional` pointer layouts,
-C-compatible ordinary structs, callbacks, variadic calls, or a general
-user-facing unsafe system.
+- **Address and length.** Use §19.4.3's fixed pointer and count convention when
+  it matches the C prototype. Otherwise use a bare byte pointer (§19.4.4) or a C
+  shim. Pass by-value lengths as explicit scalars in the required type, units,
+  and position. A pointer to an in/out length uses a separate initialized
+  `pointer:` buffer with exclusive access. There is no storable region or
+  automatic argument reordering.
+- **Writable bytes.** Lend an already initialized `[UInt8]` through an exclusive
+  `pointer:` parameter. The wrapper must establish that the native write extent,
+  measured in bytes, fits within the array's `count`, not its reserved capacity.
+  This applies to fixed-size outputs and to lengths in other units. If native code
+  reports a written prefix, use it only after interpreting the status and
+  establishing its bound from the documented native guarantee or an explicit
+  check. Report partial progress on error only if the native contract defines
+  a valid prefix for that error and the Joyeer API reports it as such. A write
+  does not resize the array or provide rollback. No adapter lends uninitialized
+  byte storage or lets C set an array's initialized length.
+- **Nullability.** An empty borrowed or bare buffer may pass a null data pointer;
+  zero extent permits no dereference, regardless of the address. Emptiness is
+  not a presence test and cannot select a null or non-null address. Where an
+  API distinguishes absent from present-but-empty, a C shim can take a separate
+  presence flag and select null or a suitable non-null address explicitly. An
+  existing runtime-only address carrier may also supply the required address
+  where §19.5 permits it. `Optional` does not represent a nullable C pointer.
+- **Owned results.** Use the managed `initializing` outputs of §19.4.3 or copy
+  into Joyeer-owned storage. An `initializing` output remains valid for
+  destruction on every return. A foreign allocation cannot become a managed
+  handle. When the native API transfers ownership, even on an error path, the
+  adapter must arrange exactly one release with the matching deallocator. It
+  releases the storage itself or explicitly transfers that obligation to a
+  native resource owner; it never frees borrowed storage. Arbitrary owned
+  pointer results and general output pointers are not admitted.
+- **Resources.** A wrapper may keep a local token and close it itself. A checked API
+  that exposes resource ownership hides the token in a noncopyable owner and
+  publishes that owner only after successful acquisition. It distinguishes live
+  tokens from absent or invalid ones according to the native API; a successful
+  empty owner may have no token. A consuming close takes over the release
+  obligation and disarms that release in the owner's destructor. It reports
+  failure without reviving the owner or retrying a potentially recycled token,
+  and must honor any remaining cleanup obligations of the native API.
+  Destruction does not report close errors. See
+  [owned files and directories](18-host.md#189-owned-sequential-files-and-directories).
+- **Terminated strings.** When converting text, the wrapper selects the API's
+  encoding, rejects a zero code unit in the encoded payload, and appends a
+  single zero code unit in initialized storage. It may reuse storage already
+  known to meet that contract, including suitable `literal_address` data
+  (§19.4.5). Borrow bytes only for the call and use `inout` for mutable byte
+  buffers. For native output, establish a valid readable extent and copy what
+  is needed before that storage ceases to be valid. A retaining API needs
+  separately owned native storage, not a retained Joyeer borrow. There is no
+  implicit conversion; see [host path encoding](18-host.md#181-encoding-paths-and-ownership).
+
+The runtime's existing `Int`-address intrinsics and internal address carriers
+remain exceptions under §19.4.5 and §19.5. They do not introduce address types,
+address-taking or dereference syntax, nullable pointer values, or a public
+`unsafe` block. Neither the no-reference model ([§4.8](04-memory.md#48-no-reference-types))
+nor the rejected C signatures in §19.5 change. Typed C callbacks, cross-thread
+borrows, foreign-thread entry, and retention of managed buffers are not admitted
+by this boundary. The runtime-only callback intrinsics (§19.4.5, §20.12.5) and
+the thread and native-storage exceptions in §19.6 are unchanged.

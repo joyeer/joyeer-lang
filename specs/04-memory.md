@@ -604,13 +604,12 @@ standard library's host code can be written in Joyeer
 on the obligations of C for that code; the language checks nothing about the
 addresses, and none of it is reachable from ordinary programs.
 
-The [deferred memory-boundary proposal](../docs/plan/0002-c-interop.md#native-memory-implemented-boundary-and-remaining-design)
-must settle byte extents, read/write access, nullability, output
-initialization, retention, and allocator ownership before any address
-mechanism is admitted to ordinary code. Ordinary access effects, `Optional`,
-and managed aggregate layouts are not substitutes for those contracts.
-Importing a module whose units are authorized does not grant the importer
-native privileges.
+The [scoped native-memory contract](19-c-interop.md#1910-scoped-native-memory)
+limits byte extents, read/write access, nullability, retention, and ownership
+to explicit adapters in authorized units. It does not expose a memory region
+or an address that ordinary code can store. Ordinary access effects, `Optional`,
+and managed layouts do not imply C representations. Importing a module whose
+units are authorized does not grant the importer native privileges.
 
 ### 4.10 Return values & ownership escape
 
