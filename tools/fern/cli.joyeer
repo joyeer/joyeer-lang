@@ -8,6 +8,9 @@ struct CliOptions {
     let workspacePath: String
     let release: Bool
     let verbose: Bool
+    let offline: Bool
+    let frozen: Bool
+    let cacheToolchain: String
     let module: String
     let directory: String
     let name: String
@@ -42,7 +45,8 @@ func parseCli(args: [String]): Result<CliOptions, ToolError> {
     if meta && args.count != 1 {
         return .Err(ToolError(message: command + " must be used alone", pos: -1))
     }
-    let project = command == "check" || command == "build" || command == "run" || command == "test"
+    let project = command == "check" || command == "build" || command == "run" ||
+        command == "test" || command == "clean" || command == "lock"
     if !meta && !project && command != "init" {
         return .Err(ToolError(message: "unknown command: " + command + "; use fern --help", pos: -1))
     }
@@ -52,6 +56,9 @@ func parseCli(args: [String]): Result<CliOptions, ToolError> {
     var hasManifest = false
     var release = false
     var verbose = false
+    var offline = false
+    var frozen = false
+    var cacheToolchain = ""
     var module = ""
     var directory = ""
     var name = ""
@@ -75,8 +82,8 @@ func parseCli(args: [String]): Result<CliOptions, ToolError> {
             }
             break
         } else if argument == "--compiler" {
-            if !project || compiler.count != 0 {
-                return .Err(ToolError(message: "duplicate --compiler or --compiler is not valid for init", pos: -1))
+            if !project || command == "clean" || compiler.count != 0 {
+                return .Err(ToolError(message: "duplicate or invalid --compiler option for " + command, pos: -1))
             }
             compiler = cliValue(args: args, index: index + 1, option: argument)?
             index = index + 2
@@ -93,20 +100,35 @@ func parseCli(args: [String]): Result<CliOptions, ToolError> {
             }
             index = index + 2
         } else if argument == "--release" || argument == "--verbose" {
-            if !project || (argument == "--release" && release) || (argument == "--verbose" && verbose) {
+            if !project || command == "lock" || (argument == "--release" && release) ||
+                (argument == "--verbose" && (verbose || command == "clean")) {
                 return .Err(ToolError(message: "duplicate or invalid project option: " + argument, pos: -1))
             }
             if argument == "--release" { release = true }
             else { verbose = true }
             index = index + 1
         } else if argument == "--module" {
-            if !project || module.count != 0 {
+            if !project || command == "lock" || module.count != 0 {
                 return .Err(ToolError(message: "duplicate --module or --module is not valid for init", pos: -1))
             }
             module = cliValue(args: args, index: index + 1, option: argument)?
             if !validModuleName(name: module) {
                 return .Err(ToolError(message: "--module requires an exact logical module name", pos: -1))
             }
+            index = index + 2
+        } else if argument == "--offline" || argument == "--frozen" {
+            if !project || command == "clean" || command == "lock" ||
+                (argument == "--offline" && offline) || (argument == "--frozen" && frozen) {
+                return .Err(ToolError(message: "duplicate or invalid project option: " + argument, pos: -1))
+            }
+            if argument == "--offline" { offline = true }
+            else { frozen = true }
+            index = index + 1
+        } else if argument == "--cache-toolchain" {
+            if (command != "build" && command != "run" && command != "test") || cacheToolchain.count != 0 {
+                return .Err(ToolError(message: "duplicate or invalid --cache-toolchain option for " + command, pos: -1))
+            }
+            cacheToolchain = cliValue(args: args, index: index + 1, option: argument)?
             index = index + 2
         } else if argument == "--bin-dir" {
             if command != "build" || binDir.count != 0 {
@@ -175,8 +197,12 @@ func parseCli(args: [String]): Result<CliOptions, ToolError> {
             }
         }
     }
+    if cacheToolchain.count != 0 && binDir.count != 0 {
+        return .Err(ToolError(message: "--cache-toolchain cannot be combined with --bin-dir", pos: -1))
+    }
     return .Ok(CliOptions(command: command, compiler: compiler, manifestPath: manifestPath,
-        workspacePath: workspacePath, release: release, verbose: verbose, module: module,
+        workspacePath: workspacePath, release: release, verbose: verbose, offline: offline, frozen: frozen,
+        cacheToolchain: cacheToolchain, module: module,
         directory: directory, name: name, kind: kind, output: output, binDir: binDir, childArgs: childArgs))
 }
 
@@ -281,6 +307,10 @@ func printHelp() {
         "  fern --version\n" +
         "  fern init <directory> --name <module> [--kind source|bin|test] [--output <name>]\n" +
         "  fern check|build|run|test [--compiler <path>] [project options] [--module <name>]\n" +
+        "  fern clean [--manifest-path <project.toml> OR --workspace <workspace.toml>] [--module <name>] [--release] (Linux)\n" +
+        "  fern lock [--manifest-path <project.toml> OR --workspace <workspace.toml>] [--compiler <path>] (Linux)\n" +
+        "  --offline forbids package transport; --frozen keeps the existing lock and may fetch exact missing bytes.\n" +
+        "  --cache-toolchain <identity-file> opts into cached Linux native builds with a sealed toolchain.\n" +
         "Project options: --manifest-path <project.toml> OR --workspace <workspace.toml>, --release, --verbose\n" +
         "build --bin-dir <dir>: write each built executable to <dir>/<output> in place (no build-N generation).\n" +
         "Default input: project.toml in the current directory; no upward discovery.\n" +

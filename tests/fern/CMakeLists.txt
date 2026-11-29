@@ -124,6 +124,31 @@ fern_add_acceptance(TestRunner verifyTestRunner.cmake "compiler;process" 300)
 fern_add_acceptance(Unicode verifyUnicode.cmake "compiler;process;unicode" 180)
 fern_add_acceptance(Logic verifyLogic.cmake "cli;manifest;logic" 60)
 fern_add_acceptance(Concurrent verifyConcurrent.cmake "compiler;filesystem;process" 180)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    fern_add_acceptance(Clean verifyClean.cmake "filesystem;process" 120)
+    if(Python3_Interpreter_FOUND)
+        set(package_registry_option)
+        if(JOYEER_BUILD_COMPRESSION)
+            set(package_registry_option --registry)
+        endif()
+        add_test(NAME Fern.LockedPackages
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/verifyLockedPackages.py"
+                "${JOYEER_FERN_EXECUTABLE}" "$<TARGET_FILE:joyeer>" ${package_registry_option})
+        set_tests_properties(Fern.LockedPackages PROPERTIES LABELS "fern;native;acceptance;packages" TIMEOUT 120)
+        add_test(NAME Fern.BuildCache
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/verifyBuildCache.py"
+                "${JOYEER_FERN_EXECUTABLE}" "$<TARGET_FILE:joyeer>")
+        set_tests_properties(Fern.BuildCache PROPERTIES LABELS "fern;native;acceptance;cache" TIMEOUT 300)
+        find_program(JOYEER_PACKAGE_TEST_OPENSSL openssl)
+        if(JOYEER_PACKAGE_TEST_OPENSSL AND EXISTS "/usr/bin/git" AND EXISTS "/usr/bin/curl")
+            add_test(NAME Fern.PackageTransportHttps
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/verifyPackageTransport.py"
+                    "$<TARGET_FILE:FernPackageTransport>" /usr/bin/git "${JOYEER_PACKAGE_TEST_OPENSSL}"
+                    --fern "${JOYEER_FERN_EXECUTABLE}" --compiler "$<TARGET_FILE:joyeer>" ${package_registry_option})
+            set_tests_properties(Fern.PackageTransportHttps PROPERTIES LABELS "fern;native;acceptance;packages" TIMEOUT 120)
+        endif()
+    endif()
+endif()
 fern_add_acceptance(HostFailures verifyHostFailures.cmake "compiler;filesystem;process" 240)
 fern_add_acceptance(SelfBuild verifySelfBuild.cmake "compiler;self-build" 300)
 fern_add_acceptance(Installed verifyInstalled.cmake "compiler;packaging" 300)

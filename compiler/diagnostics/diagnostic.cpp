@@ -46,6 +46,7 @@ SourceContext resolveSourceContext(
 }
 
 void printSourceExcerpt(
+        std::ostream& output,
         int lineAt,
         int columnAt,
         const std::string& sourceLine,
@@ -63,11 +64,11 @@ void printSourceExcerpt(
         }
     }
     const auto lineText = std::to_string(lineAt + 1);
-    std::cout << "  " << lineText << " | " << expanded << '\n'
+    output << "  " << lineText << " | " << expanded << '\n'
               << std::string(lineText.size() + 3, ' ') << "| "
               << std::string(visualColumn, ' ') << '^';
-    if (length > 1) std::cout << std::string(length - 1, '~');
-    std::cout << '\n';
+    if (length > 1) output << std::string(length - 1, '~');
+    output << '\n';
 }
 
 } // namespace
@@ -182,58 +183,64 @@ void Diagnostics::reportError(ErrorLevel level, int lineAt, int columnAt, const 
 
 
 void Diagnostics::printErrors() {
-    for(auto error: errors) {
-        printError(error);
+    printErrors(std::cout);
+}
+
+void Diagnostics::printErrors(std::ostream& output) {
+    for (const auto& error : errors) {
+        printError(error, output);
     }
 }
 
-void Diagnostics::printError(ErrorMessage &error) {
+void Diagnostics::printError(const ErrorMessage& error, std::ostream& output) {
     if (error.hasSourceContext) {
         const auto* severity = error.level == ErrorLevel::report ? "warning" : "error";
-        std::cout << error.path << ':' << error.lineAt + 1 << ':' << error.columnAt + 1
+        output << error.path << ':' << error.lineAt + 1 << ':' << error.columnAt + 1
                   << ": " << severity;
-        if (!error.code.empty()) std::cout << '[' << error.code << ']';
-        std::cout << ": " << error.message << '\n';
+        if (!error.code.empty()) output << '[' << error.code << ']';
+        output << ": " << error.message << '\n';
 
         printSourceExcerpt(
+                output,
                 error.lineAt,
                 error.columnAt,
                 error.sourceLine,
                 error.length);
         for (const auto& note : error.notes) {
-            std::cout << error.path << ':' << note.lineAt + 1 << ':' << note.columnAt + 1
+            output << error.path << ':' << note.lineAt + 1 << ':' << note.columnAt + 1
                       << ": note: " << note.message << '\n';
             printSourceExcerpt(
+                    output,
                     note.lineAt,
                     note.columnAt,
                     note.sourceLine,
                     note.length);
         }
         if (error.help.has_value()) {
-            std::cout << "help: " << *error.help << '\n';
+            output << "help: " << *error.help << '\n';
         }
         if (error.fixIt.has_value()) {
-            std::cout << "fix-it: " << error.path << ':'
+            output << "fix-it: " << error.path << ':'
                       << error.fixLineAt + 1 << ':' << error.fixColumnAt + 1
                       << ':' << error.fixIt->length << ": \"";
             for (const auto character : error.fixIt->replacement) {
-                if (character == '\\' || character == '"') std::cout << '\\';
-                if (character == '\n') std::cout << "\\n";
-                else if (character == '\r') std::cout << "\\r";
-                else if (character == '\t') std::cout << "\\t";
-                else std::cout << character;
+                if (character == '\\' || character == '"') output << '\\';
+                if (character == '\n') output << "\\n";
+                else if (character == '\r') output << "\\r";
+                else if (character == '\t') output << "\\t";
+                else output << character;
             }
-            std::cout << '"' << '\n';
+            output << '"' << '\n';
         }
-        std::cout.flush();
+        output.flush();
         return;
     }
     if (!error.code.empty()) {
         const auto* severity = error.level == ErrorLevel::report ? "warning" : "error";
-        std::cout << severity << '[' << error.code << "]: "
+        output << severity << '[' << error.code << "]: "
                   << error.message << std::endl;
         return;
     }
     const auto* label = error.level == ErrorLevel::report ? "Warning" : "SyntaxError";
-    std::cout << label << "(line: " << error.lineAt << "):\n    " << error.message << std::endl;
+    output << label << "(line: " << error.lineAt << "):\n    " << error.message << std::endl;
 }

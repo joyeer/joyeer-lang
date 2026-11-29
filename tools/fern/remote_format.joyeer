@@ -1,0 +1,354 @@
+import Foundation
+
+struct LockedPackage {
+    let name: String
+    let kind: String
+    let identity: String
+    let digest: String
+}
+
+struct PackageLock {
+    let packages: [LockedPackage]
+    let edges: [String]
+}
+
+struct PackageFile {
+    let path: String
+    let offset: Int
+    let length: Int
+}
+
+let maximumLockBytes: Int = 1048576
+let maximumGitTreeBytes: Int = 68173848
+let maximumRegistryBytes: Int = 33554432
+private let gitTreeHeader: String = "fern-git-tree-v1\0"
+
+func packageFileLimit(kind: String): Int {
+    return if kind == "registry" { maximumRegistryBytes } else { maximumGitTreeBytes }
+}
+
+func packageFileSuffix(kind: String): String {
+    return if kind == "registry" { ".zip" } else { ".tree" }
+}
+
+struct PackagePayload {
+    let bytes: String
+    let files: [PackageFile]
+}
+
+func decodePackagePayload(kind: String, bytes: String): Result<PackagePayload, ToolError> {
+    if kind == "registry" { return decodeRegistryPackage(bytes: bytes) }
+    return .Ok(PackagePayload(bytes: bytes, files: parseGitPackageTree(bytes: bytes)?))
+}
+
+func packageError(message: String): ToolError {
+    return ToolError(message: message, pos: -1)
+}
+
+func packageFields(text: String, separator: UInt8, maximum: Int): [String] {
+    var fields: [String] = []
+    var start = 0
+    var index = 0
+    while index < text.count {
+        if text[index] == separator {
+            if fields.count + 1 == maximum { return [] }
+            &fields.append(element: substring(text: text, start: start, end: index))
+            start = index + 1
+        }
+        index = index + 1
+    }
+    &fields.append(element: substring(text: text, start: start, end: text.count))
+    return fields
+}
+
+private func packageDigit(byte: UInt8): Bool { return byte >= b'0' && byte <= b'9' }
+private func packageLower(byte: UInt8): Bool { return byte >= b'a' && byte <= b'z' }
+private func packageUpper(byte: UInt8): Bool { return byte >= b'A' && byte <= b'Z' }
+
+private func packageAlphaNumeric(byte: UInt8): Bool {
+    return packageDigit(byte: byte) || packageLower(byte: byte) || packageUpper(byte: byte)
+}
+
+func packageHex(text: String, length: Int): Bool {
+    if text.count != length { return false }
+    for byte in text.utf8() {
+        if !packageDigit(byte: byte) && (byte < b'a' || byte > b'f') { return false }
+    }
+    return true
+}
+
+private func packageNumber(text: String, maximum: Int): Int {
+    if text.count == 0 || text.count > 10 || (text.count > 1 && text[0] == b'0') { return -1 }
+    var number = 0
+    for byte in text.utf8() {
+        if !packageDigit(byte: byte) { return -1 }
+        number = number * 10 + byteToInt(value: byte) - 48
+        if number > maximum { return -1 }
+    }
+    return number
+}
+
+private func packageOrigin(origin: String): Bool {
+    if origin.count < 9 || substring(text: origin, start: 0, end: 8) != "https://" { return false }
+    let hostAndPort = packageFields(text: substring(text: origin, start: 8, end: origin.count),
+        separator: b':', maximum: 2)
+    if hostAndPort.count == 0 || hostAndPort[0].count > 253 { return false }
+    if hostAndPort.count == 2 {
+        let port = packageNumber(text: hostAndPort[1], maximum: 65535)
+        if port < 1 || port == 443 { return false }
+    }
+    let labels = packageFields(text: hostAndPort[0], separator: b'.', maximum: 127)
+    if labels.count == 0 { return false }
+    let tail = labels[labels.count - 1]
+    var alphabetic = false
+    for byte in tail.utf8() {
+        if packageLower(byte: byte) { alphabetic = true }
+    }
+    if !alphabetic { return false }
+    for label in labels {
+        if label.count == 0 || label.count > 63 || label[0] == b'-' || label[label.count - 1] == b'-' {
+            return false
+        }
+        for byte in label.utf8() {
+            if !packageLower(byte: byte) && !packageDigit(byte: byte) && byte != b'-' { return false }
+        }
+    }
+    return true
+}
+
+private func packageGitUrl(url: String): Bool {
+    if url.count < 10 || url.count > 2048 { return false }
+    var slash = 8
+    while slash < url.count && url[slash] != b'/' { slash = slash + 1 }
+    if slash == url.count || !packageOrigin(origin: substring(text: url, start: 0, end: slash)) { return false }
+    let parts = packageFields(text: substring(text: url, start: slash + 1, end: url.count),
+        separator: b'/', maximum: 64)
+    if parts.count == 0 { return false }
+    for part in parts {
+        if part.count == 0 || part == "." || part == ".." { return false }
+        for byte in part.utf8() {
+            if !packageAlphaNumeric(byte: byte) && byte != b'.' && byte != b'_' && byte != b'-' {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func packageFold(text: String): String {
+    var lower = ""
+    for byte in text.utf8() {
+        let folded = if packageUpper(byte: byte) { byte | 32 } else { byte }
+        lower = lower + byteToString(value: folded)
+    }
+    return lower
+}
+
+private func portablePackageComponent(name: String): Bool {
+    if name.count == 0 || name.count > 64 || name[name.count - 1] == b'.' ||
+        (!packageAlphaNumeric(byte: name[0]) && name[0] != b'_') { return false }
+    var stemEnd = name.count
+    var index = 0
+    while index < name.count {
+        let byte = name[index]
+        if !packageAlphaNumeric(byte: byte) && byte != b'_' && byte != b'-' && byte != b'.' { return false }
+        if byte == b'.' && stemEnd == name.count { stemEnd = index }
+        index = index + 1
+    }
+    return !manifestDeviceName(name: substring(text: name, start: 0, end: stemEnd))
+}
+
+func portablePackagePath(path: String): Bool {
+    if path.count == 0 || path.count > 1024 { return false }
+    let names = packageFields(text: path, separator: b'/', maximum: 32)
+    if names.count == 0 { return false }
+    for name in names {
+        if !portablePackageComponent(name: name) { return false }
+    }
+    return true
+}
+
+func validPackageIdentity(kind: String, identity: String): Bool {
+    let fields = packageFields(text: identity, separator: b'|', maximum: 3)
+    if fields.count != 3 { return false }
+    if kind == "git" {
+        return packageGitUrl(url: fields[0]) &&
+            (packageHex(text: fields[1], length: 40) || packageHex(text: fields[1], length: 64)) &&
+            (fields[2] == "." || portablePackagePath(path: fields[2]))
+    }
+    if kind != "registry" || !packageOrigin(origin: fields[0]) { return false }
+    let name = fields[1]
+    if name.count == 0 || name.count > 63 || !packageLower(byte: name[0]) { return false }
+    for byte in name.utf8() {
+        if !packageLower(byte: byte) && !packageDigit(byte: byte) && byte != b'-' { return false }
+    }
+    let pieces = packageFields(text: fields[2], separator: b'.', maximum: 3)
+    if pieces.count != 3 { return false }
+    for piece in pieces {
+        if packageNumber(text: piece, maximum: 2147483647) < 0 { return false }
+    }
+    return true
+}
+
+func parsePackageLock(text: String): Result<PackageLock, ToolError> {
+    if text.count > maximumLockBytes { return .Err(packageError(message: "fern.lock exceeds 1 MiB")) }
+    let lines = packageFields(text: text, separator: b'\n', maximum: 65794)
+    if lines.count == 0 || lines[0] != "fern-lock 1" {
+        return .Err(packageError(message: "unsupported fern.lock version"))
+    }
+    if lines.count < 3 || lines[lines.count - 1] != "" {
+        return .Err(packageError(message: "fern.lock must contain packages and end with LF"))
+    }
+    var packages: [LockedPackage] = []
+    var edges: [String] = []
+    var identities: [String: Bool] = [:]
+    var previousPackage = ""
+    var previousParent = ""
+    var previousChild = ""
+    var index = 1
+    while index + 1 < lines.count {
+        let line = lines[index]
+        let fields = packageFields(text: line, separator: b'|', maximum: 7)
+        if fields.count == 7 && fields[0] == "P" && edges.count == 0 && packages.count < 256 {
+            let name = fields[1]
+            let kind = fields[2]
+            let identity = fields[3] + "|" + fields[4] + "|" + fields[5]
+            let key = kind + "|" + identity
+            if !validModuleName(name: name) || !(previousPackage < name) ||
+                !validPackageIdentity(kind: kind, identity: identity) || !packageHex(text: fields[6], length: 64) {
+                return .Err(packageError(message: "invalid or noncanonical fern.lock package row"))
+            }
+            if match identities.get(key: key) { .Some(_) => true, .None => false } {
+                return .Err(packageError(message: "duplicate source identity in fern.lock"))
+            }
+            &identities[key] = true
+            &packages.append(element: LockedPackage(name: name, kind: kind, identity: identity, digest: fields[6]))
+            previousPackage = name
+        } else if fields.count == 3 && fields[0] == "E" && validModuleName(name: fields[1]) &&
+            validModuleName(name: fields[2]) &&
+            (previousParent < fields[1] || (previousParent == fields[1] && previousChild < fields[2])) {
+            &edges.append(element: line)
+            previousParent = fields[1]
+            previousChild = fields[2]
+        } else {
+            return .Err(packageError(message: "invalid or noncanonical fern.lock row"))
+        }
+        index = index + 1
+    }
+    if packages.count == 0 { return .Err(packageError(message: "fern.lock contains no package rows")) }
+    return .Ok(PackageLock(packages: packages, edges: edges))
+}
+
+func renderPackageLock(pins: borrowing [LockedPackage], edges: borrowing [String]): String {
+    var names: [String] = []
+    var byName: [String: String] = [:]
+    for pin in pins {
+        &names.append(element: pin.name)
+        &byName[pin.name] = "P|" + pin.name + "|" + pin.kind + "|" + pin.identity + "|" + pin.digest
+    }
+    var lines: [String] = ["fern-lock 1\n"]
+    for name in sortedStrings(values: names) { &lines.append(element: byName[name] + "\n") }
+    for edge in edges { &lines.append(element: edge + "\n") }
+    return joinPackageBytes(parts: consume lines)
+}
+
+func joinPackageBytes(parts: consuming [String]): String {
+    if parts.count == 0 { return "" }
+    var active = parts.count
+    while active > 1 {
+        var index = 0
+        var next = 0
+        while index < active {
+            let combined = if index + 1 < active { parts[index] + parts[index + 1] } else { parts[index] }
+            &parts[next] = combined
+            index = index + 2
+            next = next + 1
+        }
+        active = next
+    }
+    return parts[0]
+}
+
+private func treeNumber(bytes: String, position: inout Int, maximum: Int): Result<Int, ToolError> {
+    if bytes.count - position < 8 { return .Err(packageError(message: "truncated Git package tree")) }
+    var number = 0
+    var index = 7
+    while index >= 0 {
+        number = number * 256 + byteToInt(value: bytes[position + index])
+        if number > maximum { return .Err(packageError(message: "Git package tree exceeds a size limit")) }
+        index = index - 1
+    }
+    &position = position + 8
+    return .Ok(number)
+}
+
+func validatePackagePaths(paths: borrowing [String]): Result<Void, ToolError> {
+    var names: [String: String] = [:]
+    var files: [String: Bool] = [:]
+    for path in paths {
+        if !portablePackagePath(path: path) { return .Err(packageError(message: "invalid portable package path: " + path)) }
+        let parts = packageFields(text: path, separator: b'/', maximum: 32)
+        var prefix = ""
+        var index = 0
+        while index < parts.count {
+            if prefix.count != 0 { prefix = prefix + "/" }
+            prefix = prefix + parts[index]
+            let folded = packageFold(text: prefix)
+            let file = index + 1 == parts.count
+            match names.get(key: folded) {
+                .Some(earlier) => {
+                    if earlier != prefix || file || files[folded] {
+                        return .Err(packageError(message: "portable path collision: " + path))
+                    }
+                },
+                .None => {
+                    &names[folded] = prefix
+                    &files[folded] = file
+                },
+            }
+            index = index + 1
+        }
+    }
+    return .Ok(())
+}
+
+func parseGitPackageTree(bytes: String): Result<[PackageFile], ToolError> {
+    var position = gitTreeHeader.count
+    if bytes.count > maximumGitTreeBytes || substring(text: bytes, start: 0, end: position) != gitTreeHeader {
+        return .Err(packageError(message: "invalid Git package tree header or length"))
+    }
+    let count = treeNumber(bytes: bytes, position: &position, maximum: 1024)?
+    var files: [PackageFile] = []
+    var paths: [String] = []
+    var previous = ""
+    var remaining = 67108864
+    var index = 0
+    while index < count {
+        let pathLength = treeNumber(bytes: bytes, position: &position, maximum: 1024)?
+        if pathLength == 0 || pathLength > bytes.count - position {
+            return .Err(packageError(message: "missing Git package tree path"))
+        }
+        let path = substring(text: bytes, start: position, end: position + pathLength)
+        if !(previous < path) { return .Err(packageError(message: "unordered or duplicate Git package path")) }
+        position = position + pathLength
+        let size = treeNumber(bytes: bytes, position: &position, maximum: 16777216)?
+        if size > remaining || size > bytes.count - position {
+            return .Err(packageError(message: "truncated or oversized Git package contents"))
+        }
+        let lfsMarker = "version https://git-lfs.github.com/spec/v1"
+        if size >= lfsMarker.count && substring(text: bytes, start: position, end: position + lfsMarker.count) == lfsMarker {
+            return .Err(packageError(message: "Git LFS package files are not supported"))
+        }
+        &files.append(element: PackageFile(path: path, offset: position, length: size))
+        &paths.append(element: path)
+        previous = path
+        position = position + size
+        remaining = remaining - size
+        index = index + 1
+    }
+    if files.count == 0 || position != bytes.count {
+        return .Err(packageError(message: "empty Git package or trailing Git tree data"))
+    }
+    validatePackagePaths(paths: paths)?
+    return .Ok(files)
+}

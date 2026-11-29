@@ -7,11 +7,18 @@ private func projectCommand(options: CliOptions): Int {
                 contents: error.contents, status: 1)
         },
     }
+    if resolved.command == "lock" { return 0 }
     let selected = match selectModules(project: project, options: resolved) {
         .Ok(modules) => modules,
         .Err(error) => {
             return failureStatus(error: error, manifestPath: "", contents: "", status: 2)
         },
+    }
+    if resolved.command == "clean" {
+        return match cleanProject(project: project, options: resolved, selected: selected) {
+            .Ok(status) => status,
+            .Err(error) => failureStatus(error: error, manifestPath: "", contents: "", status: 1),
+        }
     }
     if selected.count != 0 && resolved.compiler.count == 0 {
         let compiler = match discoverCompiler(explicit: "") {

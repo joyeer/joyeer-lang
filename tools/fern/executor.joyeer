@@ -3,8 +3,13 @@ import System
 
 struct BuildResult {
     let moduleName: String
-    let executable: String
+    let artifact: BuildArtifact
     let workingDirectory: String
+}
+
+struct BuildArtifact {
+    let executable: String
+    let generation: String
 }
 
 // Only an ordinary compiler completion failure is recoverable by the test
@@ -48,12 +53,12 @@ private func ensureDirectory(path: String): Result<Void, ToolError> {
     }
 }
 
-private func generationError(plan: borrowing BuildPlan, directory: String, error: FileSystemError): ToolError {
+func generationError(plan: borrowing BuildPlan, directory: String, error: FileSystemError): ToolError {
     return ToolError(message: "module '" + plan.moduleName + "': cannot claim fresh build directory '" +
         directory + "': " + fileSystemMessage(error: error), pos: -1)
 }
 
-private func allocateArtifact(plan: borrowing BuildPlan): Result<String, ToolError> {
+func allocateLegacyArtifact(plan: borrowing BuildPlan): Result<String, ToolError> {
     // Create exactly these three missing parents, one component at a time.
     // Existing final links are not accepted as output directories. Ancestor
     // resolution and races still follow the host; this is not confinement.
@@ -116,21 +121,57 @@ private func displayInvocation(module: String, invocation: borrowing CompilerInv
     return .Ok(())
 }
 
-private func executeBuild(plan: borrowing BuildPlan, options: borrowing CliOptions): Result<BuildOutcome, ToolError> {
-    var output = ""
+private func executeBuild(plan: borrowing BuildPlan, options: borrowing CliOptions,
+    root: borrowing DirectoryAnchor): Result<BuildOutcome, ToolError> {
+    var cache: NativeBuildCache? = nil
+    if options.cacheToolchain.count != 0 {
+        cache = .Some(buildCacheKey(plan: plan, options: options)?)
+    }
+    var artifact = BuildArtifact(executable: "", generation: "")
     var inPlace = false
     if plan.native {
         if options.binDir.count != 0 {
             // --bin-dir publishes straight into one directory; there is no
             // fresh generation, so a failed build can leave a partial file.
             ensureDirectory(path: options.binDir)?
-            output = toolJoin(base: options.binDir, path: plan.outputName + executableSuffix())?
+            checkInPlaceDestination(path: options.binDir)?
+            artifact = BuildArtifact(executable: toolJoin(base: options.binDir,
+                path: plan.outputName + executableSuffix())?, generation: "")
             inPlace = true
         } else {
-            output = allocateArtifact(plan: plan)?
+            artifact = allocateArtifact(plan: plan, root: root)?
         }
     }
-    let invocation = compilerInvocation(plan: plan, compiler: options.compiler, output: output)?
+    let output = artifact.executable
+    match cache {
+        .Some(entry) => {
+            if artifact.generation.count == 0 {
+                return .Err(ToolError(message: "build cache requires an anchored native build generation", pos: -1))
+            }
+            if restoreBuildCache(root: root, plan: plan, artifact: artifact, cache: entry)? {
+                let current = buildCacheKey(plan: plan, options: options)?
+                if current.key != entry.key {
+                    finishArtifact(plan: plan, root: root, artifact: artifact)?
+                    return .Err(ToolError(message: "build-cache inputs changed while restoring; cached output was not run", pos: -1))
+                }
+                toolStderr(contents: "fern: cache hit for module '" + plan.moduleName + "'\n")?
+                return .Ok(.Built(BuildResult(moduleName: plan.moduleName, artifact: artifact,
+                    workingDirectory: plan.workingDirectory)))
+            }
+        },
+        .None => {},
+    }
+    let selectedCompiler = match cache { .Some(entry) => entry.compiler, .None => options.compiler }
+    var invocation = compilerInvocation(plan: plan, compiler: selectedCompiler, output: output)?
+    if options.cacheToolchain.count != 0 {
+        let directory = pathDirectory(path: output, windows: false)
+        let receipt = toolJoin(base: directory, path: ".fern-source-receipt")?
+        var args: [String] = ["--source-receipt", receipt]
+        for arg in invocation.arguments { &args.append(element: arg) }
+        invocation = CompilerInvocation(executable: invocation.executable,
+            arguments: consume args,
+            workingDirectory: invocation.workingDirectory)
+    }
     var action = "checking"
     if plan.native { action = "building" }
     var incomplete = ""
@@ -145,6 +186,13 @@ private func executeBuild(plan: borrowing BuildPlan, options: borrowing CliOptio
         arguments: invocation.arguments, workingDirectory: invocation.workingDirectory) {
         .Ok(completion) => completion,
         .Err(error) => {
+            if options.cacheToolchain.count != 0 {
+                match error {
+                    .WaitFailed(_) => {},
+                    _ => { discardBuildReceipt(artifact: artifact)? },
+                }
+            }
+            finishAfterLaunchFailure(plan: plan, root: root, artifact: artifact, error: error)?
             return .Err(ToolError(message: "module '" + plan.moduleName + "': compiler '" +
                 invocation.executable + "': " + processMessage(error: error) + incomplete, pos: -1))
         },
@@ -154,17 +202,41 @@ private func executeBuild(plan: borrowing BuildPlan, options: borrowing CliOptio
         .Signaled(signal) => {
             // Compiler signal termination is a tool failure, not a source
             // rejection. Unlike a signaled test program, abort the test suite.
+            if options.cacheToolchain.count != 0 { discardBuildReceipt(artifact: artifact)? }
+            finishArtifact(plan: plan, root: root, artifact: artifact)?
             return .Err(ToolError(message: "module '" + plan.moduleName + "': compiler '" +
                 invocation.executable + "' terminated by signal " + decimalString(value: signal) + incomplete, pos: -1))
         },
     }
     if !successful {
+        if options.cacheToolchain.count != 0 { discardBuildReceipt(artifact: artifact)? }
+        finishArtifact(plan: plan, root: root, artifact: artifact)?
         toolStderr(contents: "fern: module '" + plan.moduleName + "': compiler " +
             processStatusMessage(status: status) + incomplete + "\n")?
         return .Ok(.CompileFailed(status))
     }
     if plan.native {
-        requireArtifact(plan: plan, executable: output)?
+        match requireArtifact(plan: plan, executable: output) {
+            .Ok(_) => {},
+            .Err(error) => {
+                if options.cacheToolchain.count != 0 { discardBuildReceipt(artifact: artifact)? }
+                finishArtifact(plan: plan, root: root, artifact: artifact)?
+                return .Err(error)
+            },
+        }
+        match cache {
+            .Some(entry) => {
+                match publishBuildCache(root: root, plan: plan, artifact: artifact, cache: entry, options: options) {
+                    .Ok(_) => {},
+                    .Err(error) => {
+                        discardBuildReceipt(artifact: artifact)?
+                        finishArtifact(plan: plan, root: root, artifact: artifact)?
+                        return .Err(error)
+                    },
+                }
+            },
+            .None => {},
+        }
         if inPlace {
             toolStderr(contents: "fern: built module '" + plan.moduleName + "' at '" + output + "'\n")?
         } else {
@@ -172,21 +244,36 @@ private func executeBuild(plan: borrowing BuildPlan, options: borrowing CliOptio
                 "' (generation retained; no automatic cleanup)\n")?
         }
     }
-    return .Ok(.Built(BuildResult(moduleName: plan.moduleName, executable: output,
+    return .Ok(.Built(BuildResult(moduleName: plan.moduleName, artifact: artifact,
         workingDirectory: plan.workingDirectory)))
 }
 
-private func executeChild(build: borrowing BuildResult, options: borrowing CliOptions): Result<Bool, ToolError> {
-    if build.executable.count == 0 {
+private func finishAfterLaunchFailure(plan: borrowing BuildPlan, root: borrowing DirectoryAnchor,
+    artifact: borrowing BuildArtifact, error: ProcessError): Result<Void, ToolError> {
+    return match error {
+        .WaitFailed(_) => .Ok(()), // Process lifetime is not known.
+        _ => finishArtifact(plan: plan, root: root, artifact: artifact),
+    }
+}
+
+private func executeChild(build: borrowing BuildResult, options: borrowing CliOptions,
+    plan: borrowing BuildPlan, root: borrowing DirectoryAnchor): Result<Bool, ToolError> {
+    let executable = build.artifact.executable
+    if executable.count == 0 {
         return .Err(ToolError(message: "internal missing current executable for module '" + build.moduleName + "'", pos: -1))
     }
-    toolStderr(contents: "fern: running module '" + build.moduleName + "' (cwd '" + build.workingDirectory + "')\n")?
-    let status = match runProcess(executable: build.executable, arguments: options.childArgs,
+    if options.cacheToolchain.count != 0 {
+        toolStderr(contents: "fern: running module '" + build.moduleName + "' from '" + executable + "'\n")?
+    } else {
+        toolStderr(contents: "fern: running module '" + build.moduleName + "' (cwd '" + build.workingDirectory + "')\n")?
+    }
+    let status = match runProcess(executable: executable, arguments: options.childArgs,
         workingDirectory: build.workingDirectory) {
         .Ok(completion) => completion,
         .Err(error) => {
+            finishAfterLaunchFailure(plan: plan, root: root, artifact: build.artifact, error: error)?
             return .Err(ToolError(message: "module '" + build.moduleName + "': cannot run '" +
-                build.executable + "': " + processMessage(error: error), pos: -1))
+                executable + "': " + processMessage(error: error), pos: -1))
         },
     }
     let successful = match status {
@@ -197,10 +284,12 @@ private func executeChild(build: borrowing BuildResult, options: borrowing CliOp
         toolStderr(contents: "fern: module '" + build.moduleName + "': child " +
             processStatusMessage(status: status) + "\n")?
     }
+    finishArtifact(plan: plan, root: root, artifact: build.artifact)?
     return .Ok(successful)
 }
 
-private func executeTests(plans: borrowing [BuildPlan], options: borrowing CliOptions): Result<Int, ToolError> {
+private func executeTests(plans: borrowing [BuildPlan], options: borrowing CliOptions,
+    root: borrowing DirectoryAnchor): Result<Int, ToolError> {
     if plans.count == 0 {
         print(value: "0 tests")
         return .Ok(0)
@@ -210,11 +299,11 @@ private func executeTests(plans: borrowing [BuildPlan], options: borrowing CliOp
     var runFailed = 0
     var index = 0
     while index < plans.count {
-        let outcome = executeBuild(plan: plans[index], options: options)?
+        let outcome = executeBuild(plan: plans[index], options: options, root: root)?
         match outcome {
             .CompileFailed(_) => { buildFailed = buildFailed + 1 },
             .Built(build) => {
-                let success = executeChild(build: build, options: options)?
+                let success = executeChild(build: build, options: options, plan: plans[index], root: root)?
                 if success { passed = passed + 1 }
                 else { runFailed = runFailed + 1 }
             },
@@ -239,17 +328,24 @@ func executeProject(project: borrowing Project, options: borrowing CliOptions,
         &plans.append(element: plan)
         index = index + 1
     }
-    if options.command == "test" { return executeTests(plans: plans, options: options) }
+    return executeWithOutputLock(plans: plans, options: options, directory: project.directory)
+}
+
+func executePlans(plans: borrowing [BuildPlan], options: borrowing CliOptions,
+    root: borrowing DirectoryAnchor): Result<Int, ToolError> {
+    if options.command == "test" { return executeTests(plans: plans, options: options, root: root) }
     var failed = false
-    index = 0
+    var index = 0
     while index < plans.count {
-        let outcome = executeBuild(plan: plans[index], options: options)?
+        let outcome = executeBuild(plan: plans[index], options: options, root: root)?
         match outcome {
             .CompileFailed(_) => { failed = true },
             .Built(build) => {
                 if options.command == "run" {
-                    let successful = executeChild(build: build, options: options)?
+                    let successful = executeChild(build: build, options: options, plan: plans[index], root: root)?
                     if !successful { return .Ok(1) }
+                } else {
+                    finishArtifact(plan: plans[index], root: root, artifact: build.artifact)?
                 }
             },
         }
@@ -289,7 +385,7 @@ private func initFiles(directory: String, options: borrowing CliOptions): Result
     var entry = "func main()"
     if options.kind == "source" { entry = "public func describe()" }
     initWrite(path: source, contents: entry + " {\n    print(value: \"Hello, Joyeer!\")\n}\n")?
-    initWrite(path: ignore, contents: "/target/\n")?
+    initWrite(path: ignore, contents: "/target/\n/.fern/\n")?
     return .Ok(())
 }
 

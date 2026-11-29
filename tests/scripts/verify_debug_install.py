@@ -30,6 +30,10 @@ def main():
              "--build-dir", str(args.build_dir.resolve()), "--install-dir", str(staged),
              "--skip-path-update", "--skip-skill-install"], root)
         relocated = staged.rename(root / "relocated compiler")
+        if sys.platform.startswith("linux") and (relocated / "fern").is_file():
+            transport = relocated / "fern-package-transport"
+            if not transport.is_file() or not transport.stat().st_mode & 0o111:
+                raise RuntimeError("installed Linux fern is missing its executable package transport")
         compiler = relocated / f"joyeer{suffix}"
         source = root / "system.joyeer"
         source.write_text(

@@ -80,15 +80,21 @@ private func sha256Block(hash: inout [UInt32], block: borrowing [UInt8], start: 
 }
 
 public func sha256Update(state: inout Sha256State, bytes: borrowing [UInt8]): Bool {
-    let length = bytes.count as UInt64
+    return sha256UpdateRange(state: &state, bytes: bytes, start: 0, count: bytes.count)
+}
+
+public func sha256UpdateRange(state: inout Sha256State, bytes: borrowing [UInt8], start: Int, count: Int): Bool {
+    if start < 0 || count < 0 || start > bytes.count || count > bytes.count - start { return false }
+    let length = count as UInt64
     let maximumBytes: UInt64 = 0x1fffffffffffffff
     if length > maximumBytes - state.count { return false }
     if length == 0 { return true }
     &state.count = state.count + length
-    var position = 0
+    var position = start
+    let end = start + count
     if state.used != 0 {
         var used = state.used
-        while used < 64 && position < bytes.count {
+        while used < 64 && position < end {
             &state.block[used] = bytes[position]
             used = used + 1
             position = position + 1
@@ -100,12 +106,12 @@ public func sha256Update(state: inout Sha256State, bytes: borrowing [UInt8]): Bo
         sha256Block(hash: &state.hash, block: state.block, start: 0)
         &state.used = 0
     }
-    while bytes.count - position >= 64 {
+    while end - position >= 64 {
         sha256Block(hash: &state.hash, block: bytes, start: position)
         position = position + 64
     }
     var used = 0
-    while position < bytes.count {
+    while position < end {
         &state.block[used] = bytes[position]
         used = used + 1
         position = position + 1

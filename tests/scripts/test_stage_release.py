@@ -17,7 +17,7 @@ class StageReleaseTests(unittest.TestCase):
         "JoyeerRuntime": ("joyeer", "libjoyeer-backend.so", "lib/libJoyeerRuntime.a", "licenses/LICENSE"),
         "StandardLibrary": ("lib/index.toml", "lib/System/project.toml", "lib/System/main.joyeer",
                             "lib/Foundation/project.toml", "lib/Foundation/main.joyeer"),
-        "PRODUCT": ("fern",),
+        "PRODUCT": ("fern", "fern-package-transport"),
     }
 
     def setUp(self):
@@ -122,6 +122,19 @@ class StageReleaseTests(unittest.TestCase):
                 patch.object(stage_release.subprocess, "run",
                              side_effect=lambda command, **_: self.install_fixture(command[6], missing)):
             with self.assertRaisesRegex(stage_release.InstallError, missing):
+                self.stage()
+        self.assertFalse((self.destination / "release-inventory.json").exists())
+
+    def test_refuses_inventory_if_product_component_installs_an_extra_tool(self):
+        def install(command, **_):
+            component = command[6]
+            self.install_fixture(component)
+            if component == "PRODUCT":
+                (self.destination / "llvm-readobj").write_bytes(b"not a Joyeer product")
+
+        with patch.object(stage_release.shutil, "which", return_value="cmake"), \
+                patch.object(stage_release.subprocess, "run", side_effect=install):
+            with self.assertRaisesRegex(stage_release.InstallError, "llvm-readobj"):
                 self.stage()
         self.assertFalse((self.destination / "release-inventory.json").exists())
 

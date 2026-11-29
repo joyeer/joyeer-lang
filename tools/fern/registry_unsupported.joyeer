@@ -1,0 +1,3 @@
+func decodeRegistryPackage(bytes: String): Result<PackagePayload, ToolError> {
+    return .Err(packageError(message: "registry packages require a Fern build with Compression enabled"))
+}

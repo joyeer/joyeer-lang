@@ -33,6 +33,8 @@ public struct ZipEntryInfo {
     public let crc32: UInt32
     // True for a STORE or DEFLATE entry that is not encrypted or a symbolic link.
     public let isSupported: Bool
+    // An extractable regular file with consistent local and central metadata.
+    public let isRegularFile: Bool
     let headerOffset: Int
     let method: Int
     let flags: Int
@@ -142,6 +144,7 @@ public func zipEntries(archive: [UInt8], maximumEntries: Int,
             compressedSize: tableField(table: table, entry: index, field: 1),
             crc32: tableField(table: table, entry: index, field: 3) as UInt32,
             isSupported: (attributes & 2) != 0,
+            isRegularFile: (attributes & 4) != 0,
             headerOffset: tableField(table: table, entry: index, field: 0),
             method: tableField(table: table, entry: index, field: 4),
             flags: tableField(table: table, entry: index, field: 5)))

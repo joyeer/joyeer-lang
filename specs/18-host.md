@@ -138,8 +138,55 @@ Recursive cleanup is not exposed in this first interface. A future cleanup
 operation for tool-owned outputs must anchor traversal and not follow links;
 an unsafe check-then-recurse substitute is not part of this contract.
 
-Crash-durable replacement, canonicalization, arbitrary-byte POSIX paths,
-and recursive cleanup are deferred. See §18.9 for sequential owned handles.
+Portable crash-durable replacement, canonicalization, arbitrary-byte POSIX
+paths, and recursive cleanup are deferred. See §18.9 for sequential owned
+handles.
+
+#### Anchored output operations (provisional, Linux)
+
+`openDirectoryAnchor(path:)` opens a directory without following links in
+any component. It returns an owned, non-inheritable `DirectoryAnchor` that
+closes on destruction. `openChildDirectory`, `createChildDirectory`,
+`listChildEntries`, `childFileKind`, `readChildFilePrefix`,
+`writeChildFileNew`, `removeChildFile`, and `removeChildDirectory` operate
+relative to that handle; each child name must be a single UTF-8 component
+of at most 255 bytes, without separators, `:`, or `.`/`..` components.
+Child opens reject links and mount crossings, including bind mounts, and
+the bounded listing fails if the entry count exceeds its limit. Removal of
+an empty child directory or a final file entry never recurses or follows it.
+`moveChildDirectoryNew` renames an owned child directory to another child
+name in the same anchor, without replacing an entry or falling back to copy.
+The caller must validate and retain ownership of the source name.
+`createPrivateChildDirectory` uses owner-only mode before applying the umask.
+`writeChildFileRangeNew` exclusively writes an explicitly bounded byte range
+of a `String`. `syncChildFile` and `syncDirectoryAnchor` flush the opened
+regular file or directory; a caller publishing a directory must sync its
+contents before rename and the parent after rename.
+`noDirectoryAnchor()` and `hasDirectoryAnchor(parent:)` represent an
+optional anchor without acquiring a descriptor.
+
+These are capabilities for cooperating tools, not an isolation boundary
+against another writer with permission to modify the directory. A handle
+continues to identify its opened directory if renamed. A separate kind or
+ownership check does not pin the name to that inode for a later removal.
+Callers must coordinate changes to names they validate and must own the
+staging names they publish.
+
+`lockDirectoryAnchor(parent:exclusive:)` requests an advisory shared or
+exclusive `flock` without waiting. Contention is an explicit host error;
+destruction of the handle releases the lock. `publishChildFile(parent:source:destination:replace:)`
+flushes the already written, closed, regular staging file, renames within
+the anchored directory with `renameat2` (no replacement unless requested),
+then flushes that directory. `.NotPublished(error)` reports failure before
+or at rename, with no copy fallback. `.DurabilityUnconfirmed(error)` means
+the rename succeeded but the directory flush failed; the new name can
+already be visible. The caller must own the stage and must not mutate it.
+Successful durability depends on a local filesystem and storage honoring
+`fsync`; newly created ancestors must be made durable separately.
+
+Opening anchors requires Linux 5.6+ (`openat2`). Unsupported kernels, mounts,
+or filesystems report errors rather than falling back to unchecked deletion
+or publication. The portable pathname operations above are unchanged.
 
 #### Physical identity for bounded document loading (provisional)
 

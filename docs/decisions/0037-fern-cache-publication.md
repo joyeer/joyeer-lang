@@ -1,6 +1,6 @@
 # 0037: Fern cache inputs and publication
 
-- Status: proposed; hashing and single-file namespace replacement implemented
+- Status: Linux sealed-toolchain cache implemented; automatic discovery and portable acceptance open
 - Plan: [0001 P6](../plan/0001-package-manager.md#p6-rebuild-avoidance)
 
 ## Context
@@ -46,3 +46,43 @@ selected native provider. Verify simultaneous builds, invalidation of
 each input class, corrupt cache entries, interrupted publication, and
 non-link-following cleanup under renames. Do not enable the cache on a
 host where the required native operations cannot establish the contract.
+
+## Implemented input boundary
+
+The [source input receipt](../impl/backend.md#2-cli) reports canonical paths
+and the buffers actually parsed, including resolved standard-module source.
+It does not cover the standard-library index or manifests, the loaded
+compiler/backend/runtime, SDK/system startup inputs, linker-script
+dependencies, named-library selection, dynamic loader inputs, or `dsymutil`.
+The receipt alone is not a cache key. In particular, do not hash a guessed
+`-L` candidate or infer the native input set from Fern's arguments alone.
+
+The Linux opt-in `--cache-toolchain` mode accepts an explicit sealed
+toolchain identity from the caller. Its immutable environment is a
+precondition: the identity names the compiler, backend/runtime, bundled
+module index and manifest tree, and all SDK/linker/environment inputs (four
+separate SHA-256 digests). A change in the contents **or in lookup behavior**
+requires a new identity before building. Fern does not certify the seal and
+does not reuse outputs by default. A caller unable to supply the identity
+must build without this option.
+
+Fern also fingerprints the working directory, normalized invocation, root
+and dependency manifests, workspace manifests and lock, resolved graph,
+explicit source bytes and explicit native libraries. The compiler's binary
+source receipt is checked against the actual source digests before a
+successful build is stored. Standard-module source reads are checked
+against the sealed installation. Path rereads before publishing or using a
+hit are additional change detection, not a simultaneous snapshot of a
+changing workspace. Linux Debug information is embedded in the executable;
+no sidecar is omitted.
+
+Linux supplies descriptor-relative cleanup and single-file publication
+with file and directory flushes under [§18.2](../../specs/18-host.md#anchored-output-operations-provisional-linux).
+The no-replace form arbitrates competing publishers of one filename.
+Fern's shared/exclusive project-directory lock coordinates cleanup with
+cooperating builds and children. The Linux cache stores digest-keyed
+executable data before atomically publishing its key-to-digest record. A
+malformed record or missing or changed executable is a miss. Only a
+successful build can replace the record; a failed rebuild never runs an
+older artifact. Portable executable/debug inventories and crash durability
+remain separate work.

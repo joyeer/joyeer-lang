@@ -4,6 +4,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/file.h>
+#endif
+
 #ifdef _WIN32
 #include <direct.h>
 #include <windows.h>
@@ -28,6 +33,16 @@ static int failure(const char* message) {
     fprintf(stderr, "fern host fixture: %s (errno %d)\n", message, errno);
     return 125;
 }
+
+#ifdef __linux__
+static int sharedDirectoryLock(char** argv) {
+    const int directory = open(argv[2], O_RDONLY);
+    if (directory < 0 || flock(directory, LOCK_SH | LOCK_NB) != 0)
+        return failure("cannot acquire fixture directory lock");
+    execv(argv[3], argv + 3);
+    return failure("cannot run command with shared fixture directory lock");
+}
+#endif
 
 static int claimRun(const HostChar* parent, const HostChar* token) {
 #ifdef _WIN32
@@ -191,6 +206,10 @@ static int compile(int argc, HostChar** argv) {
 
 int hostMain(int argc, HostChar** argv) {
     if (argc < 2) return failure("missing action");
+#ifdef __linux__
+    if (argc >= 4 && hostCompare(argv[1], "shared-directory-lock") == 0)
+        return sharedDirectoryLock(argv);
+#endif
     if (hostCompare(argv[1], HOST_TEXT("--module-name")) == 0) return compile(argc, argv);
     if (hostCompare(argv[1], HOST_TEXT("exit-wide")) == 0) return wideStatus();
     if (hostCompare(argv[1], HOST_TEXT("signal")) == 0) return terminated();

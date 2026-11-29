@@ -283,6 +283,25 @@ unoptimized Joyeer IR instruction count; see
 [supported features](supported-features.md). It can also accompany native
 or LLVM output.
 
+`--report-source-inputs` writes an opt-in, versioned receipt to stdout on
+successful compilation. The first line is `joyeer-source-inputs 1`. Each
+subsequent line contains the lowercase hex of the canonical source path
+(generic UTF-8 spelling), a space, and the lowercase hex of the exact source
+buffer parsed. An empty buffer leaves an empty field. The order follows
+compiler traversal. The receipt includes any compiler-resolved standard
+module sources actually parsed, but not embedded preludes, source sets only
+validated for existence, manifests, or native linker inputs. It does not
+reread source paths. Do not combine it with other stdout report options or
+treat it as a complete native cache key. The report contains source bytes;
+keep it local unless they are meant to be shared.
+
+On Linux, `--source-receipt <file>` writes the same parsed input evidence
+to a new regular file, exclusively. The binary form starts with
+`joyeer-source-files 1` and LF. Each record is two decimal byte counts
+separated by `:`, LF, then exactly the canonical path bytes and source
+bytes. Records have no trailing delimiter. Fern places the receipt only in
+a private build generation and removes it after verification.
+
 Build a native executable:
 
 ```pwsh

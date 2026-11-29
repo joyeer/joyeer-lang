@@ -27,6 +27,7 @@ foreach(kind IN ITEMS source test)
 endforeach()
 file(READ "${package}/.gitignore" ignore)
 jp_contains("${ignore}" "target")
+jp_contains("${ignore}" "/.fern/")
 jp_call(0 "${outside}" check --compiler "${JOYEER_EXECUTABLE}"
     --manifest-path "${package}/project.toml")
 jp_no_outputs("${package}")

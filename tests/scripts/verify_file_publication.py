@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 
@@ -13,6 +14,30 @@ def publish(program, source, target):
                            capture_output=True, timeout=15)
     if child.returncode != 0 or child.stdout or child.stderr:
         raise RuntimeError(f"publisher exited {child.returncode}: {child.stdout!r} {child.stderr!r}")
+
+
+def verify_durable_first_writer(program, root, payloads):
+    def run(source, target="durable"):
+        return subprocess.run([str(program), "durable", str(root), source, target],
+                              capture_output=True, timeout=15)
+
+    sources = [f"durable-{index}" for index in range(len(payloads))]
+    for source, contents in zip(sources, payloads):
+        (root / source).write_bytes(contents)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(run, sources))
+    codes = [result.returncode for result in results]
+    if sorted(codes) != [0, 66] or any(result.stdout or result.stderr for result in results):
+        raise RuntimeError(f"expected exactly one durable winner and one collision: {results!r}")
+    winner = codes.index(0)
+    if (root / "durable").read_bytes() != payloads[winner] or (root / sources[winner]).exists():
+        raise RuntimeError("published bytes do not match the winning stage")
+    if (root / sources[1 - winner]).read_bytes() != payloads[1 - winner]:
+        raise RuntimeError("no-replace collision modified the losing stage")
+    (root / "link").symlink_to("durable")
+    rejected = run("link", "invalid")
+    if rejected.returncode != 67 or (root / "invalid").exists() or not (root / "link").is_symlink():
+        raise RuntimeError(f"publisher followed or moved a staging symlink: {rejected!r}")
 
 
 def main():
@@ -65,6 +90,8 @@ def main():
             raise RuntimeError(f"concurrent reader failed: {problems[0]}")
         if target.read_bytes() not in (first, second) or any(path.exists() for path in paths):
             raise RuntimeError("publication did not leave exactly the final target")
+        if sys.platform.startswith("linux"):
+            verify_durable_first_writer(args.program, root, [first, second])
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@
 #include "compiler/diagnostics/diagnostic.h"
 
 #include <filesystem>
+#include <span>
 #include <unordered_map>
 
 class CompilerService {
@@ -26,6 +27,10 @@ public:
         return implicitLibraries;
     }
 
+    [[nodiscard]] std::span<const SourceFile::Ptr> parsedSources() const {
+        return std::span(compilationSources).first(parsedSourceCount);
+    }
+
 private:
     joyeer::syntax::SourceFileSyntax::Ptr parse(const SourceFile::Ptr& sourcefile, bool authorized = false);
     void compileModules(const std::filesystem::path& singleFile = {});
@@ -41,6 +46,7 @@ private:
     SourceFile::Ptr lastCompiledSourceFile;
     std::vector<std::filesystem::path> implicitLibraries;
     std::vector<SourceFile::Ptr> compilationSources;
+    size_t parsedSourceCount = 0;
 
     Diagnostics* diagnostics;
 };

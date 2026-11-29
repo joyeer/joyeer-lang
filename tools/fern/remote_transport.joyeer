@@ -1,0 +1,243 @@
+import Foundation
+import System
+
+struct FetchRequest {
+    let kind: String
+    let identity: String
+    let digest: String
+    let name: String
+}
+
+struct FetchedPackage {
+    let name: String
+    let digest: String
+}
+
+@platform(linux)
+private func readOptionalPackageFile(parent: borrowing DirectoryAnchor, name: String,
+    maximum: Int): Result<String?, ToolError> {
+    return match System.readChildFilePrefix(parent: parent, name: name, maximumBytes: maximum + 1) {
+        .Ok(bytes) => {
+            if bytes.count > maximum { return .Err(packageError(message: "package file exceeds its limit: " + name)) }
+            return .Ok(.Some(bytes))
+        },
+        .Err(.NotFound(_)) => .Ok(nil),
+        .Err(error) => .Err(packageFs(action: "read package file", name: name, error: error)),
+    }
+}
+
+@platform(linux)
+private func packageTransportExecutable(): Result<String, ToolError> {
+    match System.environmentVariable(name: "FERN_PACKAGE_TRANSPORT") {
+        .Ok(.Some(value)) => { return .Ok(value) },
+        .Ok(.None) => {},
+        .Err(error) => {
+            return .Err(packageError(message: "cannot read FERN_PACKAGE_TRANSPORT: " + hostQueryMessage(error: error)))
+        },
+    }
+    let image = match System.executablePath() {
+        .Ok(path) => path,
+        .Err(error) => {
+            return .Err(packageError(message: "cannot discover package transport: " + hostQueryMessage(error: error)))
+        },
+    }
+    return toolJoin(base: pathDirectory(path: image, windows: false), path: "fern-package-transport")
+}
+
+@platform(linux)
+private func invokePackageTransport(directory: String, request: borrowing FetchRequest,
+    output: String): Result<Void, ToolError> {
+    let transport = packageTransportExecutable()?
+    if transport.count == 0 || transport[0] != b'/' || !validHostText(text: transport) {
+        return .Err(packageError(message: "FERN_PACKAGE_TRANSPORT must be an absolute executable path"))
+    }
+    let fields = packageFields(text: request.identity, separator: b'|', maximum: 3)
+    if fields.count != 3 || !validPackageIdentity(kind: request.kind, identity: request.identity) {
+        return .Err(packageError(message: "invalid remote package transport identity"))
+    }
+    let arguments = ["fern-package-v1", request.kind, fields[0], fields[1], fields[2], output]
+    return match System.runProcess(executable: transport, arguments: arguments, workingDirectory: directory) {
+        .Ok(.Exited(0)) => .Ok(()),
+        .Ok(status) => .Err(packageError(message: "package transport " + processStatusMessage(status: status))),
+        .Err(error) => .Err(packageError(message: "package transport: " + processMessage(error: error))),
+    }
+}
+
+@platform(linux)
+func verifyRecordedPackageIdentity(root: borrowing DirectoryAnchor, pin: borrowing LockedPackage): Result<Void, ToolError> {
+    match System.openChildDirectory(parent: root, name: ".fern") {
+        .Err(.NotFound(_)) => { return .Ok(()) },
+        .Err(error) => { return .Err(packageFs(action: "open package state", name: ".fern", error: error)) },
+        .Ok(state) => {
+            match System.openChildDirectory(parent: state, name: "identities") {
+                .Err(.NotFound(_)) => { return .Ok(()) },
+                .Err(error) => { return .Err(packageFs(action: "open immutable identities", name: "identities", error: error)) },
+                .Ok(pins) => {
+                    let key = packageDigest(bytes: pin.kind + "|" + pin.identity)?
+                    match readOptionalPackageFile(parent: pins, name: key, maximum: 64)? {
+                        .Some(previous) => {
+                            if pin.digest != previous {
+                                return .Err(packageError(message: "remote identity changed its immutable package digest"))
+                            }
+                        },
+                        .None => {},
+                    }
+                    return .Ok(())
+                },
+            }
+        },
+    }
+}
+
+@platform(linux)
+private func recordPackageIdentity(state: borrowing DirectoryAnchor, request: borrowing FetchRequest,
+    digest: String, nonce: String): Result<Void, ToolError> {
+    let pins = ensurePackageDirectory(parent: state, name: "identities")?
+    let key = packageDigest(bytes: request.kind + "|" + request.identity)?
+    match readOptionalPackageFile(parent: pins, name: key, maximum: 64)? {
+        .Some(previous) => {
+            if previous != digest {
+                return .Err(packageError(message: "remote identity changed its immutable package digest"))
+            }
+            return flushPackageDirectory(parent: pins, name: "identities")
+        },
+        .None => {},
+    }
+    let stage = ".incoming-" + key + "-" + nonce
+    match System.writeChildFileNew(parent: pins, name: stage, contents: digest) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(packageFs(action: "stage immutable identity", name: key, error: error)) },
+    }
+    if !publishPackageEntry(parent: pins, source: stage, destination: key, replace: false)? {
+        match readOptionalPackageFile(parent: pins, name: key, maximum: 64)? {
+            .Some(previous) => {
+                if previous != digest {
+                    return .Err(packageError(message: "concurrent remote identity changed its immutable package digest"))
+                }
+            },
+            .None => { return .Err(packageError(message: "concurrent immutable identity is missing")) },
+        }
+        match System.removeChildFile(parent: pins, name: stage) {
+            .Ok(_) => {},
+            .Err(error) => { return .Err(packageFs(action: "remove losing immutable-identity stage", name: key, error: error)) },
+        }
+    }
+    return flushPackageDirectory(parent: pins, name: "identities")
+}
+
+@platform(linux)
+func publishPackageEntry(parent: borrowing DirectoryAnchor, source: String, destination: String,
+    replace: Bool): Result<Bool, ToolError> {
+    return match System.publishChildFile(parent: parent, source: source, destination: destination, replace: replace) {
+        .Ok(_) => .Ok(true),
+        .Err(.NotPublished(.AlreadyExists(_))) => .Ok(false),
+        .Err(.NotPublished(error)) => .Err(packageFs(action: "publish package entry", name: destination, error: error)),
+        .Err(.DurabilityUnconfirmed(error)) => .Err(packageFs(action: "confirm package entry durability", name: destination, error: error)),
+    }
+}
+
+@platform(linux)
+private func verifiedFetch(state: borrowing DirectoryAnchor, store: borrowing DirectoryAnchor,
+    stage: borrowing DirectoryAnchor, stagePath: String, directory: String,
+    request: borrowing FetchRequest, nonce: String): Result<FetchedPackage, ToolError> {
+    let outputPath = toolJoin(base: stagePath, path: "payload")?
+    invokePackageTransport(directory: directory, request: request, output: outputPath)?
+    let limit = packageFileLimit(kind: request.kind)
+    let bytes = match readOptionalPackageFile(parent: stage, name: "payload", maximum: limit)? {
+        .Some(value) => value,
+        .None => { return .Err(packageError(message: "package transport produced no regular payload")) },
+    }
+    let digest = packageDigest(bytes: bytes)?
+    if request.digest.count != 0 && request.digest != digest {
+        return .Err(packageError(message: "package digest mismatch for the exact locked source"))
+    }
+    let payload = decodePackagePayload(kind: request.kind, bytes: bytes)?
+    let parsed = packageTreeManifest(bytes: payload.bytes, files: payload.files)?
+    checkedPackageSources(parsed: parsed, name: request.name)?
+    recordPackageIdentity(state: state, request: request, digest: digest, nonce: nonce)?
+    let name = digest + packageFileSuffix(kind: request.kind)
+    match readOptionalPackageFile(parent: store, name: name, maximum: limit)? {
+        .Some(winner) => {
+            if packageDigest(bytes: winner)? != digest {
+                return .Err(packageError(message: "package digest mismatch in the immutable cache"))
+            }
+        },
+        .None => {
+           match System.sealChildFile(parent: stage, name: "payload") {
+               .Ok(_) => {},
+               .Err(error) => { return .Err(packageFs(action: "seal verified package payload", name: name, error: error)) },
+           }
+           match System.syncChildFile(parent: stage, name: "payload") {
+               .Ok(_) => {},
+               .Err(error) => { return .Err(packageFs(action: "sync verified package payload", name: name, error: error)) },
+           }
+           match System.moveChildFileNew(parent: stage, source: "payload", destination: store, name: name) {
+               .Ok(_) => {},
+               .Err(.AlreadyExists(_)) => {
+                   match readOptionalPackageFile(parent: store, name: name, maximum: limit)? {
+                       .Some(winner) => {
+                           if packageDigest(bytes: winner)? != digest {
+                               return .Err(packageError(message: "package digest mismatch in the concurrent cache winner"))
+                           }
+                       },
+                       .None => { return .Err(packageError(message: "concurrent package cache winner is missing")) },
+                   }
+               },
+               .Err(error) => { return .Err(packageFs(action: "publish immutable package cache", name: name, error: error)) },
+           }
+        },
+    }
+    flushPackageDirectory(parent: store, name: "packages")?
+    return .Ok(FetchedPackage(name: parsed.spec.name, digest: digest))
+}
+
+@platform(linux)
+func fetchPackage(root: borrowing DirectoryAnchor, directory: String, request: borrowing FetchRequest): Result<FetchedPackage, ToolError> {
+    let state = ensurePackageDirectory(parent: root, name: ".fern")?
+    let store = ensurePackageDirectory(parent: state, name: "packages")?
+    let stages = ensurePackageDirectory(parent: state, name: "downloads")?
+    let base = toolJoin(base: toolJoin(base: directory, path: ".fern")?, path: "downloads")?
+    let clock = match System.monotonicMilliseconds() {
+        .Ok(value) => decimalString(value: value),
+        .Err(error) => {
+            return .Err(packageError(message: "cannot obtain download staging nonce: " + hostQueryMessage(error: error)))
+        },
+    }
+    var attempt = 1
+    while attempt <= 128 {
+        let stageName = clock + "-" + decimalString(value: attempt)
+        match System.createPrivateChildDirectory(parent: stages, name: stageName) {
+            .Err(.AlreadyExists(_)) => {},
+            .Err(error) => { return .Err(packageFs(action: "claim package download", name: stageName, error: error)) },
+            .Ok(_) => {
+                match System.openChildDirectory(parent: stages, name: stageName) {
+                    .Ok(stage) => {
+                        let fetched = verifiedFetch(state: state, store: store, stage: stage,
+                            stagePath: toolJoin(base: base, path: stageName)?, directory: directory,
+                            request: request, nonce: stageName)?
+                        match System.removeChildFile(parent: stage, name: "payload") {
+                            .Ok(_) => {},
+                            .Err(.NotFound(_)) => {}, // The winning payload was moved into the cache.
+                            .Err(error) => { return .Err(packageFs(action: "remove completed download", name: stageName, error: error)) },
+                        }
+                        match System.removeChildDirectory(parent: stages, name: stageName) {
+                            .Ok(_) => {},
+                            .Err(error) => { return .Err(packageFs(action: "remove completed download directory", name: stageName, error: error)) },
+                        }
+                        flushPackageDirectory(parent: state, name: ".fern")?
+                        flushPackageDirectory(parent: root, name: directory)?
+                        return .Ok(fetched)
+                    },
+                    .Err(error) => { return .Err(packageFs(action: "open package download", name: stageName, error: error)) },
+                }
+            },
+        }
+        attempt = attempt + 1
+    }
+    return .Err(packageError(message: "all 128 private package downloads collided"))
+}
+
+@platform(windows, macos)
+func fetchPackage(root: borrowing DirectoryAnchor, directory: String, request: borrowing FetchRequest): Result<FetchedPackage, ToolError> {
+    return .Err(packageError(message: "remote package acquisition is not supported on this host"))
+}

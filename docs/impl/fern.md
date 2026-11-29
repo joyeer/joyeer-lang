@@ -161,6 +161,8 @@ inputs, not locked snapshots, remote packages, or confined paths.
 | `build` | Build selected `bin` modules |
 | `run` | Build/run exactly one selected `bin` module |
 | `test` | Build/run selected `test` modules serially |
+| `clean` | On supported Linux filesystems, remove recognized generations of selected `bin` and `test` modules; both profiles by default, Release only with `--release` |
+| `lock` | On Linux, resolve exact remote source pins and publish the workspace lock |
 
 Project commands accept:
 
@@ -178,6 +180,34 @@ uses. No workspace is inferred from a filename, parent directory, or adjacent
 file. A standalone module can load explicitly listed path dependencies without
 a workspace; a logical-name dependency must already be in the loaded graph
 or in the selected toolchain's standard module list.
+`clean` needs only the supplied workspace or root manifests, not a compiler
+or usable dependencies. It does not accept `--compiler` or `--verbose`.
+
+### Locked remote packages
+
+The Linux implementation accepts `git-dependencies` and
+`registry-dependencies` in `[module]`; see [decision 0036](../decisions/0036-fern-remote-package-locking.md)
+for the exact pin, path, archive and lock formats. Remote packages are
+source-only and do not supply native bindings, dependencies by local path,
+or acquisition hooks. Registry packages require a build with Compression
+enabled. Windows and macOS do not yet enable remote packages.
+
+Run `fern lock` explicitly after editing remote pins, then commit `fern.lock`
+with the manifests. A local-only graph has no lock. `check`, `build`, `run`,
+and `test` never change the lock. `--offline` never launches transport;
+`--frozen` may fetch missing bytes for the exact locked identity. Both
+reject an invalid lock, a stale graph, or a corrupt cached payload.
+Changes to a package's logical module name or digest do not silently update
+a locked build. Do not commit the local `.fern/` cache.
+
+The bundled Linux transport needs Git and curl at `/usr/bin/git` and
+`/usr/bin/curl` for online acquisition only. Builds using verified cached
+packages do not need either tool. Set `FERN_PACKAGE_TRANSPORT` only to a
+trusted absolute local executable, or leave it unset to use the bundled
+transport. Fetches use public HTTPS without implicit credentials; a private
+trust store can be configured with `FERN_PACKAGE_CA_BUNDLE` on the bundled
+transport. Fern verifies limits, integrity and the resolved dependency
+graph before giving any remote source to the compiler.
 
 Without `--module`, `check` selects all members, `build` selects bins, and
 `test` selects tests. `run` requires exactly one bin. Unknown modules or
@@ -321,9 +351,55 @@ must support `-gauto`. Release uses `-O2 -g0`. Native generations are exclusivel
 claimed at `target/<profile>/<logical-module>/build-1` through `build-128`.
 The artifact uses the module's output basename and host suffix. Generation
 directories therefore do not collide when two modules both output `app`.
-Existing generations are never reused, populated, deleted, or silently run
+Builds never reuse or populate an existing generation or silently run it
 after a failed rebuild. A successful compiler completion still requires a
 regular-file artifact.
+
+On Linux 5.6+ with a supported local filesystem, ordinary native builds hold
+a shared advisory lock on the open project directory for the entire command,
+including child execution. They claim each generation relative to open
+directory handles and publish an exclusive `.fern-generation-v1` marker naming
+its expected executable after the compiler and any synchronously run child
+finish. An interrupted or abandoned generation can remain staged and is not
+eligible for cleanup; the compiler or child could still be using it. If
+anchored opens are unavailable, builds can leave unmarked generations, with
+a diagnostic.
+`clean` needs an exclusive lock and fails on contention rather than deleting
+live output. It does not follow links or enter mounts below the project root.
+It preserves legacy unmarked generations and unrelated paths; it reports
+unexpected files in a marked generation rather than deleting that generation.
+It retires a marked generation by rename before removing it, so a later
+`clean` can resume interrupted deletion. `build --bin-dir` rejects a managed
+generation on Linux; clean does not track otherwise unowned output paths.
+In-place builds hold an exclusive lock on their own project directory.
+Do not direct in-place builds into another project's output tree.
+Automatic cleanup and default cache reuse are not enabled. This assumes trusted
+local project files; the lock coordinates cooperating Fern processes
+and does not prevent an unrelated writer from renaming paths. Windows and
+macOS report the command as unsupported rather than walking paths.
+
+Declared dependencies select the set of sources passed to the compiler, not a
+strict direct-import allowlist. Code may import a transitive module in the
+supplied closure. Fern does not scan sources or enforce direct imports.
+
+### Opt-in Linux build cache
+
+`build`, `run`, and `test` on Linux accept `--cache-toolchain <identity-file>`
+instead of `--bin-dir`. Use it only with an immutable, externally
+fingerprinted native toolchain and a stable build workspace. The identity
+file contains the LF-terminated header `fern-sealed-toolchain 1` followed by
+four lines of 64 lowercase hex digits: compiler, backend/runtime,
+standard-library, and SDK/native-link environment identities respectively.
+They must cover the actual files and lookup rules, including default
+libraries, linker scripts, loader and backend dependencies. Regenerate the
+identity whenever the sealed installation or its native search behavior
+changes. Fern does not infer a seal from mutable paths or timestamps.
+
+Cache objects under `.fern/build-cache` are copied into a fresh generation
+and hashed before execution. Corrupt or incomplete data does not become an
+executable hit. The ordinary `clean` removes marked output generations,
+not the immutable package or build cache. See [decision 0037](../decisions/0037-fern-cache-publication.md)
+for the fingerprint and publication boundary.
 
 All selected plans are assembled before effects. Tests continue after
 ordinary compile/nonzero-child failures and report pass/build-fail/run-fail
@@ -359,9 +435,9 @@ manifest and path validation rules and uses
 [System formatters](../../lib/System/messages.joyeer) for host errors and
 process outcomes, preserving the numeric platform codes.
 
-The seven maintained sources plus generated platform source compile in
+The maintained sources plus generated platform source compile in
 `fern.app`: common, CLI, manifest, **[project loader](../../tools/fern/project.joyeer)**,
-planner, executor, and entry. The explicit
+planner, executor, output operations, and entry. The explicit
 [CMake bootstrap](../../tools/fern/CMakeLists.txt) remains an `ALL` target,
 enabled by default, without a preinstalled fern or Python requirement. The
 build-tree compiler resolves `Foundation` and `System` from its staged
@@ -372,8 +448,8 @@ both direct dependencies.
 Debug PDB/dSYM byproducts, platform fallback, and install components are
 unchanged; see [building](../building.md#fern-bootstrap-and-acceptance).
 
-Registries/version resolution, lockfiles, cache/clean, process capture/timeouts,
-and remote acquisition are not implemented. Atomic publication, release
+Version ranges, automatic native toolchain identity, general process capture/timeouts, and
+portable remote acquisition are not implemented. Portable durable publication, release
 notices, and general Unicode diagnostic rendering remain separate
 contracts in the [remaining plan](../plan/0001-package-manager.md).
 
@@ -393,10 +469,38 @@ Debug and Release. The local Debug installer separately staged the archive,
 library index, and module packages, and the relocated compiler compiled
 and ran a program that imported `System`.
 
+On 2026-11-29, native LLVM 22.1.8 validation of `ad7a5bc` with the initial
+anchored-output and source-receipt patch passed unfiltered CTest on Windows
+ARM64 (Debug 2319/2319, Release 2318/2318) and Linux AArch64 under WSL2
+(Debug 2298/2298, Release 2297/2297); all four root `fern test` runs passed
+7/7. Subsequent Linux lock and cleanup changes passed the focused fixtures
+with Fern compiled at `-O0` and `-O2`. This is not macOS or x86-64 evidence.
+
 `ModuleServiceTest.TheSystemLibraryChecksForEveryTargetPlatform` resolved
 and type-checked `System.isWindows()` for Windows, Linux, and macOS targets.
 `SystemTests` exercised native path selection on macOS ARM64. The migration
 was not run natively on Windows or Linux in this validation.
+
+### Linux package and cache validation
+
+On 2026-11-29, Linux AArch64 under WSL2 passed the full LLVM 22.1.8
+validator with the package transport and opt-in cache on top of `ad7a5bc`:
+unfiltered CTest 2301/2301 in Debug and 2300/2300 in Release, and root
+`fern test` 7/7 in both. `Fern.PackageTransportHttps` exercised the shipped
+Git and registry transports against a loopback TLS fixture; `Fern.LockedPackages`
+covered concurrent lock updates, exact cache bytes, frozen fetch, and offline
+transport exclusion. `Fern.BuildCache` verifies hit, invalidation, and
+corruption behavior without enabling reuse for ordinary builds. Production
+packages passed independent repeat staging and relocated online/offline
+smoke runs; see [Release staging](../building.md#release-staging).
+The dependency audit still needs a redistribution decision for the SDK
+shared libraries and platform support files; the package does not bundle
+Git or curl.
+
+The same feature patch passed full Windows ARM64 validation (Debug
+2319/2319 and Release 2318/2318 CTests, with `E2EEquatableContainersO0`
+passing on the Release rerun); root `fern test` passed 7/7 twice. These are
+compatibility results, not evidence that Linux-only features work on Windows.
 
 ### macOS ARM64 toolchain validation
 

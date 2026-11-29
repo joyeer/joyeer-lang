@@ -685,6 +685,7 @@ TEST_F(ModuleServiceTest, TheSystemLibraryChecksForEveryTargetPlatform) {
             library / "System" / "path.joyeer", library / "System" / "messages.joyeer", library / "System" / "owned_files.joyeer",
             library / "System" / "filesystem.joyeer", library / "System" / "filesystem_windows.joyeer",
             library / "System" / "filesystem_posix.joyeer", library / "System" / "filesystem_linux.joyeer",
+            library / "System" / "transactions_linux.joyeer",
             library / "System" / "legacy_file.joyeer",
             library / "System" / "process.joyeer", library / "System" / "process_windows.joyeer",
             library / "System" / "process_posix.joyeer", library / "System" / "process_linux.joyeer",

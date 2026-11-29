@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 
@@ -70,28 +71,39 @@ def notice_files(directory: Path, system: str) -> list[Path]:
         name = path.name.casefold()
         if path.suffix.lower() != ".txt" or name in names:
             raise InstallError(f"Invalid or duplicate notice filename: {path.name}")
-        if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or is_reparse_point(info) or not info.st_size:
             raise InstallError(f"Notice must be a nonempty regular file: {path}")
         names.add(name)
     return paths
 
 
+def is_reparse_point(info: os.stat_result) -> bool:
+    return bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
 def inventory(directory: Path) -> dict[str, dict[str, int | str]]:
     files = {}
-    for path in sorted(directory.rglob("*")):
-        if path.is_symlink() or (not path.is_file() and not path.is_dir()):
-            raise InstallError(f"Nonregular release entry: {path}")
-        if not path.is_file():
-            continue
-        digest = hashlib.sha256()
-        size = 0
-        with path.open("rb") as stream:
-            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(block)
-                size += len(block)
-        if size == 0:
-            raise InstallError(f"Empty release file: {path}")
-        files[path.relative_to(directory).as_posix()] = {"sha256": digest.hexdigest(), "size": size}
+    pending = [directory]
+    while pending:
+        for path in sorted(pending.pop().iterdir()):
+            info = path.lstat()
+            if is_reparse_point(info):
+                raise InstallError(f"Nonregular release entry: {path}")
+            if stat.S_ISDIR(info.st_mode):
+                pending.append(path)
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                raise InstallError(f"Nonregular release entry: {path}")
+            digest = hashlib.sha256()
+            size = 0
+            with path.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+                    size += len(block)
+            if size == 0:
+                raise InstallError(f"Empty release file: {path}")
+            files[path.relative_to(directory).as_posix()] = {"sha256": digest.hexdigest(), "size": size}
     return files
 
 
@@ -133,6 +145,8 @@ def stage_release(build: Path, destination: Path, notices: Path, source: Path, s
     if enabled(cache, "JOYEER_BUILD_FERN"):
         components.append("PRODUCT")
         required.add(f"fern{suffix}")
+        if system == "Linux":
+            required.add("fern-package-transport")
         if compression and moss:
             components.append("Moss")
             required.add(f"moss{suffix}")
@@ -155,9 +169,12 @@ def stage_release(build: Path, destination: Path, notices: Path, source: Path, s
         target = destination / "licenses" / path.name
         with path.open("rb") as original, target.open("xb") as copy:
             shutil.copyfileobj(original, copy)
+        required.add(f"licenses/{path.name}")
     files = inventory(destination)
     if missing := sorted(required - files.keys()):
         raise InstallError(f"Missing release products: {', '.join(missing)}")
+    if extra := sorted(files.keys() - required):
+        raise InstallError(f"Unexpected release files: {', '.join(extra)}")
     report = {"schema": 1, "configuration": "Release", "platform": system, "files": files}
     with (destination / "release-inventory.json").open("x", encoding="utf-8", newline="\n") as output:
         json.dump(report, output, indent=2, sort_keys=True)

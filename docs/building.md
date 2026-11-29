@@ -257,7 +257,8 @@ not the SDK or test tools; it refuses test-hook and sanitizer builds.
 
 - `JoyeerRuntime` installs the compiler and backend at the prefix, the static
   runtime archive under `<prefix>/lib/`, and the Joyeer license.
-- `PRODUCT` and `Moss` install fern and moss respectively when enabled.
+- `PRODUCT` installs fern and, on Linux, its `fern-package-transport`
+  companion. `Moss` installs moss when enabled.
 - `StandardLibrary` installs standard modules, including Compression when enabled.
 - `NativeDevelopment` provides optional C adapter headers and must be selected
   explicitly.
@@ -270,8 +271,9 @@ Collect the exact notice files from the build's SDKs and dependencies in
 `--notice-dir`: `LLVM.txt`, `LLD.txt`, `Platform.txt`, plus `LibXml2.txt`
 on Windows or `Clang.txt` on Linux. `Platform.txt` records the SDK and
 support-library audit; add any other required notices as separate `.txt`
-files. The script copies them verbatim and writes a sorted relative-path
-inventory with each file's size and SHA-256. It does not infer a license
+files. The script copies them verbatim and rejects both missing and unexpected
+files before writing the sorted relative-path inventory with each file's size
+and SHA-256. It does not infer a license
 from a binary, supply missing legal text, or certify redistribution.
 Compression already carries the miniz notice in its module package.
 An interrupted or failed stage is not a publishable package; use a new
@@ -290,6 +292,19 @@ backend still needed the SDK's shared `libLLVM.so.22.1`, zlib, and zstd
 in addition to the system runtime; this is relocation evidence on the
 build host, not a standalone distribution.
 
+On 2026-11-29, two separate Linux AArch64 stages from that build produced
+identical 42-file inventories and passed the relocated native smoke check
+again. With the new Linux package transport, two further production stages
+produced identical 44-file inventories; the relocated toolchain acquired a
+fixture over loopback HTTPS and then built from it offline. On Windows ARM64,
+LLVM/LLD 22.1.8 and MSVC 14.52.37025 produced
+identical inventories from two independent stages of one Release build
+with backend test hooks and sanitizers disabled. The relocated compiler,
+fern, and Moss ran from a path with spaces. PE import inspection found only
+the packaged backend and Windows system DLLs; there was no external LLVM
+or MSVC runtime DLL dependency. These are product and relocation checks
+on the build hosts, not legal clearance or coverage of other platforms.
+
 **Shared SDK limitation:** the backend follows the SDK's LLVM linkage on
 Linux and macOS. With a shared SDK (such as LLVM's Ubuntu packages or
 Homebrew), the install does not bundle or relocate the backend's shared
@@ -297,6 +312,12 @@ dependencies. Even for a local Debug install, the matching libraries must be
 on the system loader's search path (`LLVM_HOME` only selects the build SDK).
 A standalone package needs a suitable static SDK or dependency bundling/relocation.
 Generated Joyeer programs do not inherit LLVM/LLD dependencies.
+
+On macOS, use `otool -L` on both the staged compiler and the backend before
+claiming standalone packaging. An installed SDK used for native linking is
+a separate prerequisite; loader dependencies under the Homebrew prefix are
+not part of that SDK and are not represented by a relocated smoke run on the
+same build host.
 
 ## Troubleshooting
 

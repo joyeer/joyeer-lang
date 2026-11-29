@@ -135,6 +135,8 @@ def inspect_debug_build(build_dir: Path, source_dir: Path, system: str) -> Debug
         }
         if install_fern:
             artifacts["fern"] = binary_dir / "fern"
+            if system == "Linux":
+                artifacts["fern-package-transport"] = binary_dir / "fern-package-transport"
         if system == "Darwin":
             for name, artifact in artifacts.items():
                 if artifact.suffix == ".a":
