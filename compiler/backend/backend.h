@@ -134,6 +134,12 @@ joyeer_backend_link_coff(
         const JoyeerBackendLinkOptions* options,
         JoyeerBackendDiagnosticCallback diagnosticCallback,
         void* diagnosticContext);
+/* Visit the implicit COFF library search directories as borrowed UTF-8 bytes.
+   The callback is invoked only during this call, once per search directory. */
+JOYEER_BACKEND_API JoyeerBackendStatus
+joyeer_backend_coff_library_paths(
+        JoyeerBackendTextCallback callback, void* context,
+        JoyeerBackendDiagnosticCallback diagnosticCallback, void* diagnosticContext);
 JOYEER_BACKEND_API JoyeerBackendStatus
 joyeer_backend_link_macho(
     const JoyeerBackendLinkOptions* options,

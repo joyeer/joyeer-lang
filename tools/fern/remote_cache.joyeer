@@ -37,12 +37,10 @@ func packageTreeManifest(bytes: String, files: borrowing [PackageFile]): Result<
     return .Ok(PackageManifest(spec: parseManifest(contents: found)?, contents: found, paths: paths))
 }
 
-@platform(posix)
 func packageFs(action: String, name: String, error: FileSystemError): ToolError {
     return packageError(message: "cannot " + action + " '" + name + "': " + fileSystemMessage(error: error))
 }
 
-@platform(posix)
 func packageRoot(directory: String): Result<DirectoryAnchor, ToolError> {
     return match System.openDirectoryAnchor(path: directory) {
         .Ok(handle) => .Ok(consume handle),
@@ -50,7 +48,6 @@ func packageRoot(directory: String): Result<DirectoryAnchor, ToolError> {
     }
 }
 
-@platform(posix)
 func ensurePackageDirectory(parent: borrowing DirectoryAnchor, name: String): Result<DirectoryAnchor, ToolError> {
     match System.createPrivateChildDirectory(parent: parent, name: name) {
         .Ok(_) => {},
@@ -63,7 +60,6 @@ func ensurePackageDirectory(parent: borrowing DirectoryAnchor, name: String): Re
     }
 }
 
-@platform(posix)
 func readWorkspaceLock(root: borrowing DirectoryAnchor, required: Bool): Result<PackageLock?, ToolError> {
     return match System.readChildFilePrefix(parent: root, name: "fern.lock", maximumBytes: maximumLockBytes + 1) {
         .Ok(text) => .Ok(.Some(parsePackageLock(text: text)?)),
@@ -73,11 +69,6 @@ func readWorkspaceLock(root: borrowing DirectoryAnchor, required: Bool): Result<
         },
         .Err(error) => .Err(packageFs(action: "read workspace lock", name: "fern.lock", error: error)),
     }
-}
-
-@platform(windows)
-func readWorkspaceLock(root: borrowing DirectoryAnchor, required: Bool): Result<PackageLock?, ToolError> {
-    return .Err(packageError(message: "locked remote packages are not supported on this host"))
 }
 
 @platform(posix)
@@ -92,25 +83,21 @@ func absolutePackageWorkspace(directory: String): Result<String, ToolError> {
 
 @platform(windows)
 func absolutePackageWorkspace(directory: String): Result<String, ToolError> {
-    return .Err(packageError(message: "locked remote packages are not supported on this host"))
+    return match System.normalizedAbsolutePath(path: directory) {
+        .Ok(value) => .Ok(value),
+        .Err(error) => .Err(packageFs(action: "resolve package workspace", name: directory, error: error)),
+    }
 }
 
-@platform(posix)
 func acquirePackageRoot(directory: String, exclusive: Bool): Result<DirectoryAnchor, ToolError> {
-    let root = packageRoot(directory: directory)?
-    return match System.lockDirectoryAnchor(parent: root, exclusive: exclusive) {
+    var root = packageRoot(directory: directory)?
+    return match System.lockDirectoryAnchor(parent: &root, exclusive: exclusive) {
         .Ok(_) => .Ok(consume root),
         .Err(error) => .Err(packageFs(action: "lock package workspace; retry if another operation is active",
             name: directory, error: error)),
     }
 }
 
-@platform(windows)
-func acquirePackageRoot(directory: String, exclusive: Bool): Result<DirectoryAnchor, ToolError> {
-    return .Err(packageError(message: "locked remote packages are not supported on this host"))
-}
-
-@platform(posix)
 func writeWorkspaceLock(root: borrowing DirectoryAnchor, text: String): Result<Void, ToolError> {
     if text.count > maximumLockBytes { return .Err(packageError(message: "fern.lock exceeds 1 MiB")) }
     parsePackageLock(text: text)?
@@ -143,7 +130,6 @@ func writeWorkspaceLock(root: borrowing DirectoryAnchor, text: String): Result<V
     return .Err(packageError(message: "all 128 private lock stages collided"))
 }
 
-@platform(posix)
 func clearWorkspaceLock(root: borrowing DirectoryAnchor): Result<Void, ToolError> {
     match readWorkspaceLock(root: root, required: false)? {
         .None => { return flushPackageDirectory(parent: root, name: "fern.lock") },
@@ -155,24 +141,12 @@ func clearWorkspaceLock(root: borrowing DirectoryAnchor): Result<Void, ToolError
     }
 }
 
-@platform(windows)
-func clearWorkspaceLock(root: borrowing DirectoryAnchor): Result<Void, ToolError> {
-    return .Err(packageError(message: "durable remote lock updates are not supported on this host"))
-}
-
-@platform(windows)
-func writeWorkspaceLock(root: borrowing DirectoryAnchor, text: String): Result<Void, ToolError> {
-    return .Err(packageError(message: "durable remote lock updates are not supported on this host"))
-}
-
-@platform(posix)
 private func cacheMiss(pin: borrowing LockedPackage, offline: Bool, frozen: Bool): ToolError {
     if offline { return packageError(message: "offline package cache miss for '" + pin.name + "'") }
     let mode = if frozen { "frozen " } else { "" }
     return packageError(message: mode + "package cache miss for '" + pin.name + "'")
 }
 
-@platform(posix)
 private func cachedPackageBytes(root: borrowing DirectoryAnchor, pin: borrowing LockedPackage): Result<String?, ToolError> {
     match System.openChildDirectory(parent: root, name: ".fern") {
         .Ok(state) => {
@@ -194,7 +168,6 @@ private func cachedPackageBytes(root: borrowing DirectoryAnchor, pin: borrowing 
     }
 }
 
-@platform(posix)
 private func verifiedPackageBytes(root: borrowing DirectoryAnchor, pin: borrowing LockedPackage,
     directory: String, offline: Bool, frozen: Bool): Result<String, ToolError> {
     var bytes = ""
@@ -221,7 +194,6 @@ private func verifiedPackageBytes(root: borrowing DirectoryAnchor, pin: borrowin
     return .Ok(bytes)
 }
 
-@platform(posix)
 private func packagePayloadFile(parent: borrowing DirectoryAnchor, names: borrowing [String], index: Int,
     bytes: String, file: borrowing PackageFile): Result<Void, ToolError> {
     let name = names[index]
@@ -237,16 +209,12 @@ private func packagePayloadFile(parent: borrowing DirectoryAnchor, names: borrow
                 .Ok(_) => {},
                 .Err(error) => { return .Err(packageFs(action: "seal verified package source", name: file.path, error: error)) },
             }
-            return match System.syncChildFile(parent: parent, name: name) {
-                .Ok(_) => .Ok(()),
-                .Err(error) => .Err(packageFs(action: "sync verified package source", name: file.path, error: error)),
-            }
+            return .Ok(())
         },
         .Err(error) => .Err(packageFs(action: "write verified package source", name: file.path, error: error)),
     }
 }
 
-@platform(posix)
 func flushPackageDirectory(parent: borrowing DirectoryAnchor, name: String): Result<Void, ToolError> {
     return match System.syncDirectoryAnchor(parent: parent) {
         .Ok(_) => .Ok(()),
@@ -254,7 +222,6 @@ func flushPackageDirectory(parent: borrowing DirectoryAnchor, name: String): Res
     }
 }
 
-@platform(posix)
 private func packageSourceChild(parent: borrowing DirectoryAnchor, file: String, names: borrowing [String],
     index: Int, bytes: String, source: borrowing PackageFile): Result<Void, ToolError> {
     let name = names[index]
@@ -282,7 +249,6 @@ private func packageSourceChild(parent: borrowing DirectoryAnchor, file: String,
     return .Ok(())
 }
 
-@platform(posix)
 private func verifyMaterialization(parent: borrowing DirectoryAnchor, bytes: String,
     files: borrowing [PackageFile], spec: borrowing ModuleSpec): Result<Void, ToolError> {
     for file in files {
@@ -300,11 +266,13 @@ private func directoryNotEmptyCode(): Int { return 39 }
 @platform(macos)
 private func directoryNotEmptyCode(): Int { return 66 }
 
-@platform(posix)
+@platform(windows)
+private func directoryNotEmptyCode(): Int { return 145 }
+
 private func removeStagedSource(parent: borrowing DirectoryAnchor, names: borrowing [String], index: Int): Result<Void, ToolError> {
     let name = names[index]
     if index + 1 == names.count {
-        return match System.removeChildFile(parent: parent, name: name) {
+        return match removeSealedPackageFile(parent: parent, name: name) {
             .Ok(_) => .Ok(()),
             .Err(error) => .Err(packageFs(action: "remove losing staged source", name: name, error: error)),
         }
@@ -323,7 +291,6 @@ private func removeStagedSource(parent: borrowing DirectoryAnchor, names: borrow
     }
 }
 
-@platform(posix)
 private func packageMaterialization(store: borrowing DirectoryAnchor, base: String, pin: borrowing LockedPackage,
     bytes: String, files: borrowing [PackageFile], manifest: String,
     spec: borrowing ModuleSpec): Result<CachedPackage, ToolError> {
@@ -415,7 +382,6 @@ func checkedPackageSources(parsed: borrowing PackageManifest, name: String): Res
     return .Ok(spec)
 }
 
-@platform(posix)
 func materializeLockedPackage(root: borrowing DirectoryAnchor, directory: String, pin: borrowing LockedPackage,
     offline: Bool, frozen: Bool): Result<CachedPackage, ToolError> {
     let bytes = verifiedPackageBytes(root: root, pin: pin, directory: directory, offline: offline, frozen: frozen)?
@@ -427,10 +393,4 @@ func materializeLockedPackage(root: borrowing DirectoryAnchor, directory: String
     let base = toolJoin(base: toolJoin(base: directory, path: ".fern")?, path: "sources")?
     return packageMaterialization(store: stage, base: base, pin: pin, bytes: payload.bytes,
         files: payload.files, manifest: parsed.contents, spec: selected)
-}
-
-@platform(windows)
-func materializeLockedPackage(root: borrowing DirectoryAnchor, directory: String, pin: borrowing LockedPackage,
-    offline: Bool, frozen: Bool): Result<CachedPackage, ToolError> {
-    return .Err(packageError(message: "locked remote packages are not supported on this host"))
 }

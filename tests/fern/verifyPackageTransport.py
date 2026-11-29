@@ -13,8 +13,11 @@ from urllib.parse import urlsplit
 
 
 def command(args, cwd, **kwargs):
-    return subprocess.run(args, cwd=cwd, check=True, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, timeout=20, **kwargs).stdout
+    result = subprocess.run(args, cwd=cwd, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, timeout=20, **kwargs)
+    if result.returncode:
+        raise AssertionError(result)
+    return result.stdout
 
 
 def main():
@@ -28,16 +31,26 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="joyeer-package-tls-") as directory:
         root = Path(directory)
+        git_env = {name: value for name, value in os.environ.items()
+                   if not name.startswith("GIT_")}
+        git_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         repository = root / "repo"
         repository.mkdir()
-        git_exec_path = Path(command([args.git, "--exec-path"], root).decode().strip())
-        command([args.git, "init", "--template="], repository)
-        (repository / "hello").write_bytes(b"hello world\n")
-        command([args.git, "add", "hello"], repository)
+        git_exec_path = Path(command([args.git, "--exec-path"], root, env=git_env).decode().strip())
+        command([args.git, "init", "--template="], repository, env=git_env)
+        git_files = {
+            "hello": b"hello world\n",
+            "project.toml": (b'schema-version = 1\n[module]\nname = "remote.git"\n'
+                             b'kind = "source"\nsources = ["main.joyeer"]\ndependencies = []\n'),
+            "main.joyeer": b"public func answer(): Int { return 62 }\n",
+        }
+        for name, content in git_files.items():
+            (repository / name).write_bytes(content)
+        command([args.git, "-c", "core.autocrlf=false", "add", "--", *git_files], repository, env=git_env)
         command([args.git, "-c", "user.email=fixture@example.invalid", "-c", "user.name=fixture",
-                 "commit", "-m", "fixture"], repository)
-        commit = command([args.git, "rev-parse", "HEAD"], repository).decode().strip()
-        command([args.git, "clone", "--bare", str(repository), str(root / "repo.git")], root)
+                 "-c", "commit.gpgSign=false", "commit", "-m", "fixture"], repository, env=git_env)
+        commit = command([args.git, "rev-parse", "HEAD"], repository, env=git_env).decode().strip()
+        command([args.git, "clone", "--bare", str(repository), str(root / "repo.git")], root, env=git_env)
 
         cert = root / "cert.pem"
         key = root / "key.pem"
@@ -69,8 +82,8 @@ def main():
                     self.end_headers()
                     return
                 if path.startswith("/repo.git/"):
-                    cgi = str(git_exec_path / "git-http-backend")
-                    env = dict(os.environ, GIT_PROJECT_ROOT=str(root), GIT_HTTP_EXPORT_ALL="1",
+                    cgi = str(git_exec_path / ("git-http-backend.exe" if os.name == "nt" else "git-http-backend"))
+                    env = dict(git_env, GIT_PROJECT_ROOT=str(root), GIT_HTTP_EXPORT_ALL="1",
                                PATH_INFO=path, REQUEST_METHOD=self.command, QUERY_STRING=parsed.query,
                                CONTENT_TYPE=self.headers.get("Content-Type", ""),
                                CONTENT_LENGTH=str(len(request_body)))
@@ -110,6 +123,9 @@ def main():
             try:
                 origin = f"https://localhost:{server.server_port}"
                 env = dict(os.environ, FERN_PACKAGE_CA_BUNDLE=str(cert))
+                if os.name == "nt":
+                    env["FERN_PACKAGE_GIT"] = args.git
+                    env.pop("FERN_PACKAGE_CURL", None)
 
                 def invoke(kind, source, first, second, base, expected):
                     parent = root / base
@@ -131,22 +147,28 @@ def main():
                 payload = invoke("git", origin + "/repo.git", commit, ".", "git", 0)
                 def framed(value):
                     return len(value).to_bytes(8, "little") + value
-                assert payload == b"fern-git-tree-v1\0" + (1).to_bytes(8, "little") + framed(b"hello") + framed(b"hello world\n")
-                if args.fern and args.registry:
-                    workspace = root / "workspace"
-                    workspace.mkdir()
-                    (workspace / "project.toml").write_text(
-                        'schema-version = 1\n[module]\nname = "test.app"\nkind = "bin"\noutput = "app"\n'
-                        'sources = ["main.joyeer"]\ndependencies = []\n'
-                        f'registry-dependencies = ["{origin}|fixture|1.2.3"]\n', encoding="ascii")
-                    (workspace / "main.joyeer").write_text(
-                        "import remote.lib\nfunc main() { print(value: remote.lib.answer()) }\n", encoding="ascii")
+                entries = b"".join(framed(name.encode("ascii")) + framed(git_files[name])
+                                   for name in sorted(git_files))
+                assert payload == b"fern-git-tree-v1\0" + len(git_files).to_bytes(8, "little") + entries
+                if args.fern:
                     env.pop("FERN_PACKAGE_TRANSPORT", None)
-                    command([args.fern, "lock", "--compiler", args.compiler], workspace, env=env)
-                    calls = len(requests)
-                    out = command([args.fern, "run", "--release", "--offline", "--compiler", args.compiler],
-                                  workspace, env=env)
-                    assert out == b"73\n" and len(requests) == calls
+                    cases = [("git", f"{origin}/repo.git|{commit}|.", "remote.git", b"62\n")]
+                    if args.registry:
+                        cases.append(("registry", f"{origin}|fixture|1.2.3", "remote.lib", b"73\n"))
+                    for kind, source, module, expected in cases:
+                        workspace = root / f"{kind} workspace with spaces"
+                        workspace.mkdir()
+                        (workspace / "project.toml").write_text(
+                            'schema-version = 1\n[module]\nname = "test.app"\nkind = "bin"\noutput = "app"\n'
+                            'sources = ["main.joyeer"]\ndependencies = []\n'
+                            f'{kind}-dependencies = ["{source}"]\n', encoding="ascii")
+                        (workspace / "main.joyeer").write_text(
+                            f"import {module}\nfunc main() {{ print(value: {module}.answer()) }}\n", encoding="ascii")
+                        command([args.fern, "lock", "--compiler", args.compiler], workspace, env=env)
+                        calls = len(requests)
+                        out = command([args.fern, "run", "--release", "--offline", "--compiler", args.compiler],
+                                      workspace, env=env)
+                        assert out.replace(b"\r\n", b"\n") == expected and len(requests) == calls
             finally:
                 server.shutdown()
                 serving.join()

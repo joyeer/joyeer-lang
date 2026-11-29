@@ -1,6 +1,6 @@
 # 0037: Fern cache inputs and publication
 
-- Status: Linux and macOS sealed-toolchain caches implemented; automatic discovery and Windows support open
+- Status: Linux, macOS, and Windows sealed-toolchain caches implemented; automatic discovery open
 - Plan: [0001 P6](../plan/0001-package-manager.md#p6-rebuild-avoidance)
 
 ## Context
@@ -65,7 +65,7 @@ linker reproduction captured SDK stubs and the runtime archive, not the
 compiler's loaded dylibs. Neither is sufficient evidence for automatic
 reuse on an unsealed host.
 
-The Linux and macOS opt-in `--cache-toolchain` mode accepts an explicit sealed
+The opt-in `--cache-toolchain` mode accepts an explicit sealed
 toolchain identity from the caller. Its immutable environment is a
 precondition: the identity names the compiler, backend/runtime, bundled
 module index and manifest tree, and all SDK/linker/environment inputs (four
@@ -84,8 +84,9 @@ hit are additional change detection, not a simultaneous snapshot of a
 changing workspace. Linux Debug information is embedded in the executable;
 no sidecar is omitted.
 
-Linux and macOS supply descriptor-relative cleanup and single-file publication
-with file and directory flushes under [§18.2](../../specs/18-host.md#anchored-output-operations-provisional).
+Linux, macOS, and Windows NTFS supply handle-relative cleanup and single-file
+publication with file and directory flushes under
+[§18.2](../../specs/18-host.md#anchored-output-operations-provisional).
 The no-replace form arbitrates competing publishers of one filename.
 Fern's shared/exclusive project-directory lock coordinates cleanup with
 cooperating builds and children. The Linux cache stores digest-keyed
@@ -96,7 +97,9 @@ older artifact. On macOS, Fern flushes the executable and all dSYM file
 objects before replacing a versioned per-key record with an explicit file
 count. It restores the bundle into a fresh generation and verifies each
 digest. Incomplete or malformed entries miss; macOS Debug without a dSYM
-runs fresh and does not publish an entry. Native Windows executable/PDB
-inventories and APFS storage-fault validation are still open. See the
+runs fresh and does not publish an entry. Windows uses the same inventory
+protocol with an executable and its sibling PDB in Debug. The COFF debug
+directory records the PDB's basename, not its original generation directory.
+NTFS and APFS storage-fault validation are still open. See the
 [ext4 block-replay evidence](../impl/fern.md#linux-ext4-storage-fault-recovery)
 for the Linux recovery gate.

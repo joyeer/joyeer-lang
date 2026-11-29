@@ -242,7 +242,8 @@ public func writeChildFileRangeNew(parent: borrowing DirectoryAnchor, name: Stri
 @platform(macos)
 public func sealChildFile(parent: borrowing DirectoryAnchor, name: String): Result<Void, FileSystemError> {
     let handle = readChildHandle(parent: parent, name: name)?
-    let work = darwinStatus(status: chmodDescriptor(descriptor: handle as Int32, mode: 256))
+    let mode = darwinStatus(status: chmodDescriptor(descriptor: handle as Int32, mode: 256))
+    let work = if mode == 0 { syncDescriptor(handle: handle) } else { mode }
     return transactionStatus(status: 0 - firstFailure(work: 0 - work, closed: nativeClose(handle: handle)))
 }
 
@@ -313,7 +314,7 @@ public func replaceChildFileFrom(parent: borrowing DirectoryAnchor, source: Stri
 }
 
 @platform(macos)
-public func lockDirectoryAnchor(parent: borrowing DirectoryAnchor, exclusive: Bool): Result<Void, FileSystemError> {
+public func lockDirectoryAnchor(parent: inout DirectoryAnchor, exclusive: Bool): Result<Void, FileSystemError> {
     let flags: Int32 = if exclusive { 6 } else { 5 } // LOCK_NB | LOCK_EX or LOCK_SH
     var status = -4
     while status == -4 {

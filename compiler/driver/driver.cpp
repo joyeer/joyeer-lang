@@ -108,7 +108,6 @@ bool printSourceInputs(const CompilerService& compiler, Diagnostics& diagnostics
     return false;
 }
 
-#if defined(__linux__) || defined(__APPLE__)
 bool writeSourceReceipt(const CompilerService& compiler, const std::filesystem::path& path,
         Diagnostics& diagnostics) {
     const auto fail = [&]() {
@@ -116,6 +115,19 @@ bool writeSourceReceipt(const CompilerService& compiler, const std::filesystem::
                                      "cannot write the source input receipt to a fresh local file");
         return false;
     };
+#if defined(_WIN32)
+    std::error_code error;
+    const auto name = std::filesystem::absolute(path, error).lexically_normal().make_preferred().native();
+    if (error || name.size() < 4 || name[1] != L':' || name[2] != L'\\' ||
+        name.find(L':', 2) != std::wstring::npos) {
+        return fail();
+    }
+    // Extended DOS paths preserve the literal leaf and bypass device aliases.
+    const auto literal = L"\\\\?\\" + name;
+    const auto file = CreateFileW(literal.c_str(), GENERIC_WRITE, 0, nullptr,
+            CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return fail();
+#else
 #if defined(__APPLE__)
     constexpr int noFollow = O_NOFOLLOW_ANY;
 #else
@@ -123,10 +135,16 @@ bool writeSourceReceipt(const CompilerService& compiler, const std::filesystem::
 #endif
     const int file = open(path.c_str(), O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL | noFollow, 0600);
     if (file < 0) return fail();
+#endif
     const auto writeAll = [file](const char* data, size_t size) {
         while (size != 0) {
+#if defined(_WIN32)
+            DWORD sent = 0;
+            if (!WriteFile(file, data, static_cast<DWORD>(std::min<size_t>(size, 65536)), &sent, nullptr)) return false;
+#else
             const auto sent = write(file, data, size);
             if (sent < 0 && errno == EINTR) continue;
+#endif
             if (sent <= 0) return false;
             data += sent;
             size -= static_cast<size_t>(sent);
@@ -142,10 +160,13 @@ bool writeSourceReceipt(const CompilerService& compiler, const std::filesystem::
         good = text(line) && writeAll(reinterpret_cast<const char*>(name.data()), name.size()) &&
                 text(source->content);
     }
+#if defined(_WIN32)
+    if (!CloseHandle(file) || !good) return fail();
+#else
     if (close(file) != 0 || !good) return fail();
+#endif
     return true;
 }
-#endif
 
 bool printInstantiationReport(
         const SourceFile& source,
@@ -322,12 +343,10 @@ int Driver::run() {
         diagnostics->printErrors(diagnosticOutput);
         return 1;
     }
-#if defined(__linux__) || defined(__APPLE__)
     if (!arguments->sourceReceipt.empty() && !writeSourceReceipt(compiler, arguments->sourceReceipt, *diagnostics)) {
         diagnostics->printErrors(diagnosticOutput);
         return 1;
     }
-#endif
     if (!diagnostics->errors.empty()) diagnostics->printErrors(diagnosticOutput);
     return 0;
 }

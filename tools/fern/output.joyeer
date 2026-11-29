@@ -4,7 +4,6 @@ import System
 private let marker: String = ".fern-generation-v1"
 private let markerStage: String = ".fern-generation-staging"
 
-@platform(posix)
 private func outputError(action: String, name: String, error: FileSystemError): ToolError {
     return ToolError(message: "cannot " + action + " '" + name + "': " + fileSystemMessage(error: error), pos: -1)
 }
@@ -22,16 +21,23 @@ private func unavailable(error: FileSystemError): Bool {
     return match error { .Other(45) => true, _ => false } // ENOTSUP
 }
 
+@platform(windows)
+private func unavailable(error: FileSystemError): Bool {
+    return match error { .Other(50) => true, _ => false } // ERROR_NOT_SUPPORTED
+}
+
 @platform(linux)
 private func lockContentionCode(): Int { return 11 }
 
 @platform(macos)
 private func lockContentionCode(): Int { return 35 }
 
-@platform(posix)
-private func lockOutputRoot(root: borrowing DirectoryAnchor, directory: String,
+@platform(windows)
+private func lockContentionCode(): Int { return 32 }
+
+private func lockOutputRoot(root: inout DirectoryAnchor, directory: String,
     exclusive: Bool): Result<Void, ToolError> {
-    return match System.lockDirectoryAnchor(parent: root, exclusive: exclusive) {
+    return match System.lockDirectoryAnchor(parent: &root, exclusive: exclusive) {
         .Ok(_) => .Ok(()),
         .Err(error) => {
             let busy = match error { .Other(code) => code == lockContentionCode(), _ => false }
@@ -44,17 +50,17 @@ private func lockOutputRoot(root: borrowing DirectoryAnchor, directory: String,
     }
 }
 
-@platform(posix)
 func executeWithOutputLock(plans: borrowing [BuildPlan], options: borrowing CliOptions,
     directory: String): Result<Int, ToolError> {
     if plans.count == 0 || !plans[0].native {
         return executePlans(plans: plans, options: options, root: System.noDirectoryAnchor())
     }
     match System.openDirectoryAnchor(path: directory) {
-        .Ok(root) => {
+        .Ok(anchor) => {
             // An in-place write must not race a generation's initial marker
             // creation, including when its destination uses an alias.
-            lockOutputRoot(root: root, directory: directory, exclusive: options.binDir.count != 0)?
+            var root = consume anchor
+            lockOutputRoot(root: &root, directory: directory, exclusive: options.binDir.count != 0)?
             return executePlans(plans: plans, options: options, root: root)
         },
         .Err(error) => {
@@ -67,18 +73,11 @@ func executeWithOutputLock(plans: borrowing [BuildPlan], options: borrowing CliO
     }
 }
 
-@platform(windows)
-func executeWithOutputLock(plans: borrowing [BuildPlan], options: borrowing CliOptions,
-    directory: String): Result<Int, ToolError> {
-    return executePlans(plans: plans, options: options, root: System.noDirectoryAnchor())
-}
-
-@platform(posix)
 private func outputDirectory(parent: borrowing DirectoryAnchor, name: String): Result<DirectoryAnchor, ToolError> {
     match System.createChildDirectory(parent: parent, name: name) {
         .Ok(_) => {},
         .Err(.AlreadyExists(_)) => {},
-        .Err(error) => { return .Err(outputError(action: "create output directory", name: name, error: error)) },
+        .Err(error) => { return .Err(outputError(action: "create directory for output", name: name, error: error)) },
     }
     return match System.openChildDirectory(parent: parent, name: name) {
         .Ok(directory) => .Ok(consume directory),
@@ -86,7 +85,6 @@ private func outputDirectory(parent: borrowing DirectoryAnchor, name: String): R
     }
 }
 
-@platform(posix)
 private func openGenerationDirectory(parent: borrowing DirectoryAnchor,
     name: String): Result<DirectoryAnchor, ToolError> {
     return match System.openChildDirectory(parent: parent, name: name) {
@@ -95,7 +93,6 @@ private func openGenerationDirectory(parent: borrowing DirectoryAnchor,
     }
 }
 
-@platform(posix)
 func finishArtifact(plan: borrowing BuildPlan, root: borrowing DirectoryAnchor,
     artifact: borrowing BuildArtifact): Result<Void, ToolError> {
     if artifact.generation.count == 0 { return .Ok(()) }
@@ -112,13 +109,8 @@ func finishArtifact(plan: borrowing BuildPlan, root: borrowing DirectoryAnchor,
     }
 }
 
-@platform(windows)
-func finishArtifact(plan: borrowing BuildPlan, root: borrowing DirectoryAnchor,
-    artifact: borrowing BuildArtifact): Result<Void, ToolError> { return .Ok(()) }
-
-@platform(posix)
 private func allocateAnchoredArtifact(plan: borrowing BuildPlan,
-    root: borrowing DirectoryAnchor): Result<BuildArtifact, ToolError> {
+    root: borrowing DirectoryAnchor, privateGeneration: Bool): Result<BuildArtifact, ToolError> {
     let target = outputDirectory(parent: root, name: "target")?
     let profile = outputDirectory(parent: target, name: plan.profile)?
     let module = outputDirectory(parent: profile, name: artifactModuleDirectory(name: plan.moduleName))?
@@ -127,10 +119,15 @@ private func allocateAnchoredArtifact(plan: borrowing BuildPlan,
     while id <= 128 {
         let name = "build-" + decimalString(value: id)
         let directory = toolJoin(base: plan.artifactParent, path: name)?
-        match System.createChildDirectory(parent: module, name: name) {
+        let claimed = if privateGeneration {
+            System.createPrivateChildDirectory(parent: module, name: name)
+        } else {
+            System.createChildDirectory(parent: module, name: name)
+        }
+        match claimed {
             .Ok(_) => {
                 let generation = openGenerationDirectory(parent: module, name: name)?
-                match System.writeChildFileNew(parent: generation, name: markerStage, contents: output) {
+                match System.writeChildFileNew(parent: generation, name: markerStage, contents: plan.outputName) {
                     .Ok(_) => {
                         let executable = toolJoin(base: directory, path: output)?
                         return .Ok(BuildArtifact(executable: executable, generation: name))
@@ -147,20 +144,17 @@ private func allocateAnchoredArtifact(plan: borrowing BuildPlan,
         plan.artifactParent + "'; existing generations were left untouched", pos: -1))
 }
 
-@platform(posix)
-func allocateArtifact(plan: borrowing BuildPlan, root: borrowing DirectoryAnchor): Result<BuildArtifact, ToolError> {
+func allocateArtifact(plan: borrowing BuildPlan, root: borrowing DirectoryAnchor,
+    privateGeneration: Bool): Result<BuildArtifact, ToolError> {
     if System.hasDirectoryAnchor(parent: root) {
-        return allocateAnchoredArtifact(plan: plan, root: root)
+        return allocateAnchoredArtifact(plan: plan, root: root, privateGeneration: privateGeneration)
+    }
+    if privateGeneration {
+        return .Err(ToolError(message: "build cache requires an anchored native build generation", pos: -1))
     }
     return .Ok(BuildArtifact(executable: allocateLegacyArtifact(plan: plan)?, generation: ""))
 }
 
-@platform(windows)
-func allocateArtifact(plan: borrowing BuildPlan, root: borrowing DirectoryAnchor): Result<BuildArtifact, ToolError> {
-    return .Ok(BuildArtifact(executable: allocateLegacyArtifact(plan: plan)?, generation: ""))
-}
-
-@platform(posix)
 private func optionalOutputDirectory(parent: borrowing DirectoryAnchor,
     name: String): Result<DirectoryAnchor?, ToolError> {
     return match System.openChildDirectory(parent: parent, name: name) {
@@ -170,7 +164,6 @@ private func optionalOutputDirectory(parent: borrowing DirectoryAnchor,
     }
 }
 
-@platform(posix)
 func checkInPlaceDestination(path: String): Result<Void, ToolError> {
     // Managed generations transition from staged to published, never
     // backwards. Inspect in that order so a rename cannot evade both checks.
@@ -186,13 +179,10 @@ func checkInPlaceDestination(path: String): Result<Void, ToolError> {
     return .Ok(())
 }
 
-@platform(windows)
-func checkInPlaceDestination(path: String): Result<Void, ToolError> { return .Ok(()) }
-
 @platform(linux)
 private func generationEntryLimit(): Int { return 2 }
 
-@platform(macos)
+@platform(windows, macos)
 private func generationEntryLimit(): Int { return 3 }
 
 @platform(linux)
@@ -201,7 +191,9 @@ private func isGenerationSidecar(name: String, output: String): Bool { return fa
 @platform(macos)
 private func isGenerationSidecar(name: String, output: String): Bool { return name == output + ".dSYM" }
 
-@platform(posix)
+@platform(windows)
+private func isGenerationSidecar(name: String, output: String): Bool { return name == output + ".pdb" }
+
 private func checkGenerationFile(parent: borrowing DirectoryAnchor, name: String): Result<Void, ToolError> {
     return match System.childFileKind(parent: parent, name: name) {
         .Ok(.File) => .Ok(()),
@@ -210,7 +202,6 @@ private func checkGenerationFile(parent: borrowing DirectoryAnchor, name: String
     }
 }
 
-@platform(posix)
 private func removeOutputFile(parent: borrowing DirectoryAnchor, name: String): Result<Void, ToolError> {
     return match System.removeChildFile(parent: parent, name: name) {
         .Ok(_) => .Ok(()),
@@ -219,7 +210,6 @@ private func removeOutputFile(parent: borrowing DirectoryAnchor, name: String): 
     }
 }
 
-@platform(posix)
 private func removeOutputDirectory(parent: borrowing DirectoryAnchor, name: String): Result<Void, ToolError> {
     return match System.removeChildDirectory(parent: parent, name: name) {
         .Ok(_) => .Ok(()),
@@ -273,7 +263,14 @@ func handleGenerationSidecar(generation: borrowing DirectoryAnchor, output: Stri
 func handleGenerationSidecar(generation: borrowing DirectoryAnchor, output: String,
     remove: Bool): Result<Void, ToolError> { return .Ok(()) }
 
-@platform(posix)
+@platform(windows)
+func handleGenerationSidecar(generation: borrowing DirectoryAnchor, output: String,
+    remove: Bool): Result<Void, ToolError> {
+    let name = output + ".pdb"
+    if remove { return removeOutputFile(parent: generation, name: name) }
+    return checkGenerationFile(parent: generation, name: name)
+}
+
 private func generationOutput(generation: borrowing DirectoryAnchor, name: String): Result<String, ToolError> {
     let output = match System.readChildFilePrefix(parent: generation, name: marker, maximumBytes: 256) {
         .Ok(contents) => contents,
@@ -288,7 +285,7 @@ private func generationOutput(generation: borrowing DirectoryAnchor, name: Strin
         .Err(error) => { return .Err(outputError(action: "inspect owned generation", name: name, error: error)) },
     }
     for entry in entries {
-        if entry == marker || entry == output {
+        if entry == marker || entry == output + executableSuffix() {
             checkGenerationFile(parent: generation, name: entry)?
         } else if isGenerationSidecar(name: entry, output: output) {
             handleGenerationSidecar(generation: generation, output: output, remove: false)?
@@ -299,7 +296,6 @@ private func generationOutput(generation: borrowing DirectoryAnchor, name: Strin
     return .Ok(output)
 }
 
-@platform(posix)
 private func removeCleaningGeneration(parent: borrowing DirectoryAnchor, generation: borrowing DirectoryAnchor,
     name: String, output: String): Result<Void, ToolError> {
     if output.count == 0 {
@@ -312,14 +308,13 @@ private func removeCleaningGeneration(parent: borrowing DirectoryAnchor, generat
         }
     } else {
         handleGenerationSidecar(generation: generation, output: output, remove: true)?
-        for entry in [output, marker] {
+        for entry in [output + executableSuffix(), marker] {
             removeOutputFile(parent: generation, name: entry)?
         }
     }
     return removeOutputDirectory(parent: parent, name: name)
 }
 
-@platform(posix)
 private func cleanModule(module: borrowing DirectoryAnchor): Result<Void, ToolError> {
     var id = 1
     while id <= 128 {
@@ -350,7 +345,6 @@ private func cleanModule(module: borrowing DirectoryAnchor): Result<Void, ToolEr
     return .Ok(())
 }
 
-@platform(posix)
 private func cleanProfile(target: borrowing DirectoryAnchor, profile: String,
     project: borrowing Project, selected: borrowing [Int]): Result<Void, ToolError> {
     match optionalOutputDirectory(parent: target, name: profile)? {
@@ -368,13 +362,13 @@ private func cleanProfile(target: borrowing DirectoryAnchor, profile: String,
     return .Ok(())
 }
 
-@platform(posix)
 func cleanProject(project: borrowing Project, options: borrowing CliOptions,
     selected: borrowing [Int]): Result<Int, ToolError> {
     if selected.count == 0 { return .Ok(0) }
     match System.openDirectoryAnchor(path: project.directory) {
-        .Ok(root) => {
-            lockOutputRoot(root: root, directory: project.directory, exclusive: true)?
+        .Ok(anchor) => {
+            var root = consume anchor
+            lockOutputRoot(root: &root, directory: project.directory, exclusive: true)?
             match optionalOutputDirectory(parent: root, name: "target")? {
                 .None => {},
                 .Some(target) => {
@@ -390,10 +384,4 @@ func cleanProject(project: borrowing Project, options: borrowing CliOptions,
             return .Err(outputError(action: "open project output root", name: project.directory, error: error))
         },
     }
-}
-
-@platform(windows)
-func cleanProject(project: borrowing Project, options: borrowing CliOptions,
-    selected: borrowing [Int]): Result<Int, ToolError> {
-    return .Err(ToolError(message: "clean is not supported on this host; anchored deletion is unavailable", pos: -1))
 }

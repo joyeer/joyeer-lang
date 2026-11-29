@@ -125,6 +125,7 @@ def inspect_debug_build(build_dir: Path, source_dir: Path, system: str) -> Debug
         symbols = {name: binary_dir / name for name in ("joyeer.pdb", "joyeer-backend.pdb")}
         if install_fern:
             artifacts["fern.exe"] = binary_dir / "fern.exe"
+            artifacts["fern-package-transport.exe"] = binary_dir / "fern-package-transport.exe"
             symbols["fern.pdb"] = binary_dir / "fern.pdb"
     elif system in {"Darwin", "Linux"}:
         backend_name = "libjoyeer-backend.dylib" if system == "Darwin" else "libjoyeer-backend.so"
@@ -135,8 +136,7 @@ def inspect_debug_build(build_dir: Path, source_dir: Path, system: str) -> Debug
         }
         if install_fern:
             artifacts["fern"] = binary_dir / "fern"
-            if system in {"Darwin", "Linux"}:
-                artifacts["fern-package-transport"] = binary_dir / "fern-package-transport"
+            artifacts["fern-package-transport"] = binary_dir / "fern-package-transport"
         if system == "Darwin":
             for name, artifact in artifacts.items():
                 if artifact.suffix == ".a":

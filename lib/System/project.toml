@@ -6,7 +6,7 @@ kind = "source"
 sources = [
     "path.joyeer", "messages.joyeer", "legacy_file.joyeer", "stdio.joyeer", "cruntime.joyeer",
     "owned_files.joyeer", "filesystem.joyeer", "filesystem_windows.joyeer", "filesystem_posix.joyeer", "filesystem_linux.joyeer",
-    "transactions.joyeer", "transactions_linux.joyeer", "transactions_macos.joyeer",
+    "transactions.joyeer", "transactions_linux.joyeer", "transactions_macos.joyeer", "transactions_windows.joyeer",
     "process.joyeer", "process_windows.joyeer", "process_posix.joyeer", "process_linux.joyeer",
     "network.joyeer", "network_windows.joyeer", "network_linux.joyeer", "network_posix.joyeer",
     "queries.joyeer", "queries_posix.joyeer", "queries_windows.joyeer"

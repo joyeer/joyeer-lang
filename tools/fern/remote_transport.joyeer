@@ -13,7 +13,6 @@ struct FetchedPackage {
     let digest: String
 }
 
-@platform(posix)
 private func readOptionalPackageFile(parent: borrowing DirectoryAnchor, name: String,
     maximum: Int): Result<String?, ToolError> {
     return match System.readChildFilePrefix(parent: parent, name: name, maximumBytes: maximum + 1) {
@@ -26,7 +25,17 @@ private func readOptionalPackageFile(parent: borrowing DirectoryAnchor, name: St
     }
 }
 
-@platform(posix)
+private func defaultPackageTransport(): Result<String, ToolError> {
+    let image = match System.executablePath() {
+        .Ok(path) => path,
+        .Err(error) => {
+            return .Err(packageError(message: "cannot discover package transport: " + hostQueryMessage(error: error)))
+        },
+    }
+    return toolJoin(base: pathDirectory(path: image, windows: System.isWindows()),
+        path: "fern-package-transport" + executableSuffix())
+}
+
 private func packageTransportExecutable(): Result<String, ToolError> {
     match System.environmentVariable(name: "FERN_PACKAGE_TRANSPORT") {
         .Ok(.Some(value)) => { return .Ok(value) },
@@ -35,20 +44,13 @@ private func packageTransportExecutable(): Result<String, ToolError> {
             return .Err(packageError(message: "cannot read FERN_PACKAGE_TRANSPORT: " + hostQueryMessage(error: error)))
         },
     }
-    let image = match System.executablePath() {
-        .Ok(path) => path,
-        .Err(error) => {
-            return .Err(packageError(message: "cannot discover package transport: " + hostQueryMessage(error: error)))
-        },
-    }
-    return toolJoin(base: pathDirectory(path: image, windows: false), path: "fern-package-transport")
+    return defaultPackageTransport()
 }
 
-@platform(posix)
 private func invokePackageTransport(directory: String, request: borrowing FetchRequest,
     output: String): Result<Void, ToolError> {
     let transport = packageTransportExecutable()?
-    if transport.count == 0 || transport[0] != b'/' || !validHostText(text: transport) {
+    if !absoluteSearchDirectory(path: transport, windows: System.isWindows()) || !validHostText(text: transport) {
         return .Err(packageError(message: "FERN_PACKAGE_TRANSPORT must be an absolute executable path"))
     }
     let fields = packageFields(text: request.identity, separator: b'|', maximum: 3)
@@ -63,7 +65,6 @@ private func invokePackageTransport(directory: String, request: borrowing FetchR
     }
 }
 
-@platform(posix)
 func verifyRecordedPackageIdentity(root: borrowing DirectoryAnchor, pin: borrowing LockedPackage): Result<Void, ToolError> {
     match System.openChildDirectory(parent: root, name: ".fern") {
         .Err(.NotFound(_)) => { return .Ok(()) },
@@ -89,7 +90,6 @@ func verifyRecordedPackageIdentity(root: borrowing DirectoryAnchor, pin: borrowi
     }
 }
 
-@platform(posix)
 private func recordPackageIdentity(state: borrowing DirectoryAnchor, request: borrowing FetchRequest,
     digest: String, nonce: String): Result<Void, ToolError> {
     let pins = ensurePackageDirectory(parent: state, name: "identities")?
@@ -125,7 +125,6 @@ private func recordPackageIdentity(state: borrowing DirectoryAnchor, request: bo
     return flushPackageDirectory(parent: pins, name: "identities")
 }
 
-@platform(posix)
 func publishPackageEntry(parent: borrowing DirectoryAnchor, source: String, destination: String,
     replace: Bool): Result<Bool, ToolError> {
     return match System.publishChildFile(parent: parent, source: source, destination: destination, replace: replace) {
@@ -137,6 +136,15 @@ func publishPackageEntry(parent: borrowing DirectoryAnchor, source: String, dest
 }
 
 @platform(posix)
+func removeSealedPackageFile(parent: borrowing DirectoryAnchor, name: String): Result<Void, FileSystemError> {
+    return System.removeChildFile(parent: parent, name: name)
+}
+
+@platform(windows)
+func removeSealedPackageFile(parent: borrowing DirectoryAnchor, name: String): Result<Void, FileSystemError> {
+    return System.removeReadOnlyChildFile(parent: parent, name: name)
+}
+
 private func verifiedFetch(state: borrowing DirectoryAnchor, store: borrowing DirectoryAnchor,
     stage: borrowing DirectoryAnchor, stagePath: String, directory: String,
     request: borrowing FetchRequest, nonce: String): Result<FetchedPackage, ToolError> {
@@ -167,10 +175,6 @@ private func verifiedFetch(state: borrowing DirectoryAnchor, store: borrowing Di
                .Ok(_) => {},
                .Err(error) => { return .Err(packageFs(action: "seal verified package payload", name: name, error: error)) },
            }
-           match System.syncChildFile(parent: stage, name: "payload") {
-               .Ok(_) => {},
-               .Err(error) => { return .Err(packageFs(action: "sync verified package payload", name: name, error: error)) },
-           }
            match System.moveChildFileNew(parent: stage, source: "payload", destination: store, name: name) {
                .Ok(_) => {},
                .Err(.AlreadyExists(_)) => {
@@ -191,7 +195,6 @@ private func verifiedFetch(state: borrowing DirectoryAnchor, store: borrowing Di
     return .Ok(FetchedPackage(name: parsed.spec.name, digest: digest))
 }
 
-@platform(posix)
 func fetchPackage(root: borrowing DirectoryAnchor, directory: String, request: borrowing FetchRequest): Result<FetchedPackage, ToolError> {
     let state = ensurePackageDirectory(parent: root, name: ".fern")?
     let store = ensurePackageDirectory(parent: state, name: "packages")?
@@ -215,7 +218,7 @@ func fetchPackage(root: borrowing DirectoryAnchor, directory: String, request: b
                         let fetched = verifiedFetch(state: state, store: store, stage: stage,
                             stagePath: toolJoin(base: base, path: stageName)?, directory: directory,
                             request: request, nonce: stageName)?
-                        match System.removeChildFile(parent: stage, name: "payload") {
+                        match removeSealedPackageFile(parent: stage, name: "payload") {
                             .Ok(_) => {},
                             .Err(.NotFound(_)) => {}, // The winning payload was moved into the cache.
                             .Err(error) => { return .Err(packageFs(action: "remove completed download", name: stageName, error: error)) },
@@ -235,9 +238,4 @@ func fetchPackage(root: borrowing DirectoryAnchor, directory: String, request: b
         attempt = attempt + 1
     }
     return .Err(packageError(message: "all 128 private package downloads collided"))
-}
-
-@platform(windows)
-func fetchPackage(root: borrowing DirectoryAnchor, directory: String, request: borrowing FetchRequest): Result<FetchedPackage, ToolError> {
-    return .Err(packageError(message: "remote package acquisition is not supported on this host"))
 }

@@ -139,7 +139,7 @@ private func executeBuild(plan: borrowing BuildPlan, options: borrowing CliOptio
                 path: plan.outputName + executableSuffix())?, generation: "")
             inPlace = true
         } else {
-            artifact = allocateArtifact(plan: plan, root: root)?
+            artifact = allocateArtifact(plan: plan, root: root, privateGeneration: options.cacheToolchain.count != 0)?
         }
     }
     let output = artifact.executable
@@ -164,7 +164,7 @@ private func executeBuild(plan: borrowing BuildPlan, options: borrowing CliOptio
     let selectedCompiler = match cache { .Some(entry) => entry.compiler, .None => options.compiler }
     var invocation = compilerInvocation(plan: plan, compiler: selectedCompiler, output: output)?
     if options.cacheToolchain.count != 0 {
-        let directory = pathDirectory(path: output, windows: false)
+        let directory = pathDirectory(path: output, windows: System.isWindows())
         let receipt = toolJoin(base: directory, path: ".fern-source-receipt")?
         var args: [String] = ["--source-receipt", receipt]
         for arg in invocation.arguments { &args.append(element: arg) }

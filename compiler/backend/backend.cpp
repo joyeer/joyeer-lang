@@ -23,6 +23,7 @@
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/Process.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/VirtualFileSystem.h"
@@ -38,6 +39,7 @@
 #include "llvm/WindowsDriver/MSVCPaths.h"
 #endif
 
+#include <algorithm>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
@@ -421,6 +423,17 @@ bool appendWindowsLibraryPaths(
     arguments.emplace_back("/LIBPATH:" + windowsSDKArchitecturePath);
     return true;
 }
+
+void visitWindowsLibraryEnvironment(JoyeerBackendTextCallback callback, void* context) {
+    const auto value = llvm::sys::Process::GetEnv("LIB");
+    if (!value) return;
+    llvm::StringRef remaining(*value);
+    while (!remaining.empty()) {
+        const auto [directory, rest] = remaining.split(';');
+        if (!directory.empty()) callback(context, directory.data(), directory.size());
+        remaining = rest;
+    }
+}
 #endif
 
 #if !defined(_WIN32) && !defined(__APPLE__)
@@ -516,7 +529,9 @@ JoyeerBackendStatus linkNative(
         }
 #if defined(_WIN32)
         std::string discoveryError;
-        if (!appendWindowsLibraryPaths(argumentStorage, discoveryError)) {
+        const bool explicitSearch = std::find(argumentStorage.begin(), argumentStorage.end(), "/lldignoreenv") !=
+                argumentStorage.end();
+        if (!explicitSearch && !appendWindowsLibraryPaths(argumentStorage, discoveryError)) {
             report(
                     diagnosticCallback,
                     diagnosticContext,
@@ -660,6 +675,41 @@ extern "C" JoyeerBackendStatus joyeer_backend_emit_asan_runtime_object(
     return emitCheckedObject(options, true, diagnosticCallback, diagnosticContext);
 }
 #endif
+
+extern "C" JoyeerBackendStatus joyeer_backend_coff_library_paths(
+        JoyeerBackendTextCallback callback, void* context,
+        JoyeerBackendDiagnosticCallback diagnosticCallback, void* diagnosticContext) {
+#if defined(_WIN32)
+    if (callback == nullptr) {
+        report(diagnosticCallback, diagnosticContext, JOYEER_BACKEND_INVALID_ARGUMENT,
+                "COFF library search requires a path callback");
+        return JOYEER_BACKEND_INVALID_ARGUMENT;
+    }
+    try {
+        std::vector<std::string> arguments;
+        std::string error;
+        if (!appendWindowsLibraryPaths(arguments, error)) {
+            report(diagnosticCallback, diagnosticContext, JOYEER_BACKEND_LINK_FAILED, error);
+            return JOYEER_BACKEND_LINK_FAILED;
+        }
+        constexpr std::string_view prefix = "/LIBPATH:";
+        for (const auto& argument : arguments) {
+            const auto path = std::string_view(argument).substr(prefix.size());
+            callback(context, path.data(), path.size());
+        }
+        visitWindowsLibraryEnvironment(callback, context);
+        return JOYEER_BACKEND_SUCCESS;
+    } catch (const std::exception& error) {
+        report(diagnosticCallback, diagnosticContext, JOYEER_BACKEND_INTERNAL_ERROR, error.what());
+        return JOYEER_BACKEND_INTERNAL_ERROR;
+    }
+#else
+    (void)callback;
+    (void)context;
+    report(diagnosticCallback, diagnosticContext, JOYEER_BACKEND_INVALID_ARGUMENT, "COFF library search is not available");
+    return JOYEER_BACKEND_INVALID_ARGUMENT;
+#endif
+}
 
 extern "C" JoyeerBackendStatus joyeer_backend_link_coff(
         const JoyeerBackendLinkOptions* options,

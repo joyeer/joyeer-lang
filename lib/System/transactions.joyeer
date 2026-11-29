@@ -2,13 +2,15 @@ import Foundation
 
 public struct DirectoryAnchor {
     let handle: Int
+    var lockHandle: Int
 
     deinit() {
+        if self.lockHandle >= 0 { nativeClose(handle: self.lockHandle) }
         if self.handle >= 0 { nativeClose(handle: self.handle) }
     }
 }
 
-public func noDirectoryAnchor(): DirectoryAnchor { return DirectoryAnchor(handle: -1) }
+public func noDirectoryAnchor(): DirectoryAnchor { return DirectoryAnchor(handle: -1, lockHandle: -1) }
 public func hasDirectoryAnchor(parent: borrowing DirectoryAnchor): Bool { return parent.handle >= 0 }
 
 @platform(posix)
@@ -24,19 +26,16 @@ func childName(name: String): Result<[UInt8], FileSystemError> {
     return encodePath(path: name)
 }
 
-@platform(posix)
 func anchor(status: Int): Result<DirectoryAnchor, FileSystemError> {
     if status < 0 { return .Err(failure(code: 0 - status)) }
-    return .Ok(DirectoryAnchor(handle: status))
+    return .Ok(DirectoryAnchor(handle: status, lockHandle: -1))
 }
 
-@platform(posix)
 func transactionStatus(status: Int): Result<Void, FileSystemError> {
     if status < 0 { return .Err(failure(code: 0 - status)) }
     return .Ok(())
 }
 
-@platform(posix)
 func cacheIdentityWords(info: [UInt8], offsets: [Int]): String {
     let digits = "0123456789abcdef"
     var text = ""
@@ -60,7 +59,6 @@ public func childFileKind(parent: borrowing DirectoryAnchor, name: String): Resu
     return .Ok(.Other)
 }
 
-@platform(posix)
 public func writeChildFileNew(parent: borrowing DirectoryAnchor, name: String,
     contents: String): Result<Void, FileSystemError> {
     return writeChildFileRangeNew(parent: parent, name: name, contents: contents, start: 0, length: contents.count)

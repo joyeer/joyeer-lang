@@ -304,9 +304,7 @@ def stage_release(build: Path, destination: Path, notices: Path, source: Path, s
                          f"lib/Compression/native/{compression_archive}"})
     if enabled(cache, "JOYEER_BUILD_FERN"):
         components.append("PRODUCT")
-        required.add(f"fern{suffix}")
-        if system in {"Darwin", "Linux"}:
-            required.add("fern-package-transport")
+        required.update({f"fern{suffix}", f"fern-package-transport{suffix}"})
         if compression and moss:
             components.append("Moss")
             required.add(f"moss{suffix}")

@@ -2,7 +2,9 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -17,8 +19,8 @@ def publish(program, source, target):
 
 
 def verify_durable_first_writer(program, root, payloads):
-    def run(source, target="durable"):
-        return subprocess.run([str(program), "durable", str(root), source, target],
+    def run(source, target="durable", mode="durable"):
+        return subprocess.run([str(program), mode, str(root), source, target],
                               capture_output=True, timeout=15)
 
     sources = [f"durable-{index}" for index in range(len(payloads))]
@@ -34,10 +36,30 @@ def verify_durable_first_writer(program, root, payloads):
         raise RuntimeError("published bytes do not match the winning stage")
     if (root / sources[1 - winner]).read_bytes() != payloads[1 - winner]:
         raise RuntimeError("no-replace collision modified the losing stage")
-    (root / "link").symlink_to("durable")
-    rejected = run("link", "invalid")
-    if rejected.returncode != 67 or (root / "invalid").exists() or not (root / "link").is_symlink():
-        raise RuntimeError(f"publisher followed or moved a staging symlink: {rejected!r}")
+    link = root / "link"
+    if os.name == "nt":
+        import _winapi
+
+        ordinary = root / "ordinary"
+        ordinary.mkdir()
+        _winapi.CreateJunction(str(ordinary), str(link))
+        try:
+            for source, target in [("link", "invalid"), (sources[1 - winner], "link")]:
+                rejected = run(source, target, "durable-replace")
+                if rejected.returncode != 67 or (root / "invalid").exists() or \
+                        link.lstat().st_reparse_tag != stat.IO_REPARSE_TAG_MOUNT_POINT:
+                    raise RuntimeError(f"publisher followed or moved a junction: {rejected!r}")
+        finally:
+            link.rmdir()
+    else:
+        link.symlink_to("durable")
+        rejected = run("link", "invalid")
+        if rejected.returncode != 67 or (root / "invalid").exists() or not link.is_symlink():
+            raise RuntimeError(f"publisher followed or moved a staging symlink: {rejected!r}")
+    loser = 1 - winner
+    replacement = run(sources[loser], mode="durable-replace")
+    if replacement.returncode != 0 or (root / "durable").read_bytes() != payloads[loser]:
+        raise RuntimeError(f"replacement did not publish the complete losing stage: {replacement!r}")
 
 
 def main():
@@ -47,6 +69,9 @@ def main():
     old, first, second = (bytes([value]) * 65536 for value in (0x10, 0x20, 0x30))
     with tempfile.TemporaryDirectory(prefix="joyeer-publish-") as directory:
         root = Path(directory).resolve()
+        if os.name == "nt":
+            verify_durable_first_writer(args.program, root, [first, second])
+            return
         target = root / "published"
         target.write_bytes(old)
         stop = threading.Event()

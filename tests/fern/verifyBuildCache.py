@@ -6,6 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,9 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--debug-bundle", action="store_true")
     mode.add_argument("--debug-without-bundle", action="store_true")
+    mode.add_argument("--debug-pdb", action="store_true")
+    parser.add_argument("--readobj", type=Path)
+    parser.add_argument("--pdbutil", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="joyeer-build-cache-") as directory:
         root = Path(directory)
@@ -40,19 +44,23 @@ def main():
 
         def run(expected, hit=False, exit_code=0):
             child = subprocess.run(command, cwd=root, capture_output=True, timeout=90)
-            assert child.returncode == exit_code and (expected is None or child.stdout == expected), child
+            output = child.stdout.replace(b"\r\n", b"\n")
+            assert child.returncode == exit_code and (expected is None or output == expected), child
             assert (b"cache hit for module" in child.stderr) == hit, child.stderr
             return child
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(lambda _: subprocess.run(command, cwd=root, capture_output=True, timeout=90), range(2)))
-        assert all(child.returncode == 0 and child.stdout == b"41\n" for child in results), results
+        assert all(child.returncode == 0 and child.stdout.replace(b"\r\n", b"\n") == b"41\n"
+                   for child in results), results
         hit = run(b"41\n", hit=True)
         match = re.search(br"running module .* from '([^']+)'", hit.stderr)
         assert match, hit.stderr
         artifact = Path(match.group(1).decode())
-        magic = b"\xcf\xfa\xed\xfe" if sys.platform == "darwin" else b"\x7fELF"
+        magic = {"darwin": b"\xcf\xfa\xed\xfe", "win32": b"MZ"}.get(sys.platform, b"\x7fELF")
         assert (root / artifact).read_bytes().startswith(magic)
+        if args.debug_pdb:
+            assert not (root / artifact).with_suffix(".pdb").exists()
         objects = root / ".fern" / "build-cache" / "objects"
         for cached in objects.iterdir():
             cached.write_bytes(b"damaged executable")
@@ -61,6 +69,14 @@ def main():
         records = root / ".fern" / "build-cache" / "records"
         for record in records.iterdir():
             record.write_bytes(b"truncated")
+        if args.debug_pdb:
+            blocked, = records.iterdir()
+            blocked.chmod(stat.S_IREAD)
+            try:
+                uncached = run(b"41\n")
+                assert b"keeping the fresh build" in uncached.stderr and blocked.read_bytes() == b"truncated"
+            finally:
+                blocked.chmod(stat.S_IWRITE)
         run(b"41\n")
         run(b"41\n", hit=True)
         occupied = next(records.iterdir())
@@ -78,7 +94,12 @@ def main():
         victim.write_bytes(b"unrelated file")
         for cached in objects.iterdir():
             cached.unlink()
-            cached.symlink_to(victim)
+            if os.name == "nt":
+                # Hard links need no Developer Mode privilege and replacing a
+                # corrupt slot must not write through the link.
+                os.link(victim, cached)
+            else:
+                cached.symlink_to(victim)
         run(b"41\n")
         assert victim.read_bytes() == b"unrelated file"
         run(b"41\n", hit=True)
@@ -105,11 +126,38 @@ def main():
             return {path.relative_to(bundle).as_posix(): path.read_bytes()
                     for path in bundle.rglob("*") if path.is_file()}
 
-        if args.debug_bundle or args.debug_without_bundle:
+        if args.debug_bundle or args.debug_without_bundle or args.debug_pdb:
             command.remove("--release")
             release_records = set(records.iterdir())
             debug_built = run(b"42\n")
-            if args.debug_bundle:
+            if args.debug_pdb:
+                def pdb(child):
+                    return artifact_path(child).with_suffix(".pdb").read_bytes()
+
+                complete = pdb(debug_built)
+                assert complete.startswith(b"Microsoft C/C++ MSF")
+                restored = run(b"42\n", hit=True)
+                assert pdb(restored) == complete
+                if args.readobj and args.pdbutil:
+                    image = artifact_path(restored)
+                    debug = subprocess.check_output(
+                        [args.readobj, "--coff-debug-directory", image], timeout=15)
+                    summary = subprocess.check_output(
+                        [args.pdbutil, "dump", "-summary", image.with_suffix(".pdb")], timeout=15)
+                    info = re.search(rb"PDBGUID: (\{[0-9A-Fa-f-]+\})\s+PDBAge: (\d+)\s+"
+                                     rb"PDBFileName: cache-app\.pdb\s", debug)
+                    assert info, debug
+                    assert re.search(rb"\bGUID: " + re.escape(info[1]), summary), summary
+                    assert re.search(rb"\bAge: " + info[2] + rb"\b", summary), summary
+                debug_record, = set(records.iterdir()) - release_records
+                rows = debug_record.read_bytes().splitlines(keepends=True)
+                debug_record.write_bytes(b"".join(rows[:-1]))
+                rebuilt = run(b"42\n")
+                assert pdb(run(b"42\n", hit=True)) == pdb(rebuilt)
+                (objects / hashlib.sha256(pdb(rebuilt)).hexdigest()).unlink()
+                rebuilt = run(b"42\n")
+                assert pdb(run(b"42\n", hit=True)) == pdb(rebuilt)
+            elif args.debug_bundle:
                 complete = debug_contents(debug_built)
                 assert complete["Contents/Info.plist"]
                 dwarf = complete["Contents/Resources/DWARF/cache-app"]

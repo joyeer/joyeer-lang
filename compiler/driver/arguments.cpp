@@ -323,10 +323,6 @@ void CommandLineArguments::parse(std::vector<std::string>& arguments) {
         } else if (parseOptions && *iterator == "--report-source-inputs") {
             reportSourceInputs = true;
         } else if (parseOptions && *iterator == "--source-receipt") {
-#if !defined(__linux__) && !defined(__APPLE__)
-            diagnostics->reportDiagnostic(ErrorLevel::failure, "driver.source-report-write-failed",
-                    "--source-receipt is currently supported only on Linux and macOS");
-#endif
             ++iterator;
             if (iterator == arguments.end() || iterator->empty() || iterator->starts_with('-')) {
                 diagnostics->reportDiagnostic(ErrorLevel::failure, "driver.source-report-write-failed",
@@ -549,6 +545,15 @@ void CommandLineArguments::parse(std::vector<std::string>& arguments) {
 #endif
 
     inputs.insert(inputs.end(), nativeLibraries.begin(), nativeLibraries.end());
+    if (!sourceReceipt.empty() && outputMode != OutputMode::validate &&
+        (pathsAlias(sourceReceipt, outputFile)
+#if defined(_WIN32)
+         || (outputMode == OutputMode::executable && pathsAlias(sourceReceipt, pdbPathFor(outputFile)))
+#endif
+        )) {
+        diagnostics->reportDiagnostic(ErrorLevel::failure, "driver.source-report-write-failed",
+                "the source receipt must not name a compiler output or its sibling PDB");
+    }
     if (outputMode != OutputMode::validate) {
         for (const auto& input : inputs) {
             if (pathsAlias(input, outputFile)) {

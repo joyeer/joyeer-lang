@@ -1,6 +1,6 @@
 # 0036: Fern remote package identity and lock policy
 
-- Status: implemented on Linux and macOS; Windows support remains open
+- Status: implemented on Linux, macOS, and Windows NTFS
 - Plan: [0001 P7](../plan/0001-package-manager.md#p7-remote-packages)
 
 ## Context
@@ -133,8 +133,8 @@ either; only an explicit update may change the graph. Locked online builds
 may acquire the exact missing bytes. An integrity mismatch is fatal rather
 than repaired by silently replacing a locked identity.
 
-On Linux and macOS, fern runs a sibling `fern-package-transport` for cache
-misses or new pins. The companion uses system Git and curl with HTTPS certificate
+Fern runs a sibling `fern-package-transport` for cache misses or new pins.
+The companion uses Git and curl with HTTPS certificate
 verification, no redirects or inherited transport configuration, and a
 private bounded download. `FERN_PACKAGE_CA_BUNDLE` can name an explicit
 absolute trusted CA bundle. An explicit trusted `FERN_PACKAGE_TRANSPORT`
@@ -142,6 +142,15 @@ override receives `fern-package-v1`, the kind, the three identity fields,
 and an unused absolute payload path as separate arguments. It must supply
 the canonical framed Git tree or exact registry ZIP bytes. This override
 is a local tool configuration, never a package declaration.
+On Windows, Git acquisition needs `FERN_PACKAGE_GIT` pointing to an absolute
+trusted `git.exe` with the OpenSSL HTTPS backend. Registry acquisition uses
+System32 `curl.exe` or the absolute `FERN_PACKAGE_CURL` override and requires
+support for `--no-ssl-auto-client-cert`. The Windows companion gives each
+client a clean environment and a job with a deadline and memory limit. It
+watches the private scratch directory for size overruns during execution
+and rechecks byte limits before admitting any payload. Polling is not a hard
+per-write disk quota. Verified cache hits and offline mode do not run the
+transport or require either client.
 
 The immutable byte cache is `.fern/packages/<sha256>.tree` for Git or
 `.fern/packages/<sha256>.zip` for a registry. Extracted source directories

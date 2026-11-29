@@ -12,17 +12,14 @@ struct NativeBuildCache {
     let standardLibrary: String
 }
 
-@platform(posix)
 func cacheFs(action: String, path: String, error: FileSystemError): ToolError {
     return ToolError(message: "cannot " + action + " '" + path + "': " + fileSystemMessage(error: error), pos: -1)
 }
 
-@platform(posix)
 private func cacheHostError(action: String, error: HostQueryError): ToolError {
     return ToolError(message: "cannot " + action + ": " + hostQueryMessage(error: error), pos: -1)
 }
 
-@platform(posix)
 private func cacheContentDigest(file: inout FileReader, path: String): Result<String?, ToolError> {
     var hash = sha256Start()
     var total = 0
@@ -44,7 +41,6 @@ private func cacheContentDigest(file: inout FileReader, path: String): Result<St
     return .Ok(.Some(sha256Digest(state: hash)))
 }
 
-@platform(posix)
 func cacheOpenDirectory(path: String): Result<DirectoryAnchor, ToolError> {
     return match System.openDirectoryAnchor(path: path) {
         .Ok(handle) => .Ok(consume handle),
@@ -52,17 +48,16 @@ func cacheOpenDirectory(path: String): Result<DirectoryAnchor, ToolError> {
     }
 }
 
-@platform(posix)
 private func cachePathDigest(path: String): Result<String, ToolError> {
-    let parentName = pathDirectory(path: path, windows: false)
+    let windows = System.isWindows()
+    let parentName = pathDirectory(path: path, windows: windows)
     var start = path.count
-    while start > 0 && path[start - 1] != b'/' { start = start - 1 }
+    while start > 0 && !isPathSeparator(byte: path[start - 1], windows: windows) { start = start - 1 }
     let leaf = substring(text: path, start: start, end: path.count)
     let parent = cacheOpenDirectory(path: parentName)?
     return cacheChildDigest(parent: parent, name: leaf)
 }
 
-@platform(posix)
 private func cacheOpenReader(parent: borrowing DirectoryAnchor, name: String): Result<FileReader, ToolError> {
     return match System.openChildFileRead(parent: parent, name: name) {
         .Ok(handle) => .Ok(consume handle),
@@ -70,7 +65,6 @@ private func cacheOpenReader(parent: borrowing DirectoryAnchor, name: String): R
     }
 }
 
-@platform(posix)
 func cacheChildDigest(parent: borrowing DirectoryAnchor, name: String): Result<String, ToolError> {
     var reader = cacheOpenReader(parent: parent, name: name)?
     let measured = cacheContentDigest(file: &reader, path: name)?
@@ -88,13 +82,11 @@ private func cacheFrame(value: String): String {
     return decimalString(value: value.count) + ":" + value
 }
 
-@platform(posix)
 private func cacheFileFrame(path: String): Result<String, ToolError> {
     let canonical = cacheCanonical(path: path)?
     return .Ok(cacheFrame(value: canonical) + cacheFrame(value: cachePathDigest(path: canonical)?))
 }
 
-@platform(posix)
 private func cacheSealedToolPath(path: String): Result<String, ToolError> {
     return match System.cacheFileIdentity(path: path) {
         .Ok(identity) => .Ok(cacheFrame(value: path) + cacheFrame(value: identity)),
@@ -102,7 +94,6 @@ private func cacheSealedToolPath(path: String): Result<String, ToolError> {
     }
 }
 
-@platform(posix)
 private func cacheToolchainAdmission(path: String): Result<String, ToolError> {
     let canonical = cacheCanonical(path: path)?
     let text = match readIdentifiedFilePrefix(path: canonical, maximumBytes: 65537) {
@@ -136,7 +127,12 @@ private func cacheToolchainVariables(): [String] {
         "DYLD_FALLBACK_FRAMEWORK_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_IMAGE_SUFFIX"]
 }
 
-@platform(posix)
+@platform(windows)
+private func cacheToolchainVariables(): [String] {
+    return ["PATH", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir",
+        "UniversalCRTSdkDir", "UCRTVersion", "VCToolsRedistDir", "SOURCE_DATE_EPOCH", "LLD_REPRODUCE"]
+}
+
 private func cacheToolchainEnvironment(): Result<String, ToolError> {
     var parts: [String] = []
     for name in cacheToolchainVariables() {
@@ -150,6 +146,24 @@ private func cacheToolchainEnvironment(): Result<String, ToolError> {
 }
 
 @platform(posix)
+private func receiptPath(path: String): String { return path }
+
+@platform(windows)
+private func receiptPath(path: String): String {
+    // The compiler writes std::filesystem::path::generic_u8string().
+    var parts: [String] = []
+    var start = 0
+    for index in 0..<path.count {
+        if path[index] == b'\\' {
+            &parts.append(element: substring(text: path, start: start, end: index))
+            &parts.append(element: "/")
+            start = index + 1
+        }
+    }
+    &parts.append(element: substring(text: path, start: start, end: path.count))
+    return joinPackageBytes(parts: consume parts)
+}
+
 func buildCacheKey(plan: borrowing BuildPlan, options: borrowing CliOptions): Result<NativeBuildCache, ToolError> {
     let cwd = match System.currentDirectory() {
         .Ok(path) => path,
@@ -160,7 +174,7 @@ func buildCacheKey(plan: borrowing BuildPlan, options: borrowing CliOptions): Re
         .Err(error) => { return .Err(cacheHostError(action: "identify Fern build-cache executable", error: error)) },
     }
     let compiler = cacheCanonical(path: toolJoin(base: cwd, path: options.compiler)?)?
-    let libraries = toolJoin(base: pathDirectory(path: compiler, windows: false), path: "lib")?
+    let libraries = toolJoin(base: pathDirectory(path: compiler, windows: System.isWindows()), path: "lib")?
     let standardLibrary = match System.canonicalDirectoryPath(path: libraries) {
         .Ok(value) => value,
         .Err(error) => { return .Err(cacheFs(action: "identify sealed standard library", path: libraries, error: error)) },
@@ -197,7 +211,7 @@ func buildCacheKey(plan: borrowing BuildPlan, options: borrowing CliOptions): Re
             }
             &fileIdentities.append(element: physical)
             let digest = cachePathDigest(path: canonical)?
-            &sources[canonical] = digest
+            &sources[receiptPath(path: canonical)] = digest
             &parts.append(element: cacheFrame(value: canonical) + cacheFrame(value: digest))
         }
         &parts.append(element: cacheFrame(value: decimalString(value: module.nativeLibraries.count)))
@@ -206,10 +220,9 @@ func buildCacheKey(plan: borrowing BuildPlan, options: borrowing CliOptions): Re
         }
     }
     return .Ok(NativeBuildCache(key: packageDigest(bytes: joinPackageBytes(parts: consume parts))?,
-        sources: sources, compiler: compiler, standardLibrary: standardLibrary))
+        sources: sources, compiler: compiler, standardLibrary: receiptPath(path: standardLibrary)))
 }
 
-@platform(posix)
 private func cacheCanonical(path: String): Result<String, ToolError> {
     return match System.canonicalFilePath(path: path) {
         .Ok(value) => .Ok(value),
@@ -217,12 +230,6 @@ private func cacheCanonical(path: String): Result<String, ToolError> {
     }
 }
 
-@platform(windows)
-func buildCacheKey(plan: borrowing BuildPlan, options: borrowing CliOptions): Result<NativeBuildCache, ToolError> {
-    return .Err(ToolError(message: "--cache-toolchain is not supported on Windows", pos: -1))
-}
-
-@platform(posix)
 private func receiptNumber(text: String, cursor: inout Int, delimiter: UInt8): Result<Int, ToolError> {
     let first = cursor
     var number = 0
@@ -241,7 +248,6 @@ private func receiptNumber(text: String, cursor: inout Int, delimiter: UInt8): R
     return .Ok(number)
 }
 
-@platform(posix)
 private func verifyBuildReceipt(generation: borrowing DirectoryAnchor, cache: borrowing NativeBuildCache): Result<Void, ToolError> {
     let text = match System.readChildFilePrefix(parent: generation, name: ".fern-source-receipt",
         maximumBytes: cacheMaximumFileBytes + 1) {
@@ -288,9 +294,8 @@ private func verifyBuildReceipt(generation: borrowing DirectoryAnchor, cache: bo
     return .Ok(())
 }
 
-@platform(posix)
 func discardBuildReceipt(artifact: borrowing BuildArtifact): Result<Void, ToolError> {
-    let directory = pathDirectory(path: artifact.executable, windows: false)
+    let directory = pathDirectory(path: artifact.executable, windows: System.isWindows())
     let generation = cacheOpenDirectory(path: directory)?
     return match System.removeChildFile(parent: generation, name: ".fern-source-receipt") {
         .Ok(_) => .Ok(()),
@@ -299,10 +304,6 @@ func discardBuildReceipt(artifact: borrowing BuildArtifact): Result<Void, ToolEr
     }
 }
 
-@platform(windows)
-func discardBuildReceipt(artifact: borrowing BuildArtifact): Result<Void, ToolError> { return .Ok(()) }
-
-@platform(posix)
 func cacheStage(store: borrowing DirectoryAnchor, base: String): Result<String, ToolError> {
     let nonce = match System.monotonicMilliseconds() {
         .Ok(value) => decimalString(value: value),
@@ -338,7 +339,6 @@ private func cacheRecord(parent: borrowing DirectoryAnchor, key: String): Result
     }
 }
 
-@platform(posix)
 func verifiedCopy(cacheFile: inout FileReader, target: inout FileWriter,
     digest: String): Result<Bool, ToolError> {
     var hash = sha256Start()
@@ -421,13 +421,6 @@ func restoreBuildCache(root: borrowing DirectoryAnchor, plan: borrowing BuildPla
     }
 }
 
-@platform(windows)
-func restoreBuildCache(root: borrowing DirectoryAnchor, plan: borrowing BuildPlan,
-    artifact: borrowing BuildArtifact, cache: borrowing NativeBuildCache): Result<Bool, ToolError> {
-    return .Err(ToolError(message: "--cache-toolchain is not supported on Windows", pos: -1))
-}
-
-@platform(posix)
 func cachePublishStage(stage: borrowing DirectoryAnchor, source: String,
     destination: borrowing DirectoryAnchor, name: String): Result<Void, ToolError> {
     match System.syncChildFile(parent: stage, name: source) {
@@ -442,11 +435,22 @@ func cachePublishStage(stage: borrowing DirectoryAnchor, source: String,
 }
 
 @platform(posix)
-func cacheSlotDirectory(parent: borrowing DirectoryAnchor, name: String): Result<Bool, ToolError> {
+func cacheSlotBlocked(parent: borrowing DirectoryAnchor, name: String): Result<Bool, ToolError> {
     return match System.childFileKind(parent: parent, name: name) {
         .Ok(.Directory) => .Ok(true),
         .Ok(_) => .Ok(false),
         .Err(.NotFound(_)) => .Ok(false),
+        .Err(error) => .Err(cacheFs(action: "inspect build-cache slot", path: name, error: error)),
+    }
+}
+
+@platform(windows)
+func cacheSlotBlocked(parent: borrowing DirectoryAnchor, name: String): Result<Bool, ToolError> {
+    return match System.childFileIsReadOnly(parent: parent, name: name) {
+        .Ok(readOnly) => .Ok(readOnly),
+        .Err(.NotFound(_)) => .Ok(false),
+        .Err(.Other(13)) => .Ok(true), // Nonregular entry.
+        .Err(.Other(4395)) => .Ok(true), // Reparse entry.
         .Err(error) => .Err(cacheFs(action: "inspect build-cache slot", path: name, error: error)),
     }
 }
@@ -457,7 +461,17 @@ private func cacheLinkError(code: Int): Bool { return code == 40 }
 @platform(macos)
 private func cacheLinkError(code: Int): Bool { return code == 62 }
 
-@platform(posix)
+@platform(windows)
+private func cacheLinkError(code: Int): Bool { return code == 13 || code == 4395 }
+
+func isMissingCacheFile(error: FileSystemError): Bool {
+    return match error {
+        .NotFound(_) => true,
+        .Other(code) => code == 22 || cacheLinkError(code: code),
+        _ => false,
+    }
+}
+
 func existingCacheObject(objects: borrowing DirectoryAnchor, name: String): Result<Bool, ToolError> {
     match System.openChildFileRead(parent: objects, name: name) {
         .Ok(file) => {
@@ -467,17 +481,13 @@ func existingCacheObject(objects: borrowing DirectoryAnchor, name: String): Resu
                 .None => .Ok(false),
             }
         },
-        .Err(.NotFound(_)) => { return .Ok(false) },
-        .Err(.Other(22)) => { return .Ok(false) },
-        .Err(.Other(code)) => {
-            if cacheLinkError(code: code) { return .Ok(false) }
-            return .Err(cacheFs(action: "inspect existing build-cache object", path: name, error: .Other(code)))
+        .Err(error) => {
+            if isMissingCacheFile(error: error) { return .Ok(false) }
+            return .Err(cacheFs(action: "inspect existing build-cache object", path: name, error: error))
         },
-        .Err(error) => { return .Err(cacheFs(action: "inspect existing build-cache object", path: name, error: error)) },
     }
 }
 
-@platform(posix)
 func discardCacheStage(store: borrowing DirectoryAnchor, stage: borrowing DirectoryAnchor,
     name: String): Result<Void, ToolError> {
     for file in ["artifact", "record"] {
@@ -504,7 +514,6 @@ private func publishCachePair(stage: borrowing DirectoryAnchor, records: borrowi
     return publishCacheRecord(stage: stage, records: records, key: key, record: record)
 }
 
-@platform(posix)
 func publishCacheRecord(stage: borrowing DirectoryAnchor, records: borrowing DirectoryAnchor,
     key: String, record: String): Result<Void, ToolError> {
     match System.writeChildFileNew(parent: stage, name: "record", contents: record) {
@@ -514,7 +523,6 @@ func publishCacheRecord(stage: borrowing DirectoryAnchor, records: borrowing Dir
     return cachePublishStage(stage: stage, source: "record", destination: records, name: key)
 }
 
-@platform(posix)
 func publishBuildCacheObject(stage: borrowing DirectoryAnchor, objects: borrowing DirectoryAnchor,
     generation: borrowing DirectoryAnchor, output: String, digest: String): Result<Void, ToolError> {
     match System.openChildFileRead(parent: generation, name: output) {
@@ -539,7 +547,6 @@ func publishBuildCacheObject(stage: borrowing DirectoryAnchor, objects: borrowin
     }
 }
 
-@platform(posix)
 func verifyCacheInputs(generation: borrowing DirectoryAnchor, plan: borrowing BuildPlan,
     artifact: borrowing BuildArtifact, cache: borrowing NativeBuildCache, options: borrowing CliOptions): Result<Void, ToolError> {
     let evidence = verifyBuildReceipt(generation: generation, cache: cache)
@@ -559,10 +566,10 @@ func publishBuildCache(root: borrowing DirectoryAnchor, plan: borrowing BuildPla
     let generation = cacheOpenDirectory(path: directory)?
     verifyCacheInputs(generation: generation, plan: plan, artifact: artifact, cache: cache, options: options)?
     let state = ensurePackageDirectory(parent: root, name: ".fern")?
-    let store = ensurePackageDirectory(parent: state, name: "build-cache")?
+    var store = ensurePackageDirectory(parent: state, name: "build-cache")?
     let records = ensurePackageDirectory(parent: store, name: "records")?
     let objects = ensurePackageDirectory(parent: store, name: "objects")?
-    match System.lockDirectoryAnchor(parent: store, exclusive: true) {
+    match System.lockDirectoryAnchor(parent: &store, exclusive: true) {
         .Ok(_) => {},
         .Err(.Other(11)) => {
             return toolStderr(contents: "fern: concurrent build-cache publisher; keeping the fresh build\n")
@@ -578,8 +585,8 @@ func publishBuildCache(root: borrowing DirectoryAnchor, plan: borrowing BuildPla
         .None => {},
     }
     let digest = cacheChildDigest(parent: generation, name: plan.outputName)?
-    if cacheSlotDirectory(parent: records, name: cache.key)? || cacheSlotDirectory(parent: objects, name: digest)? {
-        return toolStderr(contents: "fern: build-cache slot contains an unknown directory; keeping the fresh build\n")
+    if cacheSlotBlocked(parent: records, name: cache.key)? || cacheSlotBlocked(parent: objects, name: digest)? {
+        return toolStderr(contents: "fern: build-cache slot cannot be replaced; keeping the fresh build\n")
     }
     let name = cacheStage(store: store, base: ".stage-" + cache.key + "-")?
     match System.openChildDirectory(parent: store, name: name) {
@@ -603,10 +610,4 @@ func publishBuildCache(root: borrowing DirectoryAnchor, plan: borrowing BuildPla
     flushPackageDirectory(parent: store, name: "build-cache")?
     flushPackageDirectory(parent: state, name: ".fern")?
     return flushPackageDirectory(parent: root, name: plan.workingDirectory)
-}
-
-@platform(windows)
-func publishBuildCache(root: borrowing DirectoryAnchor, plan: borrowing BuildPlan,
-    artifact: borrowing BuildArtifact, cache: borrowing NativeBuildCache, options: borrowing CliOptions): Result<Void, ToolError> {
-    return .Err(ToolError(message: "--cache-toolchain is not supported on Windows", pos: -1))
 }

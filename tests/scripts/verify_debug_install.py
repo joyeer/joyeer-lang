@@ -30,8 +30,8 @@ def main():
              "--build-dir", str(args.build_dir.resolve()), "--install-dir", str(staged),
              "--skip-path-update", "--skip-skill-install"], root)
         relocated = staged.rename(root / "relocated compiler")
-        if (sys.platform == "darwin" or sys.platform.startswith("linux")) and (relocated / "fern").is_file():
-            transport = relocated / "fern-package-transport"
+        if (relocated / f"fern{suffix}").is_file():
+            transport = relocated / f"fern-package-transport{suffix}"
             if not transport.is_file() or not transport.stat().st_mode & 0o111:
                 raise RuntimeError("installed fern is missing its executable package transport")
         compiler = relocated / f"joyeer{suffix}"

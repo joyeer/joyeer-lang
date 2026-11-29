@@ -278,8 +278,8 @@ not the SDK or test tools; it refuses test-hook and sanitizer builds.
 
 - `JoyeerRuntime` installs the compiler and backend at the prefix, the static
   runtime archive under `<prefix>/lib/`, and the Joyeer license.
-- `PRODUCT` installs fern and, on Linux and macOS, its `fern-package-transport`
-  companion. `Moss` installs moss when enabled.
+- `PRODUCT` installs fern and its `fern-package-transport` companion.
+  `Moss` installs moss when enabled.
 - `StandardLibrary` installs standard modules, including Compression when enabled.
 - `NativeDevelopment` provides optional C adapter headers and must be selected
   explicitly.
@@ -348,6 +348,20 @@ fern, and Moss ran from a path with spaces. PE import inspection found only
 the packaged backend and Windows system DLLs; there was no external LLVM
 or MSVC runtime DLL dependency. These are product and relocation checks
 on the build hosts, not legal clearance or coverage of other platforms.
+
+The Windows ARM64 NTFS update based on `d2777bd` produced two identical
+48-file inventories (SHA-256
+`83460eb75007e33238b79ffeb508eef2df9c264515353c147ee090ddaae44be6`).
+The five PE images imported only Windows system
+DLLs or the staged `joyeer-backend.dll`; the transport did not import an
+external C runtime. From the relocated stage, Fern acquired an exact Git
+commit and a registry package over loopback HTTPS, then built and ran both
+offline without further requests. A COFF
+reproduction archive from the relocated compiler contained its staged
+`JoyeerRuntime.lib`, MSVC 14.52.37025 `libcmt.lib`, and Windows SDK
+10.0.28000.0 ARM64 `kernel32.lib`, `ws2_32.lib`, `ntdll.lib`, and
+`advapi32.lib`. The SDK and HTTPS clients were host inputs, not staged
+products. This audit does not establish any redistribution permission.
 
 On Ubuntu 24.04.5 AArch64 under QEMU, a separate production build of the
 working tree based on `3f56094f` passed all 2300 CTests with backend test

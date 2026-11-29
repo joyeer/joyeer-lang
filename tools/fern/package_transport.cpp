@@ -1,3 +1,5 @@
+#include "package_transport_process.h"
+
 #include <algorithm>
 #include <charconv>
 #include <cctype>
@@ -17,16 +19,19 @@
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32)
+#define NOMINMAX
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 namespace {
 
-namespace fs = std::filesystem;
-using Clock = std::chrono::steady_clock;
-constexpr std::uint64_t maxDownload = 32 * 1024 * 1024;
+using namespace fern::transport;
 constexpr std::uint64_t maxFile = 16 * 1024 * 1024;
 constexpr std::uint64_t maxExpanded = 64 * 1024 * 1024;
 constexpr std::size_t maxFiles = 1024;
@@ -34,9 +39,22 @@ constexpr std::size_t maxFiles = 1024;
 struct Scratch {
     fs::path directory;
     explicit Scratch(const fs::path& parent) {
+#if defined(_WIN32)
+        const auto token = std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+        for (int attempt = 0; attempt < 128; ++attempt) {
+            const auto candidate = parent / (L"transport-" + token + L"-" + std::to_wstring(attempt));
+            if (CreateDirectoryW(candidate.c_str(), nullptr)) {
+                directory = candidate;
+                return;
+            }
+            if (GetLastError() != ERROR_ALREADY_EXISTS) break;
+        }
+        throw std::runtime_error("cannot claim private transport storage");
+#else
         auto suffix = (parent / "transport-XXXXXX").string();
         if (mkdtemp(suffix.data()) == nullptr) throw std::runtime_error("cannot claim private transport storage");
         directory = suffix;
+#endif
     }
     ~Scratch() {
         std::error_code error;
@@ -69,7 +87,10 @@ void boundGitStore(const fs::path& directory) {
     }
 }
 
-void run(std::vector<std::string> arguments, const fs::path& directory, const fs::path& output,
+#if !defined(_WIN32)
+} // namespace
+
+void fern::transport::run(std::vector<std::string> arguments, const fs::path& directory, const fs::path& output,
          Clock::time_point deadline) {
     if (Clock::now() >= deadline) throw std::runtime_error("package transport timed out");
     std::vector<char*> argv;
@@ -120,14 +141,27 @@ void run(std::vector<std::string> arguments, const fs::path& directory, const fs
     }
 }
 
+namespace {
+
+std::string utf8Path(const fs::path& path) { return path.string(); }
+#endif
+
 std::string configuredCa() {
+#if defined(_WIN32)
+    if (GetEnvironmentVariableW(L"FERN_PACKAGE_CA_BUNDLE", nullptr, 0) == 0) {
+        if (GetLastError() == ERROR_ENVVAR_NOT_FOUND) return {};
+        throw std::runtime_error("cannot read FERN_PACKAGE_CA_BUNDLE");
+    }
+    const auto file = configuredToolPath(L"FERN_PACKAGE_CA_BUNDLE");
+#else
     const char* configured = std::getenv("FERN_PACKAGE_CA_BUNDLE");
     if (configured == nullptr) return {};
     const fs::path file = configured;
+#endif
     if (!file.is_absolute() || !fs::is_regular_file(file)) {
         throw std::runtime_error("FERN_PACKAGE_CA_BUNDLE must name an absolute regular CA file");
     }
-    return file.string();
+    return utf8Path(file);
 }
 
 void validateRegistryHeaders(const std::string& headers) {
@@ -178,9 +212,18 @@ std::string downloadZip(const std::string& origin, const std::string& name, cons
     const auto ca = configuredCa();
     const auto data = directory / "registry.zip";
     const auto response = directory / "response";
-    std::vector<std::string> command = {"/usr/bin/curl", "-q", "--proto", "=https", "--globoff",
+    const auto curl =
+#if defined(_WIN32)
+        utf8Path(configuredTool("FERN_PACKAGE_CURL"));
+#else
+        "/usr/bin/curl";
+#endif
+    std::vector<std::string> command = {curl, "-q", "--proto", "=https", "--globoff",
         "--max-redirs", "0", "--fail", "--silent", "--max-time", "50", "--connect-timeout", "10",
-        "--max-filesize", std::to_string(maxDownload), "--output", data.string(), "--dump-header", response.string()};
+        "--max-filesize", std::to_string(maxDownload), "--output", "registry.zip", "--dump-header", "response"};
+#if defined(_WIN32)
+    command.emplace_back("--no-ssl-auto-client-cert");
+#endif
     if (!ca.empty()) command.insert(command.end(), {"--cacert", ca});
     command.insert(command.end(), {"--", origin + "/v1/packages/" + name + "/" + version + ".zip"});
     run(std::move(command), directory, directory / "curl-output", deadline);
@@ -202,11 +245,24 @@ std::string gitTree(const std::string& url, const std::string& commit, const std
     if (!validOid(commit)) throw std::runtime_error("Git acquisition requires a full object ID");
     const auto ca = configuredCa();
     const auto output = directory / "git-output";
-    std::vector<std::string> base = {"/usr/bin/git", "-c", "protocol.allow=never",
-        "-c", "protocol.https.allow=always", "-c", "core.hooksPath=/dev/null",
+    const auto client =
+#if defined(_WIN32)
+        utf8Path(configuredTool("FERN_PACKAGE_GIT"));
+#else
+        "/usr/bin/git";
+#endif
+    std::vector<std::string> base = {client, "-c", "protocol.allow=never",
+        "-c", "protocol.https.allow=always", "-c",
+        "core.hooksPath=" + utf8Path(directory / "disabled-hooks"),
         "-c", "credential.helper=", "-c", "http.followRedirects=false", "-c", "http.sslVerify=true",
         "-c", "fetch.unpackLimit=1", "-c", "fetch.fsckObjects=true", "-c", "gc.auto=0"};
-    if (!ca.empty()) base.insert(base.end(), {"-c", "http.sslCAInfo=" + ca});
+#if defined(_WIN32)
+    // Do not let older Schannel builds implicitly select a client certificate.
+    base.insert(base.end(), {"-c", "http.sslBackend=openssl"});
+#endif
+    if (!ca.empty()) {
+        base.insert(base.end(), {"-c", "http.sslCAInfo=" + ca});
+    }
     const auto git = [&](std::initializer_list<std::string> operation, std::uint64_t limit) {
         auto command = base;
         command.insert(command.end(), operation);
@@ -276,6 +332,22 @@ bool validRegistryPart(std::string_view value, std::string_view alphabet) {
 }
 
 void writeNew(const fs::path& path, std::string_view bytes) {
+#if defined(_WIN32)
+    const auto file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+        FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot exclusively claim package payload");
+    bool complete = true;
+    while (!bytes.empty()) {
+        DWORD written = 0;
+        if (!WriteFile(file, bytes.data(), static_cast<DWORD>(std::min<std::size_t>(bytes.size(), 65536)),
+                &written, nullptr) || written == 0) {
+            complete = false;
+            break;
+        }
+        bytes.remove_prefix(written);
+    }
+    if (!CloseHandle(file) || !complete) throw std::runtime_error("cannot write or close package payload");
+#else
     const int file = open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (file < 0) throw std::runtime_error("cannot exclusively claim package payload");
     while (!bytes.empty()) {
@@ -288,17 +360,18 @@ void writeNew(const fs::path& path, std::string_view bytes) {
         bytes.remove_prefix(static_cast<std::size_t>(written));
     }
     if (close(file) != 0) throw std::runtime_error("cannot close package payload");
+#endif
 }
 
 } // namespace
 
-int main(int argc, char** argv) {
+static int transportMain(const std::vector<std::string>& argv) {
     try {
-        if (argc != 7 || std::string_view(argv[1]) != "fern-package-v1" || !validRemote(argv[3])) {
+        if (argv.size() != 7 || argv[1] != "fern-package-v1" || !validRemote(argv[3])) {
             throw std::runtime_error("expected a validated fern-package-v1 request over HTTPS");
         }
         const std::string_view kind = argv[2];
-        const fs::path output = argv[6];
+        const auto output = fs::u8path(argv[6]);
         if (!output.is_absolute() || output.filename() != "payload") {
             throw std::runtime_error("package transport requires an absolute private payload path");
         }
@@ -322,3 +395,20 @@ int main(int argc, char** argv) {
         return 1;
     }
 }
+
+#if defined(_WIN32)
+int wmain(int argc, wchar_t** argv) {
+    try {
+        std::vector<std::string> arguments;
+        for (int index = 0; index < argc; ++index) arguments.push_back(fern::transport::utf8Path(argv[index]));
+        return transportMain(arguments);
+    } catch (const std::exception& error) {
+        std::cerr << "fern package transport: " << error.what() << '\n';
+        return 1;
+    }
+}
+#else
+int main(int argc, char** argv) {
+    return transportMain({argv, argv + argc});
+}
+#endif

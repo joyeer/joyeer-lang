@@ -156,7 +156,8 @@ public func sealChildFile(parent: borrowing DirectoryAnchor, name: String): Resu
     } else {
         if opened < 0 { opened } else { 0 - invalidInputCode() }
     }
-    let code = firstFailure(work: 0 - status, closed: nativeClose(handle: handle))
+    let flushed = if status == 0 { syncDescriptor(handle: handle) } else { status }
+    let code = firstFailure(work: 0 - flushed, closed: nativeClose(handle: handle))
     return transactionStatus(status: 0 - code)
 }
 
@@ -239,7 +240,7 @@ private func renameBetween(parent: borrowing DirectoryAnchor, source: [UInt8],
 }
 
 @platform(linux)
-public func lockDirectoryAnchor(parent: borrowing DirectoryAnchor, exclusive: Bool): Result<Void, FileSystemError> {
+public func lockDirectoryAnchor(parent: inout DirectoryAnchor, exclusive: Bool): Result<Void, FileSystemError> {
     let flags = if exclusive { 6 } else { 5 } // LOCK_NB | LOCK_EX or LOCK_SH
     var status = -4
     while status == -4 {

@@ -59,3 +59,31 @@ file(SHA256 "${protected}" after)
 if(NOT original STREQUAL after)
     message(FATAL_ERROR "Rejected linking changed the protected native library")
 endif()
+
+if(WIN32)
+    set(provider "${directory}/reserved/to_library.lib")
+    set(alias "${directory}/provider-alias${CMAKE_EXECUTABLE_SUFFIX}")
+    file(REMOVE "${alias}")
+    file(CREATE_LINK "${provider}" "${alias}" RESULT linked)
+    if(NOT linked STREQUAL "0")
+        message(FATAL_ERROR "Cannot create native provider alias fixture: ${linked}")
+    endif()
+    file(SHA256 "${alias}" original)
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env "LIB=${directory}/reserved"
+        "${JOYEER_EXECUTABLE}" --module-name test.named_library --runtime-module test.named_library
+        --link-lib to_library -o "${alias}" -- "${INPUT_FILE}"
+        RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
+    file(SHA256 "${alias}" after)
+    if(status STREQUAL "0" OR NOT "${output}${error}" MATCHES "linker[.]file-error.*collides" OR
+            NOT original STREQUAL after)
+        message(FATAL_ERROR "Implicit LIB provider alias was not preserved (${status}):\n${output}${error}")
+    endif()
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=LIB
+        "LINK=/LIBPATH:\"${directory}/reserved\"" "_LINK_=/LIBPATH:\"${directory}/alternate\""
+        "${JOYEER_EXECUTABLE}" --module-name test.named_library --runtime-module test.named_library
+        --link-lib to_library -o "${directory}/without-provider${CMAKE_EXECUTABLE_SUFFIX}" -- "${INPUT_FILE}"
+        RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
+    if(status STREQUAL "0" OR NOT "${output}${error}" MATCHES "linker[.]tool-failure.*to_library")
+        message(FATAL_ERROR "Unmodeled COFF environment options affected linking (${status}):\n${output}${error}")
+    endif()
+endif()

@@ -180,6 +180,13 @@ macOS and Linux. `--sysroot` changes standard-module lookup, not this archive.
 On Windows, the backend DLL stays next to `joyeer.exe` and discovers MSVC,
 Universal CRT, and Windows SDK libraries through LLVM's Visual Studio Setup
 Configuration and registry helpers.
+Before removing old executable or PDB outputs, the compiler uses the
+backend's COFF library-path callback to check for aliases of known libraries
+under those SDK and `LIB` search directories, and passes those paths to LLD.
+It does not accept additional LLD command-line arguments from `LINK` or
+`_LINK_`. This is output protection, not a receipt of actual linker reads.
+The Windows SDK must supply `ntdll.lib` and `advapi32.lib` for System's
+anchored NTFS operations.
 
 Windows supports native x64 and ARM64 builds. The compiled backend architecture
 selects the MSVC/UCRT/Windows SDK library directories and the COFF machine
@@ -295,7 +302,7 @@ reread source paths. Do not combine it with other stdout report options or
 treat it as a complete native cache key. The report contains source bytes;
 keep it local unless they are meant to be shared.
 
-On Linux and macOS, `--source-receipt <file>` writes the same parsed input
+On Windows, Linux, and macOS, `--source-receipt <file>` writes the same parsed input
 evidence to a new regular file, exclusively. Neither follows a final
 symbolic link; macOS also rejects links in ancestor components. The binary form starts with
 `joyeer-source-files 1` and LF. Each record is two decimal byte counts

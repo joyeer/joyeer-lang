@@ -11,6 +11,7 @@
 
 #ifdef _WIN32
 #include <direct.h>
+#include <process.h>
 #include <windows.h>
 #include <sddl.h>
 #include <wchar.h>
@@ -34,7 +35,18 @@ static int failure(const char* message) {
     return 125;
 }
 
-#ifndef _WIN32
+#ifdef _WIN32
+static int sharedDirectoryLock(HostChar** argv) {
+    const HANDLE directory = CreateFileW(argv[2], FILE_WRITE_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (directory == INVALID_HANDLE_VALUE) return failure("cannot acquire fixture directory lock");
+    const intptr_t status = _wspawnv(_P_WAIT, argv[3], (const wchar_t* const*)(argv + 3));
+    CloseHandle(directory);
+    if (status == -1) return failure("cannot run command with shared fixture directory lock");
+    return (int)status;
+}
+#else
 static int sharedDirectoryLock(char** argv) {
     const int directory = open(argv[2], O_RDONLY);
     if (directory < 0 || flock(directory, LOCK_SH | LOCK_NB) != 0)
@@ -206,10 +218,8 @@ static int compile(int argc, HostChar** argv) {
 
 int hostMain(int argc, HostChar** argv) {
     if (argc < 2) return failure("missing action");
-#ifndef _WIN32
-    if (argc >= 4 && hostCompare(argv[1], "shared-directory-lock") == 0)
+    if (argc >= 4 && hostCompare(argv[1], HOST_TEXT("shared-directory-lock")) == 0)
         return sharedDirectoryLock(argv);
-#endif
     if (hostCompare(argv[1], HOST_TEXT("--module-name")) == 0) return compile(argc, argv);
     if (hostCompare(argv[1], HOST_TEXT("exit-wide")) == 0) return wideStatus();
     if (hostCompare(argv[1], HOST_TEXT("signal")) == 0) return terminated();

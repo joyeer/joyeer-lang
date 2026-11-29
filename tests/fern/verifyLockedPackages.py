@@ -6,6 +6,7 @@ import hashlib
 import io
 import os
 from pathlib import Path
+import stat
 import struct
 import subprocess
 import sys
@@ -60,11 +61,22 @@ def run(args, cwd, expected, message=None, extra_env=None):
     return result
 
 
+def output(result):
+    return result.stdout.replace(b"\r\n", b"\n")
+
+
+def remove_payload(path):
+    if os.name == "nt":
+        path.chmod(stat.S_IWRITE)
+    path.unlink()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fern", type=Path)
     parser.add_argument("compiler", type=Path)
     parser.add_argument("--registry", action="store_true")
+    parser.add_argument("--transport-driver", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="joyeer-locked-packages-") as directory:
         root = Path(directory)
@@ -96,7 +108,7 @@ def main():
         (store / f"{leaf_digest}.tree").write_bytes(leaf)
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(lambda _: run(offline, root, 0), range(2)))
-        assert all(good.stdout == b"42\n" for good in results)
+        assert all(output(good) == b"42\n" for good in results)
         if sys.platform == "darwin":
             # A dotted module is not a macOS application bundle. Both writers
             # must publish outside any .app directory, even when a sibling runs.
@@ -106,7 +118,7 @@ def main():
                 assert (profile / "test-app" / generation / ".fern-generation-v1").read_bytes() == b"app"
         assert {entry.name for entry in (root / ".fern" / "sources").iterdir()} == {digest, leaf_digest}
         frozen = run(command + ["--frozen"], root, 0)
-        assert frozen.stdout == b"42\n"
+        assert output(frozen) == b"42\n"
         assert lock.read_bytes() == baseline
 
         lock.write_bytes(baseline.replace(b"fern-lock 1", b"fern-lock 2"))
@@ -121,10 +133,20 @@ def main():
         extracted = root / ".fern" / "sources" / leaf_digest / "main.joyeer"
         original = extracted.read_bytes()
         assert not extracted.stat().st_mode & 0o222
-        extracted.chmod(0o600)
-        extracted.write_bytes(original.replace(b"41", b"42"))
+        if os.name == "nt":
+            # Keep the read-only original and substitute bytes at its old name.
+            sealed = extracted.with_name("sealed.joyeer")
+            extracted.rename(sealed)
+            extracted.write_bytes(original.replace(b"41", b"42"))
+        else:
+            extracted.chmod(0o600)
+            extracted.write_bytes(original.replace(b"41", b"42"))
         run(offline, root, 1, b"extracted package source digest mismatch")
-        extracted.write_bytes(original)
+        if os.name == "nt":
+            extracted.unlink()
+            sealed.rename(extracted)
+        else:
+            extracted.write_bytes(original)
 
         aliases = tree({
             "project.toml": module("remote.leaf", "source").encode(),
@@ -139,17 +161,21 @@ def main():
 
         # Acquire exact pins via an explicit, deterministic transport. It is
         # not a dependency-controlled command and offline must never invoke it.
-        transport = root / "transport fixture"
-        transport.write_bytes((Path(__file__).parent / "fixtures/package-transport.py").read_bytes())
-        transport.chmod(0o700)
+        transport_script = Path(__file__).parent / "fixtures/package-transport.py"
+        transport = args.transport_driver
+        if transport is None:
+            transport = root / "transport fixture"
+            transport.write_bytes(transport_script.read_bytes())
+            transport.chmod(0o700)
         fixtures = root / "fixtures"
         fixtures.mkdir()
         (fixtures / ("1" * 40)).write_bytes(package)
         (fixtures / ("2" * 40)).write_bytes(leaf)
-        env = dict(FERN_PACKAGE_TRANSPORT=str(transport), FERN_TEST_PACKAGES=str(fixtures))
+        env = dict(FERN_PACKAGE_TRANSPORT=str(transport), FERN_TEST_PACKAGES=str(fixtures),
+                   FERN_TEST_PYTHON=sys.executable, FERN_TEST_TRANSPORT_SCRIPT=str(transport_script))
         lock.unlink()
-        (store / f"{digest}.tree").unlink()
-        (store / f"{leaf_digest}.tree").unlink()
+        remove_payload(store / f"{digest}.tree")
+        remove_payload(store / f"{leaf_digest}.tree")
         run(offline, root, 1, b"matching fern.lock", env)
         assert not (fixtures / "calls").exists()
         command_lock = [str(args.fern), "lock"]
@@ -174,21 +200,21 @@ def main():
         run(command_lock, root, 0, extra_env=env)
         assert lock.read_bytes() == baseline
         assert len((fixtures / "calls").read_text().splitlines()) == 2
-        (store / f"{digest}.tree").unlink()
+        remove_payload(store / f"{digest}.tree")
         run(offline, root, 1, b"offline package cache miss", env)
         assert len((fixtures / "calls").read_text().splitlines()) == 2
         run(command + ["--frozen"], root, 1, b"package transport",
             dict(env, FERN_TEST_INTERRUPT="1"))
         assert lock.read_bytes() == baseline and not (store / f"{digest}.tree").exists()
         frozen = run(command + ["--frozen"], root, 0, extra_env=env)
-        assert frozen.stdout == b"42\n" and lock.read_bytes() == baseline
+        assert output(frozen) == b"42\n" and lock.read_bytes() == baseline
         assert (store / f"{digest}.tree").read_bytes() == package
         (root / "project.toml").write_text(module("test.app", "bin"), encoding="ascii")
         (root / "main.joyeer").write_text("func main() { print(value: 5) }\n", encoding="ascii")
         run(offline, root, 1, b"stale fern.lock", env)
         run(command_lock, root, 0, extra_env=env)
         assert not lock.exists()
-        assert run(offline, root, 0, extra_env=env).stdout == b"5\n"
+        assert output(run(offline, root, 0, extra_env=env)) == b"5\n"
         (root / "project.toml").write_text(module("test.app", "bin", [IDENTITY]), encoding="ascii")
         changed = package.replace(b"+ 1", b"+ 2")
         changed_digest = hashlib.sha256(changed).hexdigest()
@@ -221,7 +247,7 @@ def main():
             executable = [str(args.fern), "run", "--release", "--compiler", str(args.compiler), "--offline"]
             archive = registry_zip(files)
             cache(archive)
-            assert run(executable, root, 0).stdout == b"73\n"
+            assert output(run(executable, root, 0)) == b"73\n"
             bad = bytearray(archive)
             position = bad.find(b"main.joyeer")
             assert position >= 0
@@ -244,7 +270,7 @@ def main():
                     writer.writestr(path, data)
             streaming = bytearray(stream.getvalue())
             cache(streaming)
-            assert run(executable, root, 0).stdout == b"73\n"
+            assert output(run(executable, root, 0)) == b"73\n"
             descriptor = streaming.index(b"PK\x07\x08")
             streaming[descriptor + 4] ^= 1
             cache(streaming)
