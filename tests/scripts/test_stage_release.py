@@ -17,7 +17,7 @@ class StageReleaseTests(unittest.TestCase):
         "JoyeerRuntime": ("joyeer", "libjoyeer-backend.so", "lib/libJoyeerRuntime.a", "licenses/LICENSE"),
         "StandardLibrary": ("lib/index.toml", "lib/System/project.toml", "lib/System/main.joyeer",
                             "lib/Foundation/project.toml", "lib/Foundation/main.joyeer"),
-        "PRODUCT": ("fern",),
+        "PRODUCT": ("fern", "fern-package-transport"),
     }
 
     def setUp(self):
@@ -124,6 +124,45 @@ class StageReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(stage_release.InstallError, missing):
                 self.stage()
         self.assertFalse((self.destination / "release-inventory.json").exists())
+
+    def test_refuses_inventory_if_product_component_installs_an_extra_tool(self):
+        def install(command, **_):
+            component = command[6]
+            self.install_fixture(component)
+            if component == "PRODUCT":
+                (self.destination / "llvm-readobj").write_bytes(b"not a Joyeer product")
+
+        with patch.object(stage_release.shutil, "which", return_value="cmake"), \
+                patch.object(stage_release.subprocess, "run", side_effect=install):
+            with self.assertRaisesRegex(stage_release.InstallError, "llvm-readobj"):
+                self.stage()
+        self.assertFalse((self.destination / "release-inventory.json").exists())
+
+    def test_requires_the_audited_dylib_bytes_and_notice(self):
+        dependency = self.root / "libAudited.dylib"
+        dependency.write_bytes(b"audited library")
+        notice = self.notices / "Dependency.txt"
+        manifest = self.root / "dylibs.json"
+        manifest.write_text(json.dumps([{"path": str(dependency),
+                                         "sha256": hashlib.sha256(b"audited library").hexdigest(),
+                                         "notice": notice.name}]), encoding="utf-8")
+        with self.assertRaisesRegex(stage_release.InstallError, "Dependency.txt"):
+            stage_release.macos_dylibs(manifest, list(self.notices.iterdir()))
+        notice.write_text("Test dependency notice", encoding="utf-8")
+        dependency.write_bytes(b"updated library")
+        with self.assertRaisesRegex(stage_release.InstallError, "digest mismatch"):
+            stage_release.macos_dylibs(manifest, list(self.notices.iterdir()))
+
+    def test_rejects_an_ambiguous_macho_library_search(self):
+        first = self.root / "first"
+        second = self.root / "second"
+        for directory in (first, second):
+            directory.mkdir()
+            (directory / "libSelected.dylib").touch()
+        owner = first / "binary"
+        with self.assertRaisesRegex(stage_release.InstallError, "Ambiguous"):
+            stage_release.resolve_macho_dependency("@rpath/libSelected.dylib", owner,
+                                                   ["@loader_path", str(second)])
 
     def test_does_not_record_an_inventory_when_cmake_fails(self):
         error = subprocess.CalledProcessError(1, ["cmake"])

@@ -57,13 +57,13 @@ private func rawCall(number: Int, first: Int, second: Int, third: Int, fourth: I
 @c_extern(symbol: "joyeer_intrinsic_target_architecture")
 private func architecture(): Int
 
-@platform(linux)
+@platform(windows, linux)
 @c_extern(symbol: "joyeer_intrinsic_address_of", pointer: "bytes")
 private func bufferAddress(bytes: inout [UInt8]): Int
 
 // The address of the bytes of an array, which stays valid while the array is neither
 // resized nor destroyed.
-@platform(linux)
+@platform(windows, linux)
 func addressOfBytes(bytes: inout [UInt8]): Int {
     return bufferAddress(bytes: &bytes)
 }

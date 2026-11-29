@@ -1,3 +1,4 @@
+import Foundation
 import System
 
 struct ProjectModule {
@@ -5,12 +6,14 @@ struct ProjectModule {
     let directory: String
     let path: String
     let dependencyIndexes: [Int]
+    let manifestDigest: String
 }
 
 struct Project {
     let modules: [ProjectModule]
     let rootCount: Int
     let directory: String
+    let workspaceDigest: String
 }
 
 struct ProjectError {
@@ -22,10 +25,11 @@ struct ProjectError {
 // Original text is needed only until cross-manifest validation finishes.
 private struct LoadedModule {
     let spec: ModuleSpec
-    let identity: FileIdentity
+    let identity: FileIdentity?
     let directory: String
     let path: String
     let contents: String
+    let remote: Bool
 }
 
 private struct GraphError {
@@ -89,8 +93,8 @@ private func identifiedManifest(path: String): Result<IdentifiedFilePrefix, Proj
 private func parseProjectModule(path: String, directory: String,
     document: borrowing IdentifiedFilePrefix): Result<LoadedModule, ProjectError> {
     return match parseManifest(contents: document.contents) {
-        .Ok(spec) => .Ok(LoadedModule(spec: spec, identity: document.identity,
-            directory: directory, path: path, contents: document.contents)),
+        .Ok(spec) => .Ok(LoadedModule(spec: spec, identity: .Some(document.identity),
+            directory: directory, path: path, contents: document.contents, remote: false)),
         .Err(error) => .Err(ProjectError(error: error, path: path, contents: document.contents)),
     }
 }
@@ -114,7 +118,7 @@ private func projectModuleIndex(modules: borrowing [LoadedModule], name: String)
 private func moduleIdentityIndex(modules: borrowing [LoadedModule], identity: FileIdentity): Int {
     var index = 0
     while index < modules.count {
-        if modules[index].identity == identity { return index }
+        if match modules[index].identity { .Some(value) => value == identity, .None => false } { return index }
         index = index + 1
     }
     return -1
@@ -304,8 +308,138 @@ private func needsStandardModules(modules: borrowing [LoadedModule]): Bool {
     return false
 }
 
+private func lockedProjectError(error: ToolError, directory: String): ProjectError {
+    return ProjectError(error: error, path: directory, contents: "")
+}
+
+private func packageLockSlot(pins: borrowing [LockedPackage], kind: String, identity: String): Int {
+    var index = 0
+    while index < pins.count {
+        let row = pins[index]
+        if row.kind == kind && row.identity == identity { return index }
+        index = index + 1
+    }
+    return -1
+}
+
+private func hasRemotePackages(loaded: borrowing [LoadedModule]): Bool {
+    for module in loaded {
+        if module.spec.gitDependencies.count != 0 || module.spec.registryDependencies.count != 0 { return true }
+    }
+    return false
+}
+
+private func withLockedPackages(root: borrowing DirectoryAnchor, directory: String, loaded: inout [LoadedModule],
+    paths: inout [[Int]], options: borrowing CliOptions): Result<PackageLock, ProjectError> {
+    let updating = options.command == "lock"
+    let previous = match readWorkspaceLock(root: root, required: !updating) {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => PackageLock(packages: [], edges: []),
+        .Err(error) => { return .Err(lockedProjectError(error: error, directory: directory)) },
+    }
+    var pins = previous.packages
+    var indexes: [Int] = []
+    while indexes.count < pins.count { &indexes.append(element: -1) }
+    var owner = 0
+    var probes = 0
+    while owner < loaded.count {
+        var direct = paths[owner]
+        let git = loaded[owner].spec.gitDependencies
+        let registry = loaded[owner].spec.registryDependencies
+        for kind in ["git", "registry"] {
+            let identities = if kind == "git" { git } else { registry }
+            for identity in identities {
+                probes = probes + 1
+                if probes > 4096 {
+                    return .Err(lockedProjectError(error: packageError(message: "project exceeds 4096 remote dependency references"), directory: directory))
+                }
+                var slot = packageLockSlot(pins: pins, kind: kind, identity: identity)
+                if slot < 0 {
+                    if !updating {
+                        return .Err(lockedProjectError(error: packageError(message: "stale fern.lock: no exact pin for a declared " +
+                            kind + " dependency of '" + loaded[owner].spec.name + "'"), directory: directory))
+                    }
+                    let fetched = match fetchPackage(root: root, directory: directory,
+                        request: FetchRequest(kind: kind, identity: identity, digest: "", name: "")) {
+                        .Ok(value) => value,
+                        .Err(error) => { return .Err(lockedProjectError(error: error, directory: directory)) },
+                    }
+                    slot = pins.count
+                    &pins.append(element: LockedPackage(name: fetched.name, kind: kind, identity: identity, digest: fetched.digest))
+                    &indexes.append(element: -1)
+                }
+                let pin = pins[slot]
+                if indexes[slot] < 0 {
+                    if loaded.count >= 256 {
+                        return .Err(lockedProjectError(error: packageError(message: "project exceeds 256 modules"), directory: directory))
+                    }
+                    let conflicting = projectModuleIndex(modules: loaded, name: pin.name)
+                    if conflicting >= 0 {
+                        return .Err(lockedProjectError(error: packageError(message: "remote module '" + pin.name +
+                            "' conflicts with '" + loaded[conflicting].path + "' for pinned origin '" + pin.identity + "'"),
+                            directory: directory))
+                    }
+                    let source = match materializeLockedPackage(root: root, directory: directory, pin: pin,
+                        offline: options.offline, frozen: options.frozen) {
+                        .Ok(value) => value,
+                        .Err(error) => { return .Err(lockedProjectError(error: error, directory: directory)) },
+                    }
+                    let module = LoadedModule(spec: source.spec, identity: nil, directory: source.directory,
+                        path: "package " + pin.name, contents: source.contents, remote: true)
+                    &indexes[slot] = loaded.count
+                    &loaded.append(element: module)
+                    let empty: [Int] = []
+                    &paths.append(element: empty)
+                }
+                let destination = indexes[slot]
+                if !containsEdge(edges: direct, destination: destination) { &direct.append(element: destination) }
+            }
+        }
+        &paths[owner] = direct
+        owner = owner + 1
+    }
+    var selected: [LockedPackage] = []
+    var index = 0
+    while index < indexes.count {
+        if indexes[index] >= 0 {
+            &selected.append(element: pins[index])
+        } else if !updating {
+            return .Err(lockedProjectError(error: packageError(message: "stale fern.lock: unused package pin"), directory: directory))
+        }
+        index = index + 1
+    }
+    return .Ok(PackageLock(packages: selected, edges: previous.edges))
+}
+
+private func resolvedPackageEdges(loaded: borrowing [LoadedModule], edges: borrowing [[Int]]): [String] {
+    var actual: [String] = []
+    var modules: [String] = []
+    var owner = 0
+    while owner < loaded.count {
+        &modules.append(element: loaded[owner].spec.name)
+        owner = owner + 1
+    }
+    var owners: [String: Int] = [:]
+    owner = 0
+    while owner < modules.count {
+        &owners[modules[owner]] = owner
+        owner = owner + 1
+    }
+    for parent in sortedStrings(values: modules) {
+        owner = owners[parent]
+        var children: [String] = []
+        for destination in edges[owner] {
+            if loaded[owner].remote || loaded[destination].remote {
+                &children.append(element: loaded[destination].spec.name)
+            }
+        }
+        for name in sortedStrings(values: children) { &actual.append(element: "E|" + parent + "|" + name) }
+    }
+    return actual
+}
+
 private func projectGraph(modules: borrowing [LoadedModule], standard: borrowing [String],
-    pathEdges: borrowing [[Int]]): Result<[[Int]], GraphError> {
+    pathEdges: borrowing [[Int]], resolving: Bool): Result<[[Int]], GraphError> {
     var index = 0
     while index < modules.count {
         let name = modules[index].spec.name
@@ -332,14 +466,20 @@ private func projectGraph(modules: borrowing [LoadedModule], standard: borrowing
     var stack: [Int] = []
     index = 0
     while index < modules.count {
-        let destinations = projectModuleEdges(spec: modules[index].spec, modules: modules, standard: standard,
-            paths: pathEdges[index], owner: index)?
-        &edges.append(element: destinations)
+        if resolving {
+            let destinations = projectModuleEdges(spec: modules[index].spec, modules: modules, standard: standard,
+                paths: pathEdges[index], owner: index)?
+            &edges.append(element: destinations)
+        } else {
+            let empty: [Int] = []
+            &edges.append(element: empty)
+        }
         &colors.append(element: 0)
         &offsets.append(element: 0)
         &stack.append(element: 0)
         index = index + 1
     }
+    if !resolving { return .Ok(edges) }
     // Visit the entire graph iteratively, not just selected dependency closures.
     var root = 0
     while root < modules.count {
@@ -413,12 +553,18 @@ private func projectHasWorkspace(directory: String): Result<String, ProjectError
 // member "." is always the workspace's own module, so a workspace can contain
 // the module that sits beside its workspace.toml.
 private func projectLoadWorkspace(path: String, directory: String, depth: Int,
-    loaded: inout [LoadedModule]): Result<Void, ProjectError> {
+    loaded: inout [LoadedModule], fingerprints: inout [String], fingerprint: Bool): Result<Void, ProjectError> {
     if depth > 8 {
         return .Err(ProjectError(error: ToolError(message: "nested workspaces exceed depth 8", pos: -1),
             path: path, contents: ""))
     }
     let text = projectDocument(path: path)?
+    if fingerprint {
+        match packageDigest(bytes: text) {
+            .Ok(digest) => { &fingerprints.append(element: decimalString(value: path.count) + ":" + path + digest) },
+            .Err(error) => { return .Err(ProjectError(error: error, path: path, contents: "")) },
+        }
+    }
     let members = match parseWorkspace(contents: text) {
         .Ok(entries) => entries,
         .Err(error) => {
@@ -432,7 +578,8 @@ private func projectLoadWorkspace(path: String, directory: String, depth: Int,
         var nested = ""
         if ordered[index] != "." { nested = projectHasWorkspace(directory: memberDirectory)? }
         if nested.count != 0 {
-            projectLoadWorkspace(path: nested, directory: memberDirectory, depth: depth + 1, loaded: &loaded)?
+            projectLoadWorkspace(path: nested, directory: memberDirectory, depth: depth + 1,
+                loaded: &loaded, fingerprints: &fingerprints, fingerprint: fingerprint)?
         } else {
             if loaded.count >= 256 {
                 return .Err(ProjectError(error: ToolError(message: "workspace exceeds 256 modules", pos: -1),
@@ -448,20 +595,88 @@ private func projectLoadWorkspace(path: String, directory: String, depth: Int,
 }
 
 func loadProject(options: inout CliOptions): Result<Project, ProjectError> {
+    let path = if options.workspacePath.count == 0 { options.manifestPath } else { options.workspacePath }
+    let directory = pathDirectory(path: path, windows: System.isWindows())
+    if options.command == "lock" {
+        let absolute = match absolutePackageWorkspace(directory: directory) {
+            .Ok(value) => value,
+            .Err(error) => { return .Err(lockedProjectError(error: error, directory: directory)) },
+        }
+        return match acquirePackageRoot(directory: absolute, exclusive: true) {
+            .Ok(root) => loadProjectUnderLock(options: &options, directory: directory, anchor: root, absolute: absolute),
+            .Err(error) => .Err(lockedProjectError(error: error, directory: directory)),
+        }
+    }
+    return loadProjectUnderLock(options: &options, directory: directory, anchor: System.noDirectoryAnchor(), absolute: "")
+}
+
+private func loadProjectUnderLock(options: inout CliOptions, directory: String,
+    anchor: borrowing DirectoryAnchor, absolute: String): Result<Project, ProjectError> {
     var loaded: [LoadedModule] = []
-    let windows = System.isWindows()
-    var directory = pathDirectory(path: options.manifestPath, windows: windows)
+    var fingerprints: [String] = []
     if options.workspacePath.count == 0 {
         let module = projectModule(path: options.manifestPath, directory: directory)?
         &loaded.append(element: module)
     } else {
-        directory = pathDirectory(path: options.workspacePath, windows: windows)
-        projectLoadWorkspace(path: options.workspacePath, directory: directory, depth: 0, loaded: &loaded)?
+        projectLoadWorkspace(path: options.workspacePath, directory: directory, depth: 0, loaded: &loaded,
+            fingerprints: &fingerprints, fingerprint: options.cacheToolchain.count != 0)?
     }
     let rootCount = loaded.count
-    let pathEdges = loadPathDependencies(loaded: &loaded)?
+    // Cleaning validates selected manifests, not potentially missing dependencies.
+    let resolving = options.command != "clean"
+    var pathEdges: [[Int]] = []
+    if resolving { pathEdges = loadPathDependencies(loaded: &loaded)? }
+    let remote = hasRemotePackages(loaded: loaded)
+    if options.command == "lock" {
+        var lock: PackageLock? = nil
+        if remote {
+            lock = .Some(withLockedPackages(root: anchor, directory: absolute, loaded: &loaded,
+                paths: &pathEdges, options: options)?)
+        }
+        return resolveProjectGraph(loaded: loaded, rootCount: rootCount, directory: directory,
+            pathEdges: pathEdges, resolving: resolving, options: &options, lock: lock, anchor: anchor,
+            workspaceFingerprint: joinPackageBytes(parts: consume fingerprints))
+    }
+    if resolving && remote {
+        let workspace = match absolutePackageWorkspace(directory: directory) {
+            .Ok(value) => value,
+            .Err(error) => { return .Err(lockedProjectError(error: error, directory: directory)) },
+        }
+        match acquirePackageRoot(directory: workspace, exclusive: false) {
+            .Ok(root) => {
+                let lock = withLockedPackages(root: root, directory: workspace, loaded: &loaded,
+                    paths: &pathEdges, options: options)?
+                return resolveProjectGraph(loaded: loaded, rootCount: rootCount, directory: directory,
+                    pathEdges: pathEdges, resolving: resolving, options: &options, lock: .Some(lock), anchor: root,
+                    workspaceFingerprint: joinPackageBytes(parts: consume fingerprints))
+            },
+            .Err(error) => { return .Err(lockedProjectError(error: error, directory: directory)) },
+        }
+    }
+    if resolving {
+        let lockPath = projectJoin(base: directory, path: "fern.lock")?
+        match fileKind(path: lockPath) {
+            .Err(.NotFound(_)) => {},
+            .Err(error) => {
+                return .Err(lockedProjectError(error: packageError(message: "cannot inspect fern.lock: " +
+                    fileSystemMessage(error: error)), directory: directory))
+            },
+            .Ok(_) => {
+                return .Err(lockedProjectError(error: packageError(message: "stale fern.lock: no remote dependencies; run fern lock"),
+                    directory: directory))
+            },
+        }
+    }
+    return resolveProjectGraph(loaded: loaded, rootCount: rootCount, directory: directory,
+        pathEdges: pathEdges, resolving: resolving, options: &options, lock: nil, anchor: System.noDirectoryAnchor(),
+        workspaceFingerprint: joinPackageBytes(parts: consume fingerprints))
+}
+
+private func resolveProjectGraph(loaded: borrowing [LoadedModule], rootCount: Int, directory: String,
+    pathEdges: borrowing [[Int]], resolving: Bool, options: inout CliOptions,
+    lock: borrowing PackageLock?, anchor: borrowing DirectoryAnchor, workspaceFingerprint: String): Result<Project, ProjectError> {
     var standard: [String] = []
-    if needsStandardModules(modules: loaded) {
+    if resolving && needsStandardModules(modules: loaded) {
         let compiler = match discoverCompiler(explicit: options.compiler) {
             .Ok(path) => path,
             .Err(error) => { return .Err(ProjectError(error: error, path: "", contents: "")) },
@@ -469,7 +684,8 @@ func loadProject(options: inout CliOptions): Result<Project, ProjectError> {
         &options.compiler = compiler
         standard = projectStandardModules(compiler: compiler)?
     }
-    let edges = match projectGraph(modules: loaded, standard: standard, pathEdges: pathEdges) {
+    let edges = match projectGraph(modules: loaded, standard: standard, pathEdges: pathEdges,
+        resolving: resolving) {
         .Ok(dependencies) => dependencies,
         .Err(error) => {
             let owner = error.moduleIndex
@@ -477,13 +693,51 @@ func loadProject(options: inout CliOptions): Result<Project, ProjectError> {
                 path: loaded[owner].path, contents: loaded[owner].contents))
         },
     }
+    match lock {
+        .Some(locked) => {
+            let actual = resolvedPackageEdges(loaded: loaded, edges: edges)
+            if options.command == "lock" {
+                let text = renderPackageLock(pins: locked.packages, edges: actual)
+                match writeWorkspaceLock(root: anchor, text: text) {
+                    .Ok(_) => {},
+                    .Err(error) => { return .Err(lockedProjectError(error: error, directory: directory)) },
+                }
+            } else if actual != locked.edges {
+                return .Err(lockedProjectError(error: packageError(message: "stale lock dependency edges"), directory: directory))
+            }
+        },
+        .None => {
+            if options.command == "lock" {
+                match clearWorkspaceLock(root: anchor) {
+                    .Ok(_) => {},
+                    .Err(error) => { return .Err(lockedProjectError(error: error, directory: directory)) },
+                }
+            }
+        },
+    }
     var modules: [ProjectModule] = []
     var index = 0
     while index < loaded.count {
         &modules.append(element: ProjectModule(spec: loaded[index].spec,
             directory: loaded[index].directory, path: loaded[index].path,
-            dependencyIndexes: edges[index]))
+            dependencyIndexes: edges[index],
+            manifestDigest: if options.cacheToolchain.count == 0 { "" }
+                else { match packageDigest(bytes: loaded[index].contents) {
+                    .Ok(digest) => digest,
+                    .Err(error) => { return .Err(lockedProjectError(error: error, directory: directory)) },
+                } }))
         index = index + 1
     }
-    return .Ok(Project(modules: modules, rootCount: rootCount, directory: directory))
+    var workspaceDigest = ""
+    if options.cacheToolchain.count != 0 {
+        let locked = match lock {
+            .Some(value) => renderPackageLock(pins: value.packages, edges: value.edges),
+            .None => "",
+        }
+        workspaceDigest = match packageDigest(bytes: workspaceFingerprint + locked) {
+            .Ok(digest) => digest,
+            .Err(error) => { return .Err(lockedProjectError(error: error, directory: directory)) },
+        }
+    }
+    return .Ok(Project(modules: modules, rootCount: rootCount, directory: directory, workspaceDigest: workspaceDigest))
 }

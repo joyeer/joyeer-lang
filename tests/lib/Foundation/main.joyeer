@@ -101,6 +101,13 @@ func main(args: [String]): Int {
         ok: updated && sha256Digest(state: hash) == binaryDigest)
     failures = failures + check(name: "sha256 digest does not consume state",
         ok: sha256Digest(state: hash) == binaryDigest)
+    var segment = sha256Start()
+    let framed = "header-abc-trailer".utf8()
+    let acceptedRange = sha256UpdateRange(state: &segment, bytes: framed, start: 7, count: 3)
+    let rejectedRange = sha256UpdateRange(state: &segment, bytes: framed, start: framed.count, count: 1)
+    failures = failures + check(name: "sha256 hashes only the selected source-receipt range",
+        ok: acceptedRange && !rejectedRange &&
+            sha256Digest(state: segment) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
 
     if failures == 0 { print(value: "Foundation tests passed") }
     return failures

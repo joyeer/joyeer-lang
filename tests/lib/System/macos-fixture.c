@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -17,6 +18,12 @@ _Static_assert(offsetof(struct stat, st_mode) == 4 && sizeof(mode_t) == 2, "lsta
 _Static_assert(offsetof(struct stat, st_dev) == 0 && sizeof(dev_t) == 4 &&
                offsetof(struct stat, st_ino) == 8 && sizeof(ino_t) == 8, "fstat identity layout");
 _Static_assert(sizeof(struct stat) <= 256 && _Alignof(struct stat) <= 8, "lstat buffer");
+_Static_assert(offsetof(struct stat, st_mtimespec) == 48 &&
+               offsetof(struct stat, st_ctimespec) == 64 &&
+               offsetof(struct stat, st_size) == 96, "cache identity layout");
+_Static_assert(offsetof(struct statfs, f_flags) == 64 &&
+               offsetof(struct statfs, f_fstypename) == 72 &&
+               sizeof(struct statfs) <= 2168 && _Alignof(struct statfs) <= 8, "filesystem anchor layout");
 _Static_assert(offsetof(struct dirent, d_name) == 21, "readdir_r name layout");
 _Static_assert(sizeof(struct dirent) <= 2048 && _Alignof(struct dirent) <= 8, "readdir_r buffer");
 _Static_assert(sizeof(struct dirent *) == 8, "readdir_r output pointer");

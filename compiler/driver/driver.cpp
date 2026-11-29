@@ -9,12 +9,17 @@
 #define NOMINMAX
 #include <windows.h>
 #elif defined(__APPLE__)
+#include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <unistd.h>
 #elif defined(__linux__)
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <iostream>
 #include <map>
 #include <sstream>
@@ -70,6 +75,97 @@ joyeer::DebugInfoOptions effectiveDebugInfo(const CommandLineArguments& argument
     }
 #endif
     return options;
+}
+
+void writeHex(std::ostream& output, std::string_view bytes) {
+    constexpr char digits[] = "0123456789abcdef";
+    std::array<char, 8192> block;
+    size_t used = 0;
+    for (const unsigned char value : bytes) {
+        block[used++] = digits[value >> 4];
+        block[used++] = digits[value & 15];
+        if (used == block.size()) {
+            output.write(block.data(), used);
+            used = 0;
+        }
+    }
+    output.write(block.data(), used);
+}
+
+bool printSourceInputs(const CompilerService& compiler, Diagnostics& diagnostics) {
+    std::cout << "joyeer-source-inputs 1\n";
+    for (const auto& source : compiler.parsedSources()) {
+        const auto path = source->getAbstractPath().generic_u8string();
+        writeHex(std::cout, {reinterpret_cast<const char*>(path.data()), path.size()});
+        std::cout.put(' ');
+        writeHex(std::cout, source->content);
+        std::cout.put('\n');
+    }
+    std::cout.flush();
+    if (std::cout) return true;
+    diagnostics.reportDiagnostic(ErrorLevel::failure, "driver.source-report-write-failed",
+                                 "cannot write the source input report to standard output");
+    return false;
+}
+
+bool writeSourceReceipt(const CompilerService& compiler, const std::filesystem::path& path,
+        Diagnostics& diagnostics) {
+    const auto fail = [&]() {
+        diagnostics.reportDiagnostic(ErrorLevel::failure, "driver.source-report-write-failed",
+                                     "cannot write the source input receipt to a fresh local file");
+        return false;
+    };
+#if defined(_WIN32)
+    std::error_code error;
+    const auto name = std::filesystem::absolute(path, error).lexically_normal().make_preferred().native();
+    if (error || name.size() < 4 || name[1] != L':' || name[2] != L'\\' ||
+        name.find(L':', 2) != std::wstring::npos) {
+        return fail();
+    }
+    // Extended DOS paths preserve the literal leaf and bypass device aliases.
+    const auto literal = L"\\\\?\\" + name;
+    const auto file = CreateFileW(literal.c_str(), GENERIC_WRITE, 0, nullptr,
+            CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return fail();
+#else
+#if defined(__APPLE__)
+    constexpr int noFollow = O_NOFOLLOW_ANY;
+#else
+    constexpr int noFollow = O_NOFOLLOW;
+#endif
+    const int file = open(path.c_str(), O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL | noFollow, 0600);
+    if (file < 0) return fail();
+#endif
+    const auto writeAll = [file](const char* data, size_t size) {
+        while (size != 0) {
+#if defined(_WIN32)
+            DWORD sent = 0;
+            if (!WriteFile(file, data, static_cast<DWORD>(std::min<size_t>(size, 65536)), &sent, nullptr)) return false;
+#else
+            const auto sent = write(file, data, size);
+            if (sent < 0 && errno == EINTR) continue;
+#endif
+            if (sent <= 0) return false;
+            data += sent;
+            size -= static_cast<size_t>(sent);
+        }
+        return true;
+    };
+    const auto text = [&](std::string_view bytes) { return writeAll(bytes.data(), bytes.size()); };
+    bool good = text("joyeer-source-files 1\n");
+    for (const auto& source : compiler.parsedSources()) {
+        if (!good) break;
+        const auto name = source->getAbstractPath().generic_u8string();
+        const auto line = std::to_string(name.size()) + ":" + std::to_string(source->content.size()) + "\n";
+        good = text(line) && writeAll(reinterpret_cast<const char*>(name.data()), name.size()) &&
+                text(source->content);
+    }
+#if defined(_WIN32)
+    if (!CloseHandle(file) || !good) return fail();
+#else
+    if (close(file) != 0 || !good) return fail();
+#endif
+    return true;
 }
 
 bool printInstantiationReport(
@@ -177,9 +273,10 @@ Driver::Driver(Diagnostics* diagnostics, CommandLineArguments::Ptr arguments)
             }) {}
 
 int Driver::run() {
+    auto& diagnosticOutput = arguments->reportSourceInputs ? std::cerr : std::cout;
     compiler.compile(arguments->inputfile);
     if(diagnostics->hasFailure()) {
-        diagnostics->printErrors();
+        diagnostics->printErrors(diagnosticOutput);
         return 1;
     }
     if(arguments->outputMode == joyeer::OutputMode::executable ||
@@ -226,7 +323,7 @@ int Driver::run() {
             }
         }
         if (diagnostics->hasFailure()) {
-            diagnostics->printErrors();
+            diagnostics->printErrors(diagnosticOutput);
             return 1;
         }
     }
@@ -238,10 +335,18 @@ int Driver::run() {
                 diagnostics->reportDiagnostic(ErrorLevel::failure, "driver.missing-source-result",
                                              "compiler produced no source result");
             }
-            diagnostics->printErrors();
+            diagnostics->printErrors(diagnosticOutput);
             return 1;
         }
     }
-    if (!diagnostics->errors.empty()) diagnostics->printErrors();
+    if (arguments->reportSourceInputs && !printSourceInputs(compiler, *diagnostics)) {
+        diagnostics->printErrors(diagnosticOutput);
+        return 1;
+    }
+    if (!arguments->sourceReceipt.empty() && !writeSourceReceipt(compiler, arguments->sourceReceipt, *diagnostics)) {
+        diagnostics->printErrors(diagnosticOutput);
+        return 1;
+    }
+    if (!diagnostics->errors.empty()) diagnostics->printErrors(diagnosticOutput);
     return 0;
 }

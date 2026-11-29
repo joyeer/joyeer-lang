@@ -56,6 +56,25 @@ static void collectDiagnostic(
     }
 }
 
+static void countPath(void* context, const char* text, size_t size) {
+    if (text != NULL && size != 0) ++*(size_t*)context;
+}
+
+static int checkCoffSearchPaths(void) {
+    size_t count = 0;
+    diagnosticSeen = 0;
+    const JoyeerBackendStatus status = joyeer_backend_coff_library_paths(
+            countPath, &count, collectDiagnostic, NULL);
+#if defined(_WIN32)
+    if (status != JOYEER_BACKEND_SUCCESS || count < 2 || diagnosticSeen) return 6;
+    if (joyeer_backend_coff_library_paths(NULL, NULL, collectDiagnostic, NULL) !=
+            JOYEER_BACKEND_INVALID_ARGUMENT || !diagnosticSeen) return 7;
+#else
+    if (status != JOYEER_BACKEND_INVALID_ARGUMENT || count != 0 || !diagnosticSeen) return 6;
+#endif
+    return 0;
+}
+
 #if defined(_WIN32)
 static void printDiagnostic(
         void* context,
@@ -235,6 +254,8 @@ int main(void) {
     if (linkStatus != JOYEER_BACKEND_INVALID_ARGUMENT || !diagnosticSeen) {
         return 5;
     }
+    const int searchStatus = checkCoffSearchPaths();
+    if (searchStatus != 0) return searchStatus;
     const int moduleStatus = checkModuleInputs();
     if (moduleStatus != 0) return moduleStatus;
 #if defined(_WIN32)

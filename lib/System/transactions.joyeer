@@ -1,0 +1,102 @@
+import Foundation
+
+public struct DirectoryAnchor {
+    let handle: Int
+    var lockHandle: Int
+
+    deinit() {
+        if self.lockHandle >= 0 { nativeClose(handle: self.lockHandle) }
+        if self.handle >= 0 { nativeClose(handle: self.handle) }
+    }
+}
+
+public func noDirectoryAnchor(): DirectoryAnchor { return DirectoryAnchor(handle: -1, lockHandle: -1) }
+public func hasDirectoryAnchor(parent: borrowing DirectoryAnchor): Bool { return parent.handle >= 0 }
+
+@platform(posix)
+func childName(name: String): Result<[UInt8], FileSystemError> {
+    if name == "." || name == ".." || name.count > 255 {
+        return .Err(.InvalidPath(invalidInputCode()))
+    }
+    for byte in name.utf8() {
+        if byte == b'/' || byte == b'\\' || byte == b':' {
+            return .Err(.InvalidPath(invalidInputCode()))
+        }
+    }
+    return encodePath(path: name)
+}
+
+func anchor(status: Int): Result<DirectoryAnchor, FileSystemError> {
+    if status < 0 { return .Err(failure(code: 0 - status)) }
+    return .Ok(DirectoryAnchor(handle: status, lockHandle: -1))
+}
+
+func transactionStatus(status: Int): Result<Void, FileSystemError> {
+    if status < 0 { return .Err(failure(code: 0 - status)) }
+    return .Ok(())
+}
+
+func cacheIdentityWords(info: [UInt8], offsets: [Int]): String {
+    let digits = "0123456789abcdef"
+    var text = ""
+    for offset in offsets {
+        let word = hostWord(bytes: info, offset: offset)
+        for index in 0..<16 {
+            let nibble = ((word >> ((15 - index) * 4)) & 15) as Int
+            text = text + byteToString(value: digits[nibble])
+        }
+    }
+    return text
+}
+
+@platform(posix)
+public func childFileKind(parent: borrowing DirectoryAnchor, name: String): Result<FileKind, FileSystemError> {
+    let tag = childMetadata(parent: parent, name: childName(name: name)?)
+    if tag < 0 { return .Err(failure(code: 0 - tag)) }
+    if tag == 0 { return .Ok(.File) }
+    if tag == 1 { return .Ok(.Directory) }
+    if tag == 2 { return .Ok(.Symlink) }
+    return .Ok(.Other)
+}
+
+public func writeChildFileNew(parent: borrowing DirectoryAnchor, name: String,
+    contents: String): Result<Void, FileSystemError> {
+    return writeChildFileRangeNew(parent: parent, name: name, contents: contents, start: 0, length: contents.count)
+}
+
+// A post-rename sync failure is distinct: the destination may already be visible.
+public enum PublicationError {
+    NotPublished(FileSystemError),
+    DurabilityUnconfirmed(FileSystemError),
+}
+
+@platform(posix)
+public func publishChildFile(parent: borrowing DirectoryAnchor, source: String,
+    destination: String, replace: Bool): Result<Void, PublicationError> {
+    if parent.handle < 0 || source == destination {
+        return .Err(.NotPublished(.InvalidPath(invalidInputCode())))
+    }
+    let from = match childName(name: source) {
+        .Ok(bytes) => bytes,
+        .Err(error) => { return .Err(.NotPublished(error)) },
+    }
+    let to = match childName(name: destination) {
+        .Ok(bytes) => bytes,
+        .Err(error) => { return .Err(.NotPublished(error)) },
+    }
+    match syncChildFile(parent: parent, name: source) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(.NotPublished(error)) },
+    }
+    let destinationKind = childMetadata(parent: parent, name: to)
+    if destinationKind != 0 && destinationKind != -2 {
+        let code = if destinationKind < 0 { 0 - destinationKind } else { invalidInputCode() }
+        return .Err(.NotPublished(failure(code: code)))
+    }
+    let status = renameChild(parent: parent, source: from, destination: to, replace: replace)
+    if status < 0 { return .Err(.NotPublished(failure(code: 0 - status))) }
+    return match syncDirectoryAnchor(parent: parent) {
+        .Ok(_) => .Ok(()),
+        .Err(error) => .Err(.DurabilityUnconfirmed(error)),
+    }
+}

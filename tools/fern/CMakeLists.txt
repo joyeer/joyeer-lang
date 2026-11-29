@@ -1,4 +1,11 @@
 configure_file(platform.joyeer.in platform.joyeer @ONLY)
+set(JOYEER_FERN_PROJECT_EXTRA_DEPENDENCIES "")
+if(JOYEER_BUILD_COMPRESSION)
+    set(JOYEER_FERN_REGISTRY_SOURCE registry_zip.joyeer)
+    set(JOYEER_FERN_PROJECT_EXTRA_DEPENDENCIES ", 'Compression'")
+else()
+    set(JOYEER_FERN_REGISTRY_SOURCE registry_unsupported.joyeer)
+endif()
 
 # This is the complete bootstrap compilation set, shared with the logic test.
 # Do not discover sources: adding a file requires changing this explicit list.
@@ -6,9 +13,16 @@ set(JOYEER_FERN_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/common.joyeer"
     "${CMAKE_CURRENT_SOURCE_DIR}/cli.joyeer"
     "${CMAKE_CURRENT_SOURCE_DIR}/manifest.joyeer"
+    "${CMAKE_CURRENT_SOURCE_DIR}/remote_format.joyeer"
+    "${CMAKE_CURRENT_SOURCE_DIR}/remote_cache.joyeer"
+    "${CMAKE_CURRENT_SOURCE_DIR}/remote_transport.joyeer"
+    "${CMAKE_CURRENT_SOURCE_DIR}/${JOYEER_FERN_REGISTRY_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/project.joyeer"
     "${CMAKE_CURRENT_SOURCE_DIR}/planner.joyeer"
+    "${CMAKE_CURRENT_SOURCE_DIR}/build_cache.joyeer"
+    "${CMAKE_CURRENT_SOURCE_DIR}/build_cache_artifacts.joyeer"
     "${CMAKE_CURRENT_SOURCE_DIR}/executor.joyeer"
+    "${CMAKE_CURRENT_SOURCE_DIR}/output.joyeer"
     "${CMAKE_CURRENT_SOURCE_DIR}/main.joyeer"
     "${CMAKE_CURRENT_BINARY_DIR}/platform.joyeer")
 
@@ -72,6 +86,16 @@ add_dependencies(fern JoyeerToolchain JoyeerStandardLibrary)
 
 install(PROGRAMS "${JOYEER_FERN_EXECUTABLE}"
     DESTINATION . COMPONENT PRODUCT)
+add_executable(FernPackageTransport package_transport.cpp)
+if(WIN32)
+    target_sources(FernPackageTransport PRIVATE package_transport_windows.cpp)
+    set_property(TARGET FernPackageTransport PROPERTY MSVC_RUNTIME_LIBRARY MultiThreaded)
+endif()
+set_target_properties(FernPackageTransport PROPERTIES
+    OUTPUT_NAME fern-package-transport
+    CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+add_dependencies(fern FernPackageTransport)
+install(TARGETS FernPackageTransport RUNTIME DESTINATION . COMPONENT PRODUCT)
 if(WIN32)
     install(FILES "${fern_pdb}" DESTINATION .
         CONFIGURATIONS Debug COMPONENT PRODUCT)

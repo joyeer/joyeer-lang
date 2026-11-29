@@ -53,6 +53,10 @@ llvm::Value* Builder::emitIntrinsic(const intrinsic::Descriptor& descriptor,
         // Darwin ARM64 passes fcntl's int vararg on the stack, unlike a fixed third parameter.
         return builder.CreateCall(declareDarwinFcntl(), arguments, temporary());
     }
+    if (descriptor.operation == Operation::darwinOpenAtMode) {
+        return builder.CreateCall(declareDarwinOpenAt(),
+                {arguments[1], arguments[0], arguments[2], arguments[3]}, temporary());
+    }
     if (descriptor.operation == Operation::systemCall) {
         // Only the Linux kernel promises a stable system call interface, and only a Linux
         // program can use this (the runtime selects it with `@platform(linux)`), but the IR is
@@ -202,6 +206,7 @@ llvm::Value* Builder::emitIntrinsic(const intrinsic::Descriptor& descriptor,
         case Operation::systemCall:
         case Operation::targetArchitecture:
         case Operation::darwinFcntlInt:
+        case Operation::darwinOpenAtMode:
         case Operation::stringData:
         case Operation::stringCount:
             break;

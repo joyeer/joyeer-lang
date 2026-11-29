@@ -87,6 +87,10 @@ if(NOT ran STREQUAL "0" OR NOT output STREQUAL "42\n" OR NOT error STREQUAL "")
     message(FATAL_ERROR "Local dependency closure did not run: ${ran}\n${output}${error}")
 endif()
 
+# A transitive member of the supplied compilation closure remains importable.
+file(WRITE "${app}/main.joyeer" "import local.leaf\nfunc main() { print(value: local.leaf.value()) }\n")
+jp_call(0 "${outside}" check --compiler "${JOYEER_EXECUTABLE}" --manifest-path "${app}/project.toml")
+
 jp_call(2 "${outside}" check --compiler "${COMPILER_SPY}" --manifest-path "${app}/project.toml"
     --module local.shared)
 jp_contains("${jp_err}" "unknown module 'local.shared'")

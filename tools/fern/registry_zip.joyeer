@@ -1,0 +1,41 @@
+import Compression
+import Foundation
+import System
+
+func decodeRegistryPackage(bytes: String): Result<PackagePayload, ToolError> {
+    if bytes.count > maximumRegistryBytes {
+        return .Err(packageError(message: "registry ZIP package exceeds 32 MiB"))
+    }
+    let archive = bytes.utf8()
+    let entries = match zipEntries(archive: archive, maximumEntries: 1024, maximumNameBytes: 1048576) {
+        .Ok(value) => value,
+        .Err(_) => { return .Err(packageError(message: "invalid or unsupported registry ZIP package")) },
+    }
+    var paths: [String] = []
+    var remaining = 67108864
+    for entry in entries {
+        if !entry.isRegularFile {
+            return .Err(packageError(message: "registry ZIP contains a nonregular or inconsistent entry"))
+        }
+        if entry.size > 16777216 || entry.size > remaining {
+            return .Err(packageError(message: "registry ZIP expands beyond its byte limit"))
+        }
+        remaining = remaining - entry.size
+        &paths.append(element: entry.name)
+    }
+    validatePackagePaths(paths: paths)?
+    var files: [PackageFile] = []
+    var parts: [String] = []
+    var offset = 0
+    for entry in entries {
+        let contents = match readZipEntry(archive: archive, entry: entry, maximumBytes: entry.size) {
+            .Ok(value) => value,
+            .Err(_) => { return .Err(packageError(message: "registry ZIP entry failed extraction or CRC validation")) },
+        }
+        &parts.append(element: System.byteString(bytes: contents))
+        &files.append(element: PackageFile(path: entry.name, offset: offset, length: entry.size))
+        offset = offset + entry.size
+    }
+    if parts.count == 0 { return .Err(packageError(message: "empty registry ZIP package")) }
+    return .Ok(PackagePayload(bytes: joinPackageBytes(parts: consume parts), files: files))
+}

@@ -14,6 +14,8 @@ struct ModuleSpec {
     let sources: [String]
     let dependencies: [String]
     let pathDependencies: [String]
+    let gitDependencies: [String]
+    let registryDependencies: [String]
     let nativeLibraries: [String]
     let nativeBindings: Bool
     var nativeSearchPaths: [String]
@@ -60,7 +62,7 @@ private func manifestAsciiEqual(first: String, second: String): Bool {
     return true
 }
 
-private func manifestDeviceName(name: String): Bool {
+func manifestDeviceName(name: String): Bool {
     if manifestAsciiEqual(first: name, second: "con") { return true }
     if manifestAsciiEqual(first: name, second: "prn") { return true }
     if manifestAsciiEqual(first: name, second: "aux") { return true }
@@ -176,10 +178,27 @@ func validArtifactModuleName(name: String): Bool {
     return validModuleName(name: name) && manifestSourcePath(path: name)
 }
 
-func artifactModuleNamesEqual(first: String, second: String): Bool {
-    if System.isWindows() { return manifestAsciiEqual(first: first, second: second) }
-    return first == second
+@platform(macos)
+func artifactModuleDirectory(name: String): String {
+    // macOS treats a directory ending in .app as a bundle. A hyphen
+    // cannot occur in a logical module name, so this mapping is reversible.
+    var directory = ""
+    for byte in name.utf8() {
+        directory = directory + if byte == b'.' { "-" } else { byteToString(value: byte) }
+    }
+    return directory
 }
+
+@platform(windows, linux)
+func artifactModuleDirectory(name: String): String { return name }
+
+@platform(windows, macos)
+func artifactModuleNamesEqual(first: String, second: String): Bool {
+    return manifestAsciiEqual(first: first, second: second)
+}
+
+@platform(linux)
+func artifactModuleNamesEqual(first: String, second: String): Bool { return first == second }
 
 func manifestSourceKey(path: String): String {
     // A lexical duplicate key only. Physical aliases and Unicode filesystem
@@ -620,6 +639,11 @@ private func manifestArray(p: inout ManifestCursor, category: String): Result<[S
             if !manifestRelativePath(path: value, allowParent: true) {
                 return .Err(ToolError(message: "path dependency must be a relative directory: " + value, pos: itemPos))
             }
+        } else if category == "git-dependencies" || category == "registry-dependencies" {
+            let kind = if category == "git-dependencies" { "git" } else { "registry" }
+            if !validPackageIdentity(kind: kind, identity: value) {
+                return .Err(ToolError(message: "invalid " + kind + " package identity", pos: itemPos))
+            }
         } else if category == "native-search" {
             if value != "." && !manifestSourcePath(path: value) {
                 return .Err(ToolError(message: "native search path must be a relative directory without parent traversal: " + value,
@@ -674,6 +698,8 @@ private func manifestModuleBody(p: inout ManifestCursor, pos: Int): Result<Modul
     var sources: [String] = []
     var dependencies: [String] = []
     var pathDependencies: [String] = []
+    var gitDependencies: [String] = []
+    var registryDependencies: [String] = []
     var nativeLibraries: [String] = []
     var nativeBindings = false
     var nativeSearchPaths: [String] = []
@@ -684,6 +710,8 @@ private func manifestModuleBody(p: inout ManifestCursor, pos: Int): Result<Modul
     var hasSources = false
     var hasDependencies = false
     var hasPathDependencies = false
+    var hasGitDependencies = false
+    var hasRegistryDependencies = false
     var hasNativeLibraries = false
     var hasNativeBindings = false
     var hasNativeSearch = false
@@ -730,6 +758,14 @@ private func manifestModuleBody(p: inout ManifestCursor, pos: Int): Result<Modul
             if hasPathDependencies { return .Err(ToolError(message: "duplicate module.path-dependencies", pos: keyPos)) }
             pathDependencies = manifestArray(p: &p, category: "path-dependencies")?
             hasPathDependencies = true
+        } else if key == "git-dependencies" {
+            if hasGitDependencies { return .Err(ToolError(message: "duplicate module.git-dependencies", pos: keyPos)) }
+            gitDependencies = manifestArray(p: &p, category: key)?
+            hasGitDependencies = true
+        } else if key == "registry-dependencies" {
+            if hasRegistryDependencies { return .Err(ToolError(message: "duplicate module.registry-dependencies", pos: keyPos)) }
+            registryDependencies = manifestArray(p: &p, category: key)?
+            hasRegistryDependencies = true
         } else if key == "native-libraries" {
             if hasNativeLibraries { return .Err(ToolError(message: "duplicate module.native-libraries", pos: keyPos)) }
             nativeLibraries = manifestArray(p: &p, category: "native-libraries")?
@@ -775,7 +811,8 @@ private func manifestModuleBody(p: inout ManifestCursor, pos: Int): Result<Modul
         return .Err(ToolError(message: "bin/test module name must also be a valid artifact-directory component", pos: pos))
     }
     return .Ok(ModuleSpec(name: name, kind: kind, output: output,
-        sources: sources, dependencies: dependencies, pathDependencies: pathDependencies, nativeLibraries: nativeLibraries,
+        sources: sources, dependencies: dependencies, pathDependencies: pathDependencies,
+        gitDependencies: gitDependencies, registryDependencies: registryDependencies, nativeLibraries: nativeLibraries,
         nativeBindings: nativeBindings, nativeSearchPaths: nativeSearchPaths, nativeNames: nativeNames, pos: pos))
 }
 

@@ -60,7 +60,7 @@ add_dependencies(FernAcceptanceTools fern)
 add_dependencies(FernAcceptanceTools FernHostFixture)
 add_dependencies(FernAcceptanceTools CInteropNamedLibrary)
 
-if(Python3_Interpreter_FOUND AND NOT WIN32)
+if(Python3_Interpreter_FOUND)
     set(publication_fixture "${fern_test_bin}/file-publication${CMAKE_EXECUTABLE_SUFFIX}")
     add_custom_command(
         OUTPUT "${publication_fixture}"
@@ -124,6 +124,86 @@ fern_add_acceptance(TestRunner verifyTestRunner.cmake "compiler;process" 300)
 fern_add_acceptance(Unicode verifyUnicode.cmake "compiler;process;unicode" 180)
 fern_add_acceptance(Logic verifyLogic.cmake "cli;manifest;logic" 60)
 fern_add_acceptance(Concurrent verifyConcurrent.cmake "compiler;filesystem;process" 180)
+if(WIN32 AND Python3_Interpreter_FOUND)
+    add_test(NAME Fern.Clean
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/verifyCleanWindows.py"
+            "${JOYEER_FERN_EXECUTABLE}" "$<TARGET_FILE:joyeer>" "$<TARGET_FILE:FernHostFixture>")
+    set_tests_properties(Fern.Clean PROPERTIES LABELS "fern;native;acceptance;filesystem;process" TIMEOUT 120)
+endif()
+if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    fern_add_acceptance(Clean verifyClean.cmake "filesystem;process" 120)
+    if(Python3_Interpreter_FOUND)
+        set(package_registry_option)
+        if(JOYEER_BUILD_COMPRESSION)
+            set(package_registry_option --registry)
+        endif()
+        add_test(NAME Fern.LockedPackages
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/verifyLockedPackages.py"
+                "${JOYEER_FERN_EXECUTABLE}" "$<TARGET_FILE:joyeer>" ${package_registry_option})
+        set_tests_properties(Fern.LockedPackages PROPERTIES LABELS "fern;native;acceptance;packages" TIMEOUT 120)
+        set(cache_debug_option)
+        if(APPLE)
+            if(JOYEER_DSYMUTIL_EXECUTABLE)
+                set(cache_debug_option --debug-bundle)
+            else()
+                set(cache_debug_option --debug-without-bundle)
+            endif()
+        endif()
+        add_test(NAME Fern.BuildCache
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/verifyBuildCache.py"
+                "${JOYEER_FERN_EXECUTABLE}" "$<TARGET_FILE:joyeer>" ${cache_debug_option})
+        set_tests_properties(Fern.BuildCache PROPERTIES LABELS "fern;native;acceptance;cache" TIMEOUT 300)
+        find_program(JOYEER_PACKAGE_TEST_OPENSSL openssl)
+        if(JOYEER_PACKAGE_TEST_OPENSSL AND EXISTS "/usr/bin/git" AND EXISTS "/usr/bin/curl")
+            add_test(NAME Fern.PackageTransportHttps
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/verifyPackageTransport.py"
+                    "$<TARGET_FILE:FernPackageTransport>" /usr/bin/git "${JOYEER_PACKAGE_TEST_OPENSSL}"
+                    --fern "${JOYEER_FERN_EXECUTABLE}" --compiler "$<TARGET_FILE:joyeer>" ${package_registry_option})
+            set_tests_properties(Fern.PackageTransportHttps PROPERTIES LABELS "fern;native;acceptance;packages" TIMEOUT 120)
+        endif()
+    endif()
+endif()
+if(WIN32 AND Python3_Interpreter_FOUND)
+    set(package_registry_option)
+    if(JOYEER_BUILD_COMPRESSION)
+        set(package_registry_option --registry)
+    endif()
+    set(transport_driver "${fern_test_bin}/package-transport-driver.exe")
+    add_custom_command(
+        OUTPUT "${transport_driver}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${fern_test_bin}"
+        COMMAND "$<TARGET_FILE:joyeer>" -O0 -g0 -o "${transport_driver}"
+            -- "${fern_fixture_dir}/package-transport-driver.joyeer"
+        DEPENDS joyeer JoyeerBackend JoyeerRuntime "${JOYEER_STDLIB_STAMP}"
+            "${fern_fixture_dir}/package-transport-driver.joyeer"
+        VERBATIM)
+    add_custom_target(FernTransportFixture DEPENDS "${transport_driver}")
+    add_dependencies(FernAcceptanceTools FernTransportFixture)
+    add_test(NAME Fern.LockedPackages
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/verifyLockedPackages.py"
+            "${JOYEER_FERN_EXECUTABLE}" "$<TARGET_FILE:joyeer>"
+            --transport-driver "${transport_driver}" ${package_registry_option})
+    set_tests_properties(Fern.LockedPackages PROPERTIES LABELS "fern;native;acceptance;packages" TIMEOUT 120)
+    find_program(JOYEER_FERN_READOBJ NAMES llvm-readobj HINTS "${JOYEER_LLVM_ROOT}/bin")
+    find_program(JOYEER_FERN_PDBUTIL NAMES llvm-pdbutil HINTS "${JOYEER_LLVM_ROOT}/bin")
+    set(cache_debug_tools)
+    if(JOYEER_FERN_READOBJ AND JOYEER_FERN_PDBUTIL)
+        list(APPEND cache_debug_tools --readobj "${JOYEER_FERN_READOBJ}" --pdbutil "${JOYEER_FERN_PDBUTIL}")
+    endif()
+    add_test(NAME Fern.BuildCache
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/verifyBuildCache.py"
+            "${JOYEER_FERN_EXECUTABLE}" "$<TARGET_FILE:joyeer>" --debug-pdb ${cache_debug_tools})
+    set_tests_properties(Fern.BuildCache PROPERTIES LABELS "fern;native;acceptance;cache" TIMEOUT 300)
+    find_package(Git QUIET)
+    find_program(JOYEER_PACKAGE_TEST_OPENSSL openssl)
+    if(Git_FOUND AND JOYEER_PACKAGE_TEST_OPENSSL)
+        add_test(NAME Fern.PackageTransportHttps
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/verifyPackageTransport.py"
+                "$<TARGET_FILE:FernPackageTransport>" "${GIT_EXECUTABLE}" "${JOYEER_PACKAGE_TEST_OPENSSL}"
+                --fern "${JOYEER_FERN_EXECUTABLE}" --compiler "$<TARGET_FILE:joyeer>" ${package_registry_option})
+        set_tests_properties(Fern.PackageTransportHttps PROPERTIES LABELS "fern;native;acceptance;packages" TIMEOUT 120)
+    endif()
+endif()
 fern_add_acceptance(HostFailures verifyHostFailures.cmake "compiler;filesystem;process" 240)
 fern_add_acceptance(SelfBuild verifySelfBuild.cmake "compiler;self-build" 300)
 fern_add_acceptance(Installed verifyInstalled.cmake "compiler;packaging" 300)

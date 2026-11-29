@@ -47,6 +47,7 @@ enum class Operation {
     systemCall,
     targetArchitecture,
     darwinFcntlInt,
+    darwinOpenAtMode,
     stringData,
     stringCount,
 };
@@ -63,7 +64,7 @@ struct Descriptor {
 
 using typing::TypeKind;
 
-inline constexpr std::array<Descriptor, 29> table {{
+inline constexpr std::array<Descriptor, 30> table {{
     { "joyeer_intrinsic_address_of", Operation::addressOf, TypeKind::integer,
       { TypeKind::structure, TypeKind::error }, 1, true },
     { "joyeer_intrinsic_load_u8", Operation::load8, TypeKind::uint8,
@@ -141,6 +142,8 @@ inline constexpr std::array<Descriptor, 29> table {{
       { TypeKind::error, TypeKind::error, TypeKind::error }, 0, false },
     { "joyeer_intrinsic_darwin_fcntl_int", Operation::darwinFcntlInt, TypeKind::int32,
       { TypeKind::int32, TypeKind::int32, TypeKind::int32 }, 3, false },
+    { "joyeer_intrinsic_darwin_openat_mode", Operation::darwinOpenAtMode, TypeKind::int32,
+      { TypeKind::structure, TypeKind::int32, TypeKind::int32, TypeKind::int32 }, 4, true },
     // The two halves of a borrowed String (decision 0028 stage 3): the address of its bytes and its byte count, as a
     // C binding already passes them. The collections prelude's String roles build on these; no call is emitted.
     { "joyeer_intrinsic_string_data", Operation::stringData, TypeKind::integer,

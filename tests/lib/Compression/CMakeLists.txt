@@ -17,6 +17,8 @@ set(compression_system_args "")
 foreach(source IN ITEMS Foundation/text.joyeer Foundation/checksum.joyeer Foundation/sha256.joyeer
         System/path.joyeer System/messages.joyeer System/owned_files.joyeer System/filesystem.joyeer
         System/filesystem_windows.joyeer System/filesystem_posix.joyeer System/filesystem_linux.joyeer
+        System/transactions.joyeer System/transactions_linux.joyeer
+        System/transactions_macos.joyeer System/transactions_windows.joyeer
         System/legacy_file.joyeer System/process.joyeer System/process_windows.joyeer
         System/process_posix.joyeer System/process_linux.joyeer System/stdio.joyeer
         System/network.joyeer System/network_windows.joyeer System/network_linux.joyeer System/network_posix.joyeer System/cruntime.joyeer

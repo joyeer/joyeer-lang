@@ -1,0 +1,22 @@
+import System
+
+func main(args: [String]): Int {
+    let python = match environmentVariable(name: "FERN_TEST_PYTHON") {
+        .Ok(.Some(value)) => value,
+        _ => { return 2 },
+    }
+    let script = match environmentVariable(name: "FERN_TEST_TRANSPORT_SCRIPT") {
+        .Ok(.Some(value)) => value,
+        _ => { return 2 },
+    }
+    let cwd = match currentDirectory() {
+        .Ok(value) => value,
+        .Err(_) => { return 2 },
+    }
+    var forwarded = [script]
+    for arg in args { &forwarded.append(element: arg) }
+    return match runProcess(executable: python, arguments: forwarded, workingDirectory: cwd) {
+        .Ok(.Exited(code)) => code,
+        _ => 1,
+    }
+}

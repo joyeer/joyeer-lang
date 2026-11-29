@@ -22,6 +22,10 @@ func stringFromBytes(bytes: [UInt8], count: Int): String {
     return text
 }
 
+public func byteString(bytes: borrowing [UInt8]): String {
+    return stringFromBytes(bytes: bytes, count: bytes.count)
+}
+
 func zeroBuffer(count: Int): [UInt8] {
     var buffer: [UInt8] = []
     var index = 0
@@ -134,6 +138,10 @@ public func readIdentifiedFilePrefix(path: String, maximumBytes: Int): Result<Id
     if !nativeIdentityPathAllowed(path: path) { return .Err(.InvalidPath(invalidInputCode())) }
     let handle = nativeOpenIdentity(path: bytes, directory: false)
     if handle < 0 { return .Err(failure(code: 0 - handle)) }
+    return readIdentifiedHandlePrefix(handle: handle, maximumBytes: maximumBytes)
+}
+
+func readIdentifiedHandlePrefix(handle: Int, maximumBytes: Int): Result<IdentifiedFilePrefix, FileSystemError> {
     let identity = nativeFileIdentity(handle: handle, directory: false)
     var data: [UInt8] = []
     let code = match identity {
@@ -172,19 +180,24 @@ func nativeIdentityPathAllowed(path: String): Bool { return true }
 // Writes `contents` from the start. A short write is retried from where it
 // stopped; no progress is a write fault. Returns 0, or the native error code.
 func writeLoop(handle: Int, contents: String): Int {
+    return writeRange(handle: handle, contents: contents, start: 0, length: contents.count)
+}
+
+func writeRange(handle: Int, contents: String, start: Int, length: Int): Int {
     var chunk: [UInt8] = []
-    var offset = 0
+    let end = start + length
+    var offset = start
     var code = 0
-    while offset < contents.count && code == 0 {
-        var length = contents.count - offset
-        if length > chunkSize { length = chunkSize }
+    while offset < end && code == 0 {
+        var amount = end - offset
+        if amount > chunkSize { amount = chunkSize }
         chunk = []
         var index = 0
-        while index < length {
+        while index < amount {
             &chunk.append(element: contents[offset + index])
             index = index + 1
         }
-        let written = nativeWrite(handle: handle, buffer: chunk, count: length)
+        let written = nativeWrite(handle: handle, buffer: chunk, count: amount)
         if written < 0 {
             code = 0 - written
         } else if written == 0 {

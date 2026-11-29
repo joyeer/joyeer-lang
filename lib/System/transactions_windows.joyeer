@@ -1,0 +1,648 @@
+import Foundation
+
+private let readData: UInt32 = 0x01
+private let writeData: UInt32 = 0x02
+private let readAttributes: UInt32 = 0x80
+private let writeAttributes: UInt32 = 0x100
+private let deleteAccess: UInt32 = 0x10000
+private let synchronize: UInt32 = 0x100000
+private let directoryAccess: UInt32 = 0xA1 // LIST_DIRECTORY | TRAVERSE | READ_ATTRIBUTES
+private let shareAll: UInt32 = 7
+private let shareWithoutWrite: UInt32 = 5
+private let openExisting: UInt32 = 1 // FILE_OPEN
+private let createNew: UInt32 = 2 // FILE_CREATE
+private let directoryOnly: UInt32 = 1 // FILE_DIRECTORY_FILE
+private let fileOnly: UInt32 = 0x40 // FILE_NON_DIRECTORY_FILE
+private let reparseError: Int = 4395 // ERROR_REPARSE_POINT_ENCOUNTERED
+
+@platform(windows)
+@c_extern(symbol: "NtCreateFile", pointer: "handle", pointer: "attributes", pointer: "status")
+private func ntCreateFile(handle: inout [UInt8], access: UInt32, attributes: [UInt8],
+    status: inout [UInt8], allocation: Int, fileAttributes: UInt32, share: UInt32,
+    disposition: UInt32, options: UInt32, extra: Int, extraLength: UInt32): Int32
+
+@platform(windows)
+@c_extern(symbol: "RtlNtStatusToDosError")
+private func win32Error(status: Int32): UInt32
+
+@platform(windows)
+@c_extern(symbol: "NtSetInformationFile", pointer: "status", pointer: "information")
+private func ntSetInfo(handle: Int, status: inout [UInt8], information: [UInt8],
+    length: UInt32, kind: UInt32): Int32
+
+@platform(windows)
+@c_extern(symbol: "NtQueryVolumeInformationFile", pointer: "status", pointer: "information")
+private func ntVolumeInfo(handle: Int, status: inout [UInt8], information: inout [UInt8],
+    length: UInt32, kind: UInt32): Int32
+
+@platform(windows)
+@c_extern(symbol: "GetLastError")
+private func lastError(): UInt32
+
+@platform(windows)
+@c_extern(symbol: "GetDriveTypeW", pointer: "root")
+private func driveType(root: [UInt8]): UInt32
+
+@platform(windows)
+@c_extern(symbol: "GetVolumeInformationByHandleW", pointer: "filesystem")
+private func volumeName(handle: Int, volumeLabel: Int, labelLength: UInt32, serial: Int, maximum: Int,
+    flags: Int, filesystem: inout [UInt8], filesystemLength: UInt32): Int32
+
+@platform(windows)
+@c_extern(symbol: "FlushFileBuffers")
+private func flushFile(handle: Int): Int32
+
+@platform(windows)
+@c_extern(symbol: "GetFinalPathNameByHandleW", pointer: "path")
+private func finalPath(handle: Int, path: inout [UInt8], capacity: UInt32, flags: UInt32): UInt32
+
+@platform(windows)
+@c_extern(symbol: "ConvertStringSecurityDescriptorToSecurityDescriptorW", pointer: "sddl", pointer: "descriptor")
+private func securityDescriptor(sddl: [UInt8], revision: UInt32, descriptor: inout [UInt8], size: Int): Int32
+
+@platform(windows)
+@c_extern(symbol: "LocalFree")
+private func localFree(address: Int): Int
+
+@platform(windows)
+private func ntStatus(status: Int32): Int {
+    return if status < 0 { 0 - (win32Error(status: status) as Int) } else { 0 }
+}
+
+@platform(windows)
+private func storeWord(bytes: inout [UInt8], offset: Int, value: UInt64) {
+    for index in 0..<8 {
+        &bytes[offset + index] = ((value >> (index * 8)) & 255) as UInt8
+    }
+}
+
+@platform(windows)
+private func validWindowsComponent(name: String): Bool {
+    if name.count == 0 || name == "." || name == ".." ||
+        name[name.count - 1] == b'.' || name[name.count - 1] == b' ' { return false }
+    for byte in name.utf8() {
+        if byte < 32 || byte == b'/' || byte == b'\\' || byte == b':' ||
+            byte == b'*' || byte == b'?' || byte == b'<' || byte == b'>' || byte == b'|' || byte == b'"' {
+            return false
+        }
+    }
+    return isValidUtf8(text: name)
+}
+
+@platform(windows)
+private func childNameWindows(name: String): Result<[UInt8], FileSystemError> {
+    if name.count > 255 || !validWindowsComponent(name: name) { return .Err(.InvalidPath(invalidInputCode())) }
+    return .Ok(utf16Bytes(text: name))
+}
+
+@platform(windows)
+private func ntOpen(parent: Int, name: consuming [UInt8], access: UInt32,
+    share: UInt32, disposition: UInt32, options: UInt32, security: Int): Int {
+    var text = consume name
+    let length = text.count
+    if length > 65532 { return -206 }
+    appendUnit(bytes: &text, unit: 0)
+    let textAddress = addressOfBytes(bytes: &text)
+    // Both supported Windows architectures use the same 64-bit NT layouts.
+    var unicode = zeroBuffer(count: 16) // UNICODE_STRING
+    storeWord(bytes: &unicode, offset: 0, value: ((length + 2) << 16 | length) as UInt64)
+    storeWord(bytes: &unicode, offset: 8, value: textAddress as UInt64)
+    let nameAddress = addressOfBytes(bytes: &unicode)
+    var attributes = zeroBuffer(count: 48) // OBJECT_ATTRIBUTES
+    storeWord(bytes: &attributes, offset: 0, value: 48)
+    storeWord(bytes: &attributes, offset: 8, value: parent as UInt64)
+    storeWord(bytes: &attributes, offset: 16, value: nameAddress as UInt64)
+    storeWord(bytes: &attributes, offset: 24, value: 0x1040) // DONT_REPARSE | CASE_INSENSITIVE
+    storeWord(bytes: &attributes, offset: 32, value: security as UInt64)
+    var handle = zeroBuffer(count: 8)
+    var status = zeroBuffer(count: 16) // IO_STATUS_BLOCK
+    let opened = ntCreateFile(handle: &handle, access: access | synchronize, attributes: attributes,
+        status: &status, allocation: 0, fileAttributes: 0, share: share, disposition: disposition,
+        options: options | 0x200020, extra: 0, extraLength: 0) // OPEN_REPARSE_POINT | SYNCHRONOUS_IO_NONALERT
+    if opened < 0 { return ntStatus(status: opened) }
+    return hostWord(bytes: handle, offset: 0) as Int
+}
+
+@platform(windows)
+private func handleTag(handle: Int): Int {
+    var info = zeroBuffer(count: 8) // FILE_ATTRIBUTE_TAG_INFO
+    if fileIdentityW(handle: handle, kind: 9, information: &info, count: 8) == 0 {
+        return 0 - (lastError() as Int)
+    }
+    let attributes = hostWord(bytes: info, offset: 0)
+    if attributes & 0x400 != 0 { return 2 }
+    if attributes & 0x10 != 0 { return 1 }
+    if attributes & 0x40 != 0 { return 3 }
+    return 0
+}
+
+@platform(windows)
+private func checkHandle(handle: Int, expected: Int): Int {
+    if handle < 0 { return handle }
+    let kind = handleTag(handle: handle)
+    if kind == expected { return handle }
+    nativeClose(handle: handle)
+    if kind < 0 { return kind }
+    return if kind == 2 { 0 - reparseError } else { -13 } // ERROR_INVALID_DATA
+}
+
+@platform(windows)
+private func localNtfs(handle: Int): Int {
+    var io = zeroBuffer(count: 16)
+    var device = zeroBuffer(count: 8) // FILE_FS_DEVICE_INFORMATION
+    let status = ntStatus(status: ntVolumeInfo(handle: handle, status: &io, information: &device,
+        length: 8, kind: 4))
+    if status < 0 { return status }
+    if (hostWord(bytes: device, offset: 0) >> 32) & 0x10 != 0 { return -50 } // FILE_REMOTE_DEVICE
+    var name = zeroBuffer(count: 32)
+    if volumeName(handle: handle, volumeLabel: 0, labelLength: 0, serial: 0, maximum: 0, flags: 0,
+        filesystem: &name, filesystemLength: 16) == 0 {
+        return 0 - (lastError() as Int)
+    }
+    if hostWord(bytes: name, offset: 0) != 0x005300460054004E || unitAt(bytes: name, offset: 8) != 0 {
+        return -50 // ERROR_NOT_SUPPORTED
+    }
+    return 0
+}
+
+@platform(windows)
+public func openDirectoryAnchor(path: String): Result<DirectoryAnchor, FileSystemError> {
+    if !nativeIdentityPathAllowed(path: path) { return .Err(.InvalidPath(invalidInputCode())) }
+    let absolute = normalizedAbsolutePath(path: path)?
+    let start = if absolute.count >= 4 && substring(text: absolute, start: 0, end: 4) == "\\\\?\\" { 4 } else { 0 }
+    if absolute.count < start + 3 || absolute[start + 1] != b':' || absolute[start + 2] != b'\\' ||
+        !nativeIdentityPathAllowed(path: absolute) {
+        return .Err(.Other(50))
+    }
+    let root = substring(text: absolute, start: start, end: start + 3)
+    if driveType(root: nativePathBytes(text: root)) != 3 { return .Err(.Other(50)) } // DRIVE_FIXED
+    var end = absolute.count
+    if end > start + 3 && absolute[end - 1] == b'\\' { end = end - 1 }
+    var component = start + 3
+    var index = component
+    while component < end && index <= end {
+        if index == end || absolute[index] == b'\\' {
+            if !validWindowsComponent(name: substring(text: absolute, start: component, end: index)) {
+                return .Err(.InvalidPath(invalidInputCode()))
+            }
+            component = index + 1
+        }
+        index = index + 1
+    }
+    let name = utf16Bytes(text: "\\??\\" + substring(text: absolute, start: start, end: end))
+    let handle = checkHandle(handle: ntOpen(parent: 0, name: consume name, access: directoryAccess,
+        share: shareAll, disposition: openExisting, options: directoryOnly, security: 0), expected: 1)
+    if handle < 0 { return anchor(status: handle) }
+    let checked = localNtfs(handle: handle)
+    if checked < 0 {
+        nativeClose(handle: handle)
+        return anchor(status: checked)
+    }
+    return anchor(status: handle)
+}
+
+@platform(windows)
+private func openChild(parent: borrowing DirectoryAnchor, name: String, access: UInt32,
+    disposition: UInt32, options: UInt32): Result<Int, FileSystemError> {
+    if parent.handle < 0 { return .Err(.InvalidPath(invalidInputCode())) }
+    let bytes = childNameWindows(name: name)?
+    let handle = ntOpen(parent: parent.handle, name: consume bytes, access: access | readAttributes,
+        share: shareAll, disposition: disposition, options: options, security: 0)
+    if handle < 0 { return .Err(failure(code: 0 - handle)) }
+    return .Ok(handle)
+}
+
+@platform(windows)
+public func openChildDirectory(parent: borrowing DirectoryAnchor,
+    name: String): Result<DirectoryAnchor, FileSystemError> {
+    return anchor(status: checkHandle(handle: openChild(parent: parent, name: name,
+        access: directoryAccess, disposition: openExisting, options: directoryOnly)?, expected: 1))
+}
+
+@platform(windows)
+public func createChildDirectory(parent: borrowing DirectoryAnchor, name: String): Result<Void, FileSystemError> {
+    let handle = openChild(parent: parent, name: name, access: readAttributes,
+        disposition: createNew, options: directoryOnly)?
+    return transactionStatus(status: nativeClose(handle: handle))
+}
+
+@platform(windows)
+private func openPrivateChildNew(parent: borrowing DirectoryAnchor, name: String,
+    directory: Bool): Result<Int, FileSystemError> {
+    if parent.handle < 0 { return .Err(.InvalidPath(invalidInputCode())) }
+    let bytes = childNameWindows(name: name)?
+    var descriptor = zeroBuffer(count: 8)
+    // Protect the DACL from inheritance; only the owner may access it.
+    let sddl = nativePathBytes(text: if directory { "D:P(A;OICI;FA;;;OW)" } else { "D:P(A;;FA;;;OW)" })
+    if securityDescriptor(sddl: sddl, revision: 1, descriptor: &descriptor, size: 0) == 0 {
+        return .Err(failure(code: lastError() as Int))
+    }
+    let address = hostWord(bytes: descriptor, offset: 0) as Int
+    let access = if directory { readAttributes } else { writeData }
+    let options = if directory { directoryOnly } else { fileOnly }
+    let handle = ntOpen(parent: parent.handle, name: consume bytes, access: access,
+        share: shareAll, disposition: createNew, options: options, security: address)
+    let freed = localFree(address: address)
+    let freeError = if freed == 0 { 0 } else { 0 - (lastError() as Int) }
+    if handle < 0 { return .Err(failure(code: 0 - handle)) }
+    if freeError < 0 {
+        nativeClose(handle: handle)
+        return .Err(failure(code: 0 - freeError))
+    }
+    return .Ok(handle)
+}
+
+@platform(windows)
+public func createPrivateChildDirectory(parent: borrowing DirectoryAnchor, name: String): Result<Void, FileSystemError> {
+    let handle = openPrivateChildNew(parent: parent, name: name, directory: true)?
+    return transactionStatus(status: nativeClose(handle: handle))
+}
+
+@platform(windows)
+public func childFileKind(parent: borrowing DirectoryAnchor, name: String): Result<FileKind, FileSystemError> {
+    let handle = openChild(parent: parent, name: name, access: readAttributes,
+        disposition: openExisting, options: 0)?
+    let tag = handleTag(handle: handle)
+    let status = nativeClose(handle: handle)
+    if tag < 0 { return .Err(failure(code: 0 - tag)) }
+    transactionStatus(status: status)?
+    if tag == 0 { return .Ok(.File) }
+    if tag == 1 { return .Ok(.Directory) }
+    if tag == 2 { return .Ok(.Symlink) }
+    return .Ok(.Other)
+}
+
+@platform(windows)
+public func childFileIsReadOnly(parent: borrowing DirectoryAnchor, name: String): Result<Bool, FileSystemError> {
+    let handle = openRegularChild(parent: parent, name: name, access: readAttributes)?
+    var info = zeroBuffer(count: 8) // FILE_ATTRIBUTE_TAG_INFO
+    let queried = fileIdentityW(handle: handle, kind: 9, information: &info, count: 8)
+    let code = if queried == 0 { lastError() as Int } else { 0 }
+    transactionStatus(status: 0 - firstFailure(work: code, closed: nativeClose(handle: handle)))?
+    return .Ok(info[0] & 1 != 0)
+}
+
+@platform(windows)
+public func listChildEntries(parent: borrowing DirectoryAnchor, maximum: Int): Result<[String], FileSystemError> {
+    if parent.handle < 0 || maximum < 0 { return .Err(.Other(invalidInputCode())) }
+    var names: [String] = []
+    var buffer = zeroBuffer(count: 4096)
+    var kind: Int32 = 15 // FileFullDirectoryRestartInfo, then FileFullDirectoryInfo
+    while true {
+        if fileIdentityW(handle: parent.handle, kind: kind, information: &buffer, count: 4096) == 0 {
+            let code = lastError() as Int
+            if code == 18 || (kind == 15 && code == 2) { return .Ok(names) }
+            return .Err(failure(code: code))
+        }
+        kind = 14
+        var index = 0
+        while true {
+            // FILE_FULL_DIR_INFO: next offset at 0, name length at 60, name at 68.
+            if index > buffer.count - 68 { return .Err(.Other(13)) }
+            let next = (hostWord(bytes: buffer, offset: index) & 0xFFFFFFFF) as Int
+            let length = (hostWord(bytes: buffer, offset: index + 60) & 0xFFFFFFFF) as Int
+            if length == 0 || length % 2 != 0 || length > buffer.count - index - 68 ||
+                (next != 0 && (next < 68 + length || next > buffer.count - index || next % 8 != 0)) {
+                return .Err(.Other(13))
+            }
+            var wide: [UInt8] = []
+            for byteIndex in 0..<length { &wide.append(element: buffer[index + 68 + byteIndex]) }
+            appendUnit(bytes: &wide, unit: 0)
+            var utf8: [UInt8] = []
+            if !decodeName(data: wide, start: 0, units: length / 2 + 1, into: &utf8) {
+                return .Err(.InvalidPath(invalidEncodingCode()))
+            }
+            let name = stringFromBytes(bytes: utf8, count: utf8.count)
+            if name != "." && name != ".." {
+                if names.count == maximum { return .Err(.Other(111)) } // ERROR_BUFFER_OVERFLOW
+                &names.append(element: name)
+            }
+            if next == 0 { break }
+            index = index + next
+        }
+    }
+    return .Ok(names)
+}
+
+@platform(windows)
+private func openRegularChild(parent: borrowing DirectoryAnchor, name: String, access: UInt32): Result<Int, FileSystemError> {
+    let handle = checkHandle(handle: openChild(parent: parent, name: name, access: access,
+        disposition: openExisting, options: 0)?, expected: 0)
+    if handle < 0 { return .Err(failure(code: 0 - handle)) }
+    return .Ok(handle)
+}
+
+@platform(windows)
+public func readChildFilePrefix(parent: borrowing DirectoryAnchor, name: String,
+    maximumBytes: Int): Result<String, FileSystemError> {
+    if maximumBytes < 0 { return .Err(.Other(invalidInputCode())) }
+    let handle = openRegularChild(parent: parent, name: name, access: readData)?
+    let file = readIdentifiedHandlePrefix(handle: handle, maximumBytes: maximumBytes)?
+    return .Ok(file.contents)
+}
+
+@platform(windows)
+public func openChildFileRead(parent: borrowing DirectoryAnchor, name: String): Result<FileReader, FileSystemError> {
+    return .Ok(FileReader(handle: openRegularChild(parent: parent, name: name, access: readData)?, state: 0))
+}
+
+@platform(windows)
+public func openPrivateChildExecutableNew(parent: borrowing DirectoryAnchor, name: String): Result<FileWriter, FileSystemError> {
+    return openPrivateChildFileNew(parent: parent, name: name, executable: true)
+}
+
+@platform(windows)
+public func openPrivateChildFileNew(parent: borrowing DirectoryAnchor, name: String,
+    executable: Bool): Result<FileWriter, FileSystemError> {
+    let handle = openPrivateChildNew(parent: parent, name: name, directory: false)?
+    return .Ok(FileWriter(handle: handle, state: 0))
+}
+
+@platform(windows)
+public func writeChildFileRangeNew(parent: borrowing DirectoryAnchor, name: String,
+    contents: String, start: Int, length: Int): Result<Void, FileSystemError> {
+    if start < 0 || length < 0 || start > contents.count || length > contents.count - start {
+        return .Err(.Other(invalidInputCode()))
+    }
+    let handle = openChild(parent: parent, name: name, access: writeData, disposition: createNew, options: fileOnly)?
+    let work = writeRange(handle: handle, contents: contents, start: start, length: length)
+    return transactionStatus(status: 0 - firstFailure(work: work, closed: nativeClose(handle: handle)))
+}
+
+@platform(windows)
+private func removeChild(parent: borrowing DirectoryAnchor, name: String, directory: Bool,
+    readOnly: Bool): Result<Void, FileSystemError> {
+    let access = if readOnly { deleteAccess | writeAttributes } else { deleteAccess }
+    let handle = checkHandle(handle: openChild(parent: parent, name: name, access: access,
+        disposition: openExisting, options: 0)?, expected: if directory { 1 } else { 0 })
+    if handle < 0 { return transactionStatus(status: handle) }
+    // FileDispositionInformationEx: DELETE | POSIX_SEMANTICS. The open
+    // generation anchor stays live even after its name is unlinked.
+    var io = zeroBuffer(count: 16)
+    let flags: [UInt8] = if readOnly { [19, 0, 0, 0] } else { [3, 0, 0, 0] }
+    let work = ntStatus(status: ntSetInfo(handle: handle, status: &io, information: flags,
+        length: 4, kind: 64))
+    return transactionStatus(status: 0 - firstFailure(work: 0 - work, closed: nativeClose(handle: handle)))
+}
+
+@platform(windows)
+public func removeChildFile(parent: borrowing DirectoryAnchor, name: String): Result<Void, FileSystemError> {
+    return removeChild(parent: parent, name: name, directory: false, readOnly: false)
+}
+
+@platform(windows)
+public func removeReadOnlyChildFile(parent: borrowing DirectoryAnchor, name: String): Result<Void, FileSystemError> {
+    return removeChild(parent: parent, name: name, directory: false, readOnly: true)
+}
+
+@platform(windows)
+public func removeChildDirectory(parent: borrowing DirectoryAnchor, name: String): Result<Void, FileSystemError> {
+    return removeChild(parent: parent, name: name, directory: true, readOnly: false)
+}
+
+@platform(windows)
+private func renameHandle(handle: Int, parent: Int, name: [UInt8], replace: Bool): Int {
+    // FILE_RENAME_INFORMATION: the length is in bytes and the name starts at 20.
+    var info = zeroBuffer(count: 24 + name.count)
+    storeWord(bytes: &info, offset: 0, value: if replace { 3 } else { 0 })
+    storeWord(bytes: &info, offset: 8, value: parent as UInt64)
+    storeWord(bytes: &info, offset: 16, value: name.count as UInt64)
+    for index in 0..<name.count { &info[20 + index] = name[index] }
+    var io = zeroBuffer(count: 16)
+    return ntStatus(status: ntSetInfo(handle: handle, status: &io, information: info,
+        length: info.count as UInt32, kind: if replace { 65 } else { 10 }))
+}
+
+@platform(windows)
+public func moveChildDirectoryNew(parent: borrowing DirectoryAnchor, source: String,
+    destination: String): Result<Void, FileSystemError> {
+    let name = childNameWindows(name: destination)?
+    destinationAvailable(parent: parent, name: destination, replace: false)?
+    let handle = checkHandle(handle: openChild(parent: parent, name: source, access: deleteAccess,
+        disposition: openExisting, options: directoryOnly)?, expected: 1)
+    if handle < 0 { return transactionStatus(status: handle) }
+    let work = renameHandle(handle: handle, parent: 0, name: name, replace: false)
+    return transactionStatus(status: 0 - firstFailure(work: 0 - work, closed: nativeClose(handle: handle)))
+}
+
+@platform(windows)
+public func lockDirectoryAnchor(parent: inout DirectoryAnchor, exclusive: Bool): Result<Void, FileSystemError> {
+    if parent.handle < 0 || parent.lockHandle >= 0 { return .Err(.Other(invalidInputCode())) }
+    // An empty relative NT name reopens the same object with its own share
+    // mode. LockFileEx does not lock directories on NTFS.
+    let share = if exclusive { shareWithoutWrite } else { shareAll }
+    let handle = ntOpen(parent: parent.handle, name: consume [], access: writeData,
+        share: share, disposition: openExisting, options: directoryOnly, security: 0)
+    if handle < 0 {
+        if handle == -32 { return .Err(.Other(32)) }
+        return transactionStatus(status: handle)
+    }
+    &parent.lockHandle = handle
+    return .Ok(())
+}
+
+@platform(windows)
+private func flushHandle(handle: Int): Int {
+    if flushFile(handle: handle) == 0 { return 0 - (lastError() as Int) }
+    return 0
+}
+
+@platform(windows)
+public func syncDirectoryAnchor(parent: borrowing DirectoryAnchor): Result<Void, FileSystemError> {
+    if parent.handle < 0 { return .Err(.Other(invalidInputCode())) }
+    if parent.lockHandle >= 0 { return transactionStatus(status: flushHandle(handle: parent.lockHandle)) }
+    let handle = ntOpen(parent: parent.handle, name: consume [], access: writeData,
+        share: shareAll, disposition: openExisting, options: directoryOnly, security: 0)
+    if handle < 0 { return transactionStatus(status: handle) }
+    let work = flushHandle(handle: handle)
+    return transactionStatus(status: 0 - firstFailure(work: 0 - work, closed: nativeClose(handle: handle)))
+}
+
+@platform(windows)
+private func destinationAvailable(parent: borrowing DirectoryAnchor, name: String, replace: Bool): Result<Void, FileSystemError> {
+    return match childFileKind(parent: parent, name: name) {
+        .Err(.NotFound(_)) => .Ok(()),
+        .Err(error) => .Err(error),
+        .Ok(kind) => {
+            if !replace { return .Err(.AlreadyExists(183)) }
+            return match kind { .File => .Ok(()), _ => .Err(.Other(invalidInputCode())) }
+        },
+    }
+}
+
+@platform(windows)
+private func distinctDestination(handle: Int, parent: borrowing DirectoryAnchor, name: String): Result<Void, FileSystemError> {
+    let other = match openRegularChild(parent: parent, name: name, access: readAttributes) {
+        .Ok(value) => value,
+        .Err(.NotFound(_)) => { return .Ok(()) },
+        .Err(error) => { return .Err(error) },
+    }
+    let identity = nativeFileIdentity(handle: other, directory: false)
+    let closed = nativeClose(handle: other)
+    let target = identity?
+    transactionStatus(status: closed)?
+    let source = nativeFileIdentity(handle: handle, directory: false)?
+    if source == target { return .Err(.InvalidPath(invalidInputCode())) }
+    return .Ok(())
+}
+
+@platform(windows)
+public func syncChildFile(parent: borrowing DirectoryAnchor, name: String): Result<Void, FileSystemError> {
+    let handle = openRegularChild(parent: parent, name: name, access: writeData)?
+    let work = flushHandle(handle: handle)
+    return transactionStatus(status: 0 - firstFailure(work: 0 - work, closed: nativeClose(handle: handle)))
+}
+
+@platform(windows)
+public func sealChildFile(parent: borrowing DirectoryAnchor, name: String): Result<Void, FileSystemError> {
+    let handle = openRegularChild(parent: parent, name: name, access: writeData | writeAttributes)?
+    let flushed = flushHandle(handle: handle)
+    var io = zeroBuffer(count: 16)
+    var basic = zeroBuffer(count: 40) // FILE_BASIC_INFORMATION
+    &basic[32] = 1 // FILE_ATTRIBUTE_READONLY
+    let sealed = if flushed < 0 { flushed } else {
+        ntStatus(status: ntSetInfo(handle: handle, status: &io, information: basic, length: 40, kind: 4))
+    }
+    let work = if sealed < 0 { sealed } else { flushHandle(handle: handle) }
+    return transactionStatus(status: 0 - firstFailure(work: 0 - work, closed: nativeClose(handle: handle)))
+}
+
+@platform(windows)
+private func moveRegularChild(parent: borrowing DirectoryAnchor, source: String,
+    destination: borrowing DirectoryAnchor, name: String, replace: Bool): Result<Void, FileSystemError> {
+    if destination.handle < 0 { return .Err(.InvalidPath(invalidInputCode())) }
+    let bytes = childNameWindows(name: name)?
+    destinationAvailable(parent: destination, name: name, replace: replace)?
+    let sourceHandle = openRegularChild(parent: parent, name: source, access: deleteAccess)?
+    if replace {
+        match distinctDestination(handle: sourceHandle, parent: destination, name: name) {
+            .Err(error) => {
+                nativeClose(handle: sourceHandle)
+                return .Err(error)
+            },
+            .Ok(_) => {},
+        }
+    }
+    let work = renameHandle(handle: sourceHandle, parent: destination.handle, name: bytes, replace: replace)
+    return transactionStatus(status: 0 - firstFailure(work: 0 - work, closed: nativeClose(handle: sourceHandle)))
+}
+
+@platform(windows)
+public func moveChildFileNew(parent: borrowing DirectoryAnchor, source: String,
+    destination: borrowing DirectoryAnchor, name: String): Result<Void, FileSystemError> {
+    return moveRegularChild(parent: parent, source: source, destination: destination, name: name, replace: false)
+}
+
+@platform(windows)
+public func replaceChildFileFrom(parent: borrowing DirectoryAnchor, source: String,
+    destination: borrowing DirectoryAnchor, name: String): Result<Void, FileSystemError> {
+    return moveRegularChild(parent: parent, source: source, destination: destination, name: name, replace: true)
+}
+
+@platform(windows)
+public func publishChildFile(parent: borrowing DirectoryAnchor, source: String,
+    destination: String, replace: Bool): Result<Void, PublicationError> {
+    let name = match childNameWindows(name: destination) {
+        .Ok(bytes) => bytes,
+        .Err(error) => { return .Err(.NotPublished(error)) },
+    }
+    if source == destination { return .Err(.NotPublished(.InvalidPath(invalidInputCode()))) }
+    match destinationAvailable(parent: parent, name: destination, replace: replace) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(.NotPublished(error)) },
+    }
+    let handle = match openRegularChild(parent: parent, name: source, access: writeData | deleteAccess) {
+        .Ok(value) => value,
+        .Err(error) => { return .Err(.NotPublished(error)) },
+    }
+    if replace {
+        match distinctDestination(handle: handle, parent: parent, name: destination) {
+            .Err(error) => {
+                nativeClose(handle: handle)
+                return .Err(.NotPublished(error))
+            },
+            .Ok(_) => {},
+        }
+    }
+    let flushed = flushHandle(handle: handle)
+    let renamed = if flushed == 0 { renameHandle(handle: handle, parent: 0, name: name, replace: replace) } else { flushed }
+    let closed = nativeClose(handle: handle)
+    if renamed < 0 { return .Err(.NotPublished(failure(code: 0 - renamed))) }
+    if closed < 0 { return .Err(.DurabilityUnconfirmed(failure(code: 0 - closed))) }
+    return match syncDirectoryAnchor(parent: parent) {
+        .Ok(_) => .Ok(()),
+        .Err(error) => .Err(.DurabilityUnconfirmed(error)),
+    }
+}
+
+@platform(windows)
+private func canonicalWindowsPath(path: String, directory: Bool): Result<String, FileSystemError> {
+    if !nativeIdentityPathAllowed(path: path) { return .Err(.InvalidPath(invalidInputCode())) }
+    let handle = nativeOpenIdentity(path: encodePath(path: path)?, directory: directory)
+    if handle < 0 { return .Err(failure(code: 0 - handle)) }
+    let measured = canonicalHandlePath(handle: handle, directory: directory)
+    let closed = nativeClose(handle: handle)
+    let name = measured?
+    transactionStatus(status: closed)?
+    return .Ok(name)
+}
+
+@platform(windows)
+private func canonicalHandlePath(handle: Int, directory: Bool): Result<String, FileSystemError> {
+    nativeFileIdentity(handle: handle, directory: directory)?
+    var probe = zeroBuffer(count: 2)
+    let needed = finalPath(handle: handle, path: &probe, capacity: 0, flags: 0) as Int
+    if needed == 0 { return .Err(failure(code: lastError() as Int)) }
+    if needed > 32768 { return .Err(.InvalidPath(206)) }
+    var buffer = zeroBuffer(count: needed * 2)
+    let size = finalPath(handle: handle, path: &buffer, capacity: needed as UInt32, flags: 0) as Int
+    if size == 0 { return .Err(failure(code: lastError() as Int)) }
+    if size >= needed { return .Err(.InvalidPath(206)) }
+    var name: [UInt8] = []
+    if !decodeName(data: buffer, start: 0, units: size + 1, into: &name) {
+        return .Err(.InvalidPath(invalidEncodingCode()))
+    }
+    let extended = stringFromBytes(bytes: name, count: name.count)
+    if extended.count < 7 || extended[5] != b':' || extended[6] != b'\\' {
+        return .Err(.Other(50))
+    }
+    return .Ok(substring(text: extended, start: 4, end: extended.count))
+}
+
+@platform(windows)
+public func canonicalFilePath(path: String): Result<String, FileSystemError> {
+    return canonicalWindowsPath(path: path, directory: false)
+}
+
+@platform(windows)
+public func canonicalDirectoryPath(path: String): Result<String, FileSystemError> {
+    return canonicalWindowsPath(path: path, directory: true)
+}
+
+@platform(windows)
+public func cacheFileIdentity(path: String): Result<String, FileSystemError> {
+    if !nativeIdentityPathAllowed(path: path) { return .Err(.InvalidPath(invalidInputCode())) }
+    let handle = nativeOpenIdentity(path: encodePath(path: path)?, directory: false)
+    if handle < 0 { return .Err(failure(code: 0 - handle)) }
+    let measured = cacheIdentityFromHandle(handle: handle)
+    let closed = nativeClose(handle: handle)
+    let identity = measured?
+    transactionStatus(status: closed)?
+    return .Ok(identity)
+}
+
+@platform(windows)
+private func cacheIdentityFromHandle(handle: Int): Result<String, FileSystemError> {
+    nativeFileIdentity(handle: handle, directory: false)?
+    var id = zeroBuffer(count: 24) // FILE_ID_INFO
+    var basic = zeroBuffer(count: 40) // FILE_BASIC_INFO
+    var standard = zeroBuffer(count: 24) // FILE_STANDARD_INFO
+    if fileIdentityW(handle: handle, kind: 18, information: &id, count: 24) == 0 ||
+        fileIdentityW(handle: handle, kind: 0, information: &basic, count: 40) == 0 ||
+        fileIdentityW(handle: handle, kind: 1, information: &standard, count: 24) == 0 {
+        return .Err(failure(code: lastError() as Int))
+    }
+    return .Ok(cacheIdentityWords(info: id, offsets: [0, 8, 16]) +
+        cacheIdentityWords(info: basic, offsets: [0, 16, 24]) +
+        cacheIdentityWords(info: standard, offsets: [8]))
+}

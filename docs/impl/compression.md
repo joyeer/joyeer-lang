@@ -101,6 +101,10 @@ Contents are still returned whole, and the archive is still held in memory.
 `readZipEntry` refuses directories and unsupported entries with
 `UnsupportedArchive`, and applies the same size, CRC, limit, ZIP64 and
 local-header checks as `extractZipEntry`.
+`ZipEntryInfo.isRegularFile` additionally requires ordinary file metadata and
+matching local and central entry names, flags and method. Consumers that
+materialize packages use this stricter classification before creating files;
+it does not certify that an entry name is safe for any particular destination.
 
 ### Reading ZIP and JAR files from disk
 

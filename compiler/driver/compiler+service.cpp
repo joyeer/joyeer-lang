@@ -127,6 +127,7 @@ CompilerService::CompilerService(Diagnostics* diagnostics, joyeer::CompileOption
 void CompilerService::compile(const std::filesystem::path& inputFile) {
     sourceFiles.clear();
     compilationSources.clear();
+    parsedSourceCount = 0;
     implicitLibraries.clear();
     lastCompiledSourceFile.reset();
     if (options.targetPlatform != joyeer::semantic::hostPlatform() &&
@@ -474,6 +475,7 @@ joyeer::syntax::SourceFileSyntax::Ptr CompilerService::parse(const SourceFile::P
     }
     const auto sourceId = static_cast<uint32_t>(compilationSources.size());
     compilationSources.push_back(sourcefile);
+    ++parsedSourceCount;
     for (auto& token : sourcefile->tokens) token->span.sourceId = sourceId;
 
     sourcefile->semanticModel.reset();

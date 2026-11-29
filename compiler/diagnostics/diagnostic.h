@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <iosfwd>
 #include <optional>
 #include <string>
 #include <vector>
@@ -115,9 +116,10 @@ struct Diagnostics {
 
     // print the error into consoles
     void printErrors();
+    void printErrors(std::ostream& output);
 
     // print the error message
-    void printError(ErrorMessage& error);
+    void printError(const ErrorMessage& error, std::ostream& output);
 
     [[nodiscard]] bool hasFailure() const {
         return std::any_of(errors.begin(), errors.end(), [](const auto& error) {

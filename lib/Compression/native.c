@@ -217,22 +217,55 @@ static int64_t validateEntryHeader(const uint8_t* data, size_t count,
 
 // Each entry's metadata is seven little-endian 64-bit fields, in central-directory order:
 // local header offset, compressed size, size, CRC-32, method, bit flags, and attributes
-// (bit 0: directory, bit 1: extractable with STORE or DEFLATE).
+// (bit 0: directory, bit 1: extractable, bit 2: ordinary file with matching local name).
 enum { ENTRY_FIELDS = 7, ENTRY_RECORD_BYTES = ENTRY_FIELDS * 8 };
 
 static bool isSymbolicLink(const mz_zip_archive_file_stat* stat) {
     return ((stat->m_external_attr >> 16) & 0170000) == 0120000;
 }
 
+static bool matchingDataDescriptor(const uint8_t* data, size_t count,
+        const mz_zip_archive_file_stat* stat) {
+    if ((stat->m_bit_flag & 8) == 0) return true;
+    const uint8_t* header = data + (size_t)stat->m_local_header_ofs;
+    const size_t start = (size_t)stat->m_local_header_ofs + 30 +
+            MZ_READ_LE16(header + 26) + MZ_READ_LE16(header + 28);
+    const size_t offset = start + (size_t)stat->m_comp_size;
+    const size_t remaining = count - offset;
+    const uint8_t* descriptor = data + offset;
+    if (remaining >= 12 &&
+        MZ_READ_LE32(descriptor) == stat->m_crc32 &&
+        MZ_READ_LE32(descriptor + 4) == stat->m_comp_size &&
+        MZ_READ_LE32(descriptor + 8) == stat->m_uncomp_size) return true;
+    return remaining >= 16 && MZ_READ_LE32(descriptor) == 0x08074b50 &&
+            MZ_READ_LE32(descriptor + 4) == stat->m_crc32 &&
+            MZ_READ_LE32(descriptor + 8) == stat->m_comp_size &&
+            MZ_READ_LE32(descriptor + 12) == stat->m_uncomp_size;
+}
+
 static void putLE64(uint8_t* destination, uint64_t value) {
     for (int byte = 0; byte < 8; ++byte) destination[byte] = (uint8_t)(value >> (8 * byte));
 }
 
-static void putEntryRecord(uint8_t* record, const mz_zip_archive_file_stat* stat) {
+static void putEntryRecord(uint8_t* record, const mz_zip_archive_file_stat* stat,
+        const uint8_t* data, size_t count, const char* name, size_t nameBytes) {
     const uint64_t extractable = stat->m_is_supported && !stat->m_is_encrypted && !isSymbolicLink(stat);
+    const unsigned unixKind = (stat->m_external_attr >> 16) & 0170000;
+    bool regular = extractable && !stat->m_is_directory && (unixKind == 0 || unixKind == 0100000) &&
+            (stat->m_external_attr & 0x440u) == 0;
+    if (regular) {
+        regular = validateEntryHeader(data, count, stat) == COMPRESSION_OK;
+        if (regular) {
+            const uint8_t* localHeader = data + (size_t)stat->m_local_header_ofs;
+            regular = MZ_READ_LE16(localHeader + 26) == nameBytes &&
+                    memcmp(localHeader + 30, name, nameBytes) == 0 &&
+                    matchingDataDescriptor(data, count, stat);
+        }
+    }
     const uint64_t fields[ENTRY_FIELDS] = {
         stat->m_local_header_ofs, stat->m_comp_size, stat->m_uncomp_size, stat->m_crc32,
-        stat->m_method, stat->m_bit_flag, (stat->m_is_directory ? 1u : 0u) | (extractable << 1)};
+        stat->m_method, stat->m_bit_flag, (stat->m_is_directory ? 1u : 0u) |
+            (extractable << 1) | (regular ? 4u : 0u)};
     for (int field = 0; field < ENTRY_FIELDS; ++field) putLE64(record + 8 * field, fields[field]);
 }
 
@@ -262,7 +295,6 @@ static int64_t listEntries(const uint8_t* data, int64_t count, int64_t maximumEn
             status = nativeError(&zip);
             break;
         }
-        if (records != NULL) putEntryRecord(records + (size_t)index * ENTRY_RECORD_BYTES, &stat);
         const mz_uint required = mz_zip_reader_get_filename(&zip, index, NULL, 0);
         if (required < 2) {
             status = COMPRESSION_INVALID_ARCHIVE;
@@ -291,6 +323,9 @@ static int64_t listEntries(const uint8_t* data, int64_t count, int64_t maximumEn
         }
         if (status == COMPRESSION_OK && !joyeer_host_valid_utf8((const uint8_t*)name, required - 1)) {
             status = COMPRESSION_INVALID_ARCHIVE;
+        }
+        if (status == COMPRESSION_OK && records != NULL) {
+            putEntryRecord(records + (size_t)index * ENTRY_RECORD_BYTES, &stat, data, (size_t)count, name, required - 1);
         }
         remaining -= required - 1;
     }

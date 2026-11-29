@@ -1,9 +1,34 @@
 import System
 
 func main(args: [String]): Int {
+    if args.count == 4 && (args[0] == "durable" || args[0] == "durable-replace") {
+        return publishDurably(directory: args[1], source: args[2], target: args[3],
+            replace: args[0] == "durable-replace")
+    }
     if args.count != 2 { return 64 }
     return match replaceFile(source: args[0], destination: args[1]) {
         .Ok(_) => 0,
+        .Err(error) => {
+            print(value: fileSystemMessage(error: error))
+            return 65
+        },
+    }
+}
+private func publishDurably(directory: String, source: String, target: String, replace: Bool): Int {
+    return match System.openDirectoryAnchor(path: directory) {
+        .Ok(parent) => match System.publishChildFile(parent: parent, source: source,
+            destination: target, replace: replace) {
+            .Ok(_) => 0,
+            .Err(.NotPublished(.AlreadyExists(_))) => 66,
+            .Err(.NotPublished(error)) => {
+                print(value: fileSystemMessage(error: error))
+                return 67
+            },
+            .Err(.DurabilityUnconfirmed(error)) => {
+                print(value: fileSystemMessage(error: error))
+                return 68
+            },
+        },
         .Err(error) => {
             print(value: fileSystemMessage(error: error))
             return 65

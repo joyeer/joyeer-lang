@@ -28,6 +28,8 @@ struct CommandLineArguments {
     bool standardLibrary = true;         // --no-stdlib clears it
     bool printSysroot = false;
     bool reportInstantiations = false;
+    bool reportSourceInputs = false;
+    std::filesystem::path sourceReceipt;
     bool automaticDebug = false;          // -gauto permits missing macOS native symbol tooling
     bool sanitizeRuntimeObject = false;  // test-only object emission mode
 

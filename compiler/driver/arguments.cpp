@@ -320,6 +320,23 @@ void CommandLineArguments::parse(std::vector<std::string>& arguments) {
             standardLibrary = false;
         } else if (parseOptions && *iterator == "--report-instantiations") {
             reportInstantiations = true;
+        } else if (parseOptions && *iterator == "--report-source-inputs") {
+            reportSourceInputs = true;
+        } else if (parseOptions && *iterator == "--source-receipt") {
+            ++iterator;
+            if (iterator == arguments.end() || iterator->empty() || iterator->starts_with('-')) {
+                diagnostics->reportDiagnostic(ErrorLevel::failure, "driver.source-report-write-failed",
+                        "--source-receipt requires an unused local output path");
+                if (iterator == arguments.end()) break;
+                --iterator;
+                continue;
+            }
+            if (!sourceReceipt.empty()) {
+                diagnostics->reportDiagnostic(ErrorLevel::failure, "driver.conflicting-reports",
+                        "--source-receipt may be specified only once");
+            } else {
+                parseUtf8Path(diagnostics, *iterator, sourceReceipt, "driver.source-report-write-failed");
+            }
         } else if (parseOptions && *iterator == "--sysroot") {
             ++iterator;
             if (iterator == arguments.end() || iterator->empty() || iterator->starts_with('-')) {
@@ -415,6 +432,11 @@ void CommandLineArguments::parse(std::vector<std::string>& arguments) {
         }
     }
 
+    if ((reportSourceInputs && (printSysroot || reportInstantiations || !sourceReceipt.empty())) ||
+            (!sourceReceipt.empty() && printSysroot)) {
+        diagnostics->reportDiagnostic(ErrorLevel::failure, "driver.conflicting-reports",
+                "conflicting compiler source report options");
+    }
     if (printSysroot) {
         accepted = !diagnostics->hasFailure();
         return;
@@ -523,6 +545,15 @@ void CommandLineArguments::parse(std::vector<std::string>& arguments) {
 #endif
 
     inputs.insert(inputs.end(), nativeLibraries.begin(), nativeLibraries.end());
+    if (!sourceReceipt.empty() && outputMode != OutputMode::validate &&
+        (pathsAlias(sourceReceipt, outputFile)
+#if defined(_WIN32)
+         || (outputMode == OutputMode::executable && pathsAlias(sourceReceipt, pdbPathFor(outputFile)))
+#endif
+        )) {
+        diagnostics->reportDiagnostic(ErrorLevel::failure, "driver.source-report-write-failed",
+                "the source receipt must not name a compiler output or its sibling PDB");
+    }
     if (outputMode != OutputMode::validate) {
         for (const auto& input : inputs) {
             if (pathsAlias(input, outputFile)) {
@@ -567,6 +598,10 @@ void CommandLineArguments::printUsage() {
     std::cout << "  --print-sysroot      print the toolchain root and exit" << std::endl;
     std::cout << "  --no-stdlib          do not resolve imports from the toolchain's standard modules" << std::endl;
     std::cout << "  --report-instantiations print generic instances, their requiring calls and unoptimized IR sizes" << std::endl;
+    std::cout << "  --report-source-inputs print the actual on-disk source paths and bytes used by this compilation" << std::endl;
+#if defined(__linux__)
+    std::cout << "  --source-receipt <file> exclusively write the source input report to a new local file" << std::endl;
+#endif
     std::cout << "  --emit-runtime-object <file> write an internal runtime object without startup or linking" << std::endl;
 #if defined(JOYEER_SANITIZE_RUNTIME)
     std::cout << "  --emit-asan-runtime-object <file> write an AddressSanitizer runtime core object for a test harness" << std::endl;

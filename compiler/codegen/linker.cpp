@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cwctype>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <iterator>
 #include <sstream>
@@ -56,6 +57,8 @@ std::filesystem::path absoluteNormalized(const std::filesystem::path& path) {
 }
 
 #if defined(_WIN32)
+constexpr const char* windowsSystemImports[] = {"ntdll", "advapi32"};
+
 std::wstring windowsPathKey(const std::filesystem::path& path) {
     auto text = absoluteNormalized(path).native();
     std::replace(text.begin(), text.end(), L'/', L'\\');
@@ -158,10 +161,14 @@ void collectBackendDiagnostic(
         void* context,
         JoyeerBackendStatus status,
         const char* message,
-        size_t messageSize) {
+        size_t messageSize) noexcept {
     auto& diagnostic = *static_cast<BackendDiagnostic*>(context);
     diagnostic.status = status;
-    diagnostic.message.assign(message, messageSize);
+    try {
+        diagnostic.message.assign(message, messageSize);
+    } catch (const std::exception&) {
+        diagnostic.message.clear();
+    }
 }
 
 #if defined(__APPLE__)
@@ -458,6 +465,7 @@ LinkResult Linker::link(
 #endif
     }
     std::vector<std::string> logicalLibraryNames;
+    auto librarySearchPaths = options.nativeSearchPaths;
     for (const auto& input : options.nativeLinkInputs) {
         if (const auto* library = std::get_if<std::filesystem::path>(&input)) {
             filesystemError.clear();
@@ -476,9 +484,32 @@ LinkResult Linker::link(
         logicalLibraryNames.push_back(name);
     }
 #if defined(_WIN32)
-    if (!options.nativeSearchPaths.empty() || !logicalLibraryNames.empty()) {
-        logicalLibraryNames.insert(logicalLibraryNames.end(), {"libcmt", "kernel32", "ws2_32", "libvcruntime"});
+    BackendDiagnostic libraryDiagnostic;
+    struct PathCollection {
+        std::vector<std::filesystem::path>& paths;
+        std::exception_ptr error;
+    } collection{librarySearchPaths, {}};
+    if (joyeer_backend_coff_library_paths(
+            [](void* context, const char* text, size_t size) noexcept {
+                auto& target = *static_cast<PathCollection*>(context);
+                if (target.error) return;
+                try {
+                    target.paths.emplace_back(std::filesystem::u8path(text, text + size));
+                } catch (...) {
+                    target.error = std::current_exception();
+                }
+            }, &collection, collectBackendDiagnostic, &libraryDiagnostic) != JOYEER_BACKEND_SUCCESS) {
+        report(LinkDiagnosticId::toolFailure, "cannot discover native link directories" +
+            (libraryDiagnostic.message.empty() ? std::string() : ": " + libraryDiagnostic.message));
+        return result;
     }
+    if (collection.error) {
+        report(LinkDiagnosticId::fileError, "cannot represent a native link directory as a Windows path");
+        return result;
+    }
+    logicalLibraryNames.insert(logicalLibraryNames.end(),
+            {"libcmt", "kernel32", "ws2_32", "libvcruntime", "libucrt", "oldnames"});
+    logicalLibraryNames.insert(logicalLibraryNames.end(), std::begin(windowsSystemImports), std::end(windowsSystemImports));
 #elif defined(__APPLE__)
     if (!options.nativeSearchPaths.empty()) logicalLibraryNames.emplace_back("System");
 #else
@@ -500,10 +531,16 @@ LinkResult Linker::link(
         // COFF also searches the current directory implicitly.
         protectedFiles.emplace_back(*filenames.begin());
 #endif
-        for (const auto& directory : options.nativeSearchPaths) {
+        for (const auto& directory : librarySearchPaths) {
             for (const auto& filename : filenames) protectedFiles.push_back(directory / filename);
         }
         if (std::any_of(filenames.begin(), filenames.end(), [&](const auto& filename) {
+#if defined(_WIN32)
+                // LLD also searches SDK and environment directories selected inside the backend.
+                if (std::find(std::begin(windowsSystemImports), std::end(windowsSystemImports), name)
+                            != std::end(windowsSystemImports) &&
+                        windowsPathKey(options.outputFile.filename()) == windowsPathKey(filename)) return true;
+#endif
                 if (pathsAlias(options.outputFile, options.outputFile.parent_path() / filename)) return true;
 #if defined(_WIN32)
                 return pathsAlias(pdbFile, pdbFile.parent_path() / filename);
@@ -710,6 +747,7 @@ LinkResult Linker::link(
     std::vector<std::string> lldArguments {
         "lld-link",
         "/NOLOGO",
+        "/lldignoreenv",
         machine,
         "/SUBSYSTEM:CONSOLE",
         "/MANIFEST:EMBED",
@@ -717,7 +755,7 @@ LinkResult Linker::link(
         "/OUT:" + outputPath,
         objectPath,
     };
-    const std::vector<std::string> platformLibraries {
+    std::vector<std::string> platformLibraries {
         // The runtime is Joyeer objects, which no longer carry a default-library
         // directive for the C runtime, so name the static one (/MT) explicitly.
         "libcmt.lib",
@@ -726,6 +764,8 @@ LinkResult Linker::link(
         // use no sockets are unchanged (spec 18.6).
         "ws2_32.lib",
     };
+    // The Windows SDK import archives supply System's NTFS operations.
+    for (const auto* name : windowsSystemImports) platformLibraries.emplace_back(std::string(name) + ".lib");
     const auto optimizeReferences = options.optimizationLevel == OptimizationLevel::O0
             ? "/OPT:NOREF"
             : "/OPT:REF";
@@ -754,6 +794,7 @@ LinkResult Linker::link(
         if (options.debugInfo.format == DebugInfoFormat::codeView) {
             lldArguments.emplace_back("/DEBUG:FULL");
             lldArguments.emplace_back("/PDB:" + utf8Path(pdbFile));
+            lldArguments.emplace_back("/PDBALTPATH:%_PDB%");
         } else {
             lldArguments.emplace_back("/DEBUG:DWARF");
         }
@@ -795,7 +836,7 @@ LinkResult Linker::link(
 #if !defined(_WIN32) && !defined(__APPLE__)
     lldArguments.emplace_back("-Wl,--start-group");
 #endif
-    for (const auto& directory : options.nativeSearchPaths) {
+    for (const auto& directory : librarySearchPaths) {
 #if defined(_WIN32)
         lldArguments.push_back("/LIBPATH:" + utf8Path(directory));
 #else

@@ -7,4 +7,4 @@ output = 'fern'
 sources = [
 @JOYEER_FERN_PROJECT_SOURCES@
 ]
-dependencies = ['Foundation', 'System']
+dependencies = ['Foundation', 'System'@JOYEER_FERN_PROJECT_EXTRA_DEPENDENCIES@]

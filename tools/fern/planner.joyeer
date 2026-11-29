@@ -3,6 +3,8 @@ struct PlannedModule {
     let sources: [String]
     let nativeLibraries: [String]
     let nativeBindings: Bool
+    let manifestDigest: String
+    let dependencies: [String]
 }
 
 struct BuildPlan {
@@ -14,6 +16,7 @@ struct BuildPlan {
     let native: Bool
     let workingDirectory: String
     let artifactParent: String
+    let workspaceDigest: String
 }
 
 struct CompilerInvocation {
@@ -50,6 +53,7 @@ func selectModules(project: borrowing Project, options: borrowing CliOptions): R
             found = true
             let eligible = options.command == "check" ||
                 (options.command == "test" && kind == "test") ||
+                (options.command == "clean" && (kind == "bin" || kind == "test")) ||
                 ((options.command == "build" || options.command == "run") && kind == "bin")
             if eligible {
                 &selected.append(element: index)
@@ -129,8 +133,15 @@ func planModule(project: borrowing Project, options: borrowing CliOptions,
             &libraries.append(element: path)
             library = library + 1
         }
+        var names: [String] = []
+        if options.cacheToolchain.count != 0 {
+            for dependency in project.modules[node].dependencyIndexes {
+                &names.append(element: project.modules[dependency].spec.name)
+            }
+        }
         &modules.append(element: PlannedModule(name: project.modules[node].spec.name, sources: paths,
-            nativeLibraries: libraries, nativeBindings: project.modules[node].spec.nativeBindings))
+            nativeLibraries: libraries, nativeBindings: project.modules[node].spec.nativeBindings,
+            manifestDigest: project.modules[node].manifestDigest, dependencies: sortedStrings(values: names)))
         index = index + 1
     }
     var profile = "debug"
@@ -141,7 +152,7 @@ func planModule(project: borrowing Project, options: borrowing CliOptions,
     if native {
         let targetDirectory = toolJoin(base: project.directory, path: "target")?
         let profileDirectory = toolJoin(base: targetDirectory, path: profile)?
-        artifactParent = toolJoin(base: profileDirectory, path: name)?
+        artifactParent = toolJoin(base: profileDirectory, path: artifactModuleDirectory(name: name))?
         for directory in project.modules[moduleIndex].spec.nativeSearchPaths {
             let path = toolJoin(base: project.modules[moduleIndex].directory, path: directory)?
             &nativeLinkArguments.append(element: "--link-path")
@@ -154,7 +165,7 @@ func planModule(project: borrowing Project, options: borrowing CliOptions,
     }
     return .Ok(BuildPlan(moduleName: name, outputName: project.modules[moduleIndex].spec.output,
         modules: modules, nativeLinkArguments: nativeLinkArguments, profile: profile, native: native,
-        workingDirectory: project.directory, artifactParent: artifactParent))
+        workingDirectory: project.directory, artifactParent: artifactParent, workspaceDigest: project.workspaceDigest))
 }
 
 func compilerInvocation(plan: borrowing BuildPlan, compiler: String, output: String): Result<CompilerInvocation, ToolError> {

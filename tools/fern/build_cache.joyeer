@@ -1,0 +1,613 @@
+import Foundation
+import System
+
+private let cacheMaximumFileBytes: Int = 268435456
+private let cacheKeyVersion: String = "fern-sealed-build-v1"
+private let cacheRecordHeader: String = "fern-build-record 1\n"
+
+struct NativeBuildCache {
+    let key: String
+    let sources: [String: String]
+    let compiler: String
+    let standardLibrary: String
+}
+
+func cacheFs(action: String, path: String, error: FileSystemError): ToolError {
+    return ToolError(message: "cannot " + action + " '" + path + "': " + fileSystemMessage(error: error), pos: -1)
+}
+
+private func cacheHostError(action: String, error: HostQueryError): ToolError {
+    return ToolError(message: "cannot " + action + ": " + hostQueryMessage(error: error), pos: -1)
+}
+
+private func cacheContentDigest(file: inout FileReader, path: String): Result<String?, ToolError> {
+    var hash = sha256Start()
+    var total = 0
+    var reading = true
+    while reading {
+        let chunk = match System.readFileChunk(file: &file, maximumBytes: 65536) {
+            .Ok(bytes) => bytes,
+            .Err(error) => { return .Err(cacheFs(action: "read build-cache input", path: path, error: error)) },
+        }
+        if chunk.count == 0 { reading = false }
+        else {
+            total = total + chunk.count
+            let bytes = chunk.utf8()
+            if total > cacheMaximumFileBytes || !sha256Update(state: &hash, bytes: bytes) {
+                return .Ok(nil)
+            }
+        }
+    }
+    return .Ok(.Some(sha256Digest(state: hash)))
+}
+
+func cacheOpenDirectory(path: String): Result<DirectoryAnchor, ToolError> {
+    return match System.openDirectoryAnchor(path: path) {
+        .Ok(handle) => .Ok(consume handle),
+        .Err(error) => .Err(cacheFs(action: "open build-cache directory", path: path, error: error)),
+    }
+}
+
+private func cachePathDigest(path: String): Result<String, ToolError> {
+    let windows = System.isWindows()
+    let parentName = pathDirectory(path: path, windows: windows)
+    var start = path.count
+    while start > 0 && !isPathSeparator(byte: path[start - 1], windows: windows) { start = start - 1 }
+    let leaf = substring(text: path, start: start, end: path.count)
+    let parent = cacheOpenDirectory(path: parentName)?
+    return cacheChildDigest(parent: parent, name: leaf)
+}
+
+private func cacheOpenReader(parent: borrowing DirectoryAnchor, name: String): Result<FileReader, ToolError> {
+    return match System.openChildFileRead(parent: parent, name: name) {
+        .Ok(handle) => .Ok(consume handle),
+        .Err(error) => .Err(cacheFs(action: "open build-cache input", path: name, error: error)),
+    }
+}
+
+func cacheChildDigest(parent: borrowing DirectoryAnchor, name: String): Result<String, ToolError> {
+    var reader = cacheOpenReader(parent: parent, name: name)?
+    let measured = cacheContentDigest(file: &reader, path: name)?
+    let digest = match measured {
+        .Some(value) => value,
+        .None => { return .Err(packageError(message: "build-cache input exceeds 256 MiB: " + name)) },
+    }
+    return match System.closeFileReader(file: consume reader) {
+        .Ok(_) => .Ok(digest),
+        .Err(error) => .Err(cacheFs(action: "close build-cache input", path: name, error: error)),
+    }
+}
+
+private func cacheFrame(value: String): String {
+    return decimalString(value: value.count) + ":" + value
+}
+
+private func cacheFileFrame(path: String): Result<String, ToolError> {
+    let canonical = cacheCanonical(path: path)?
+    return .Ok(cacheFrame(value: canonical) + cacheFrame(value: cachePathDigest(path: canonical)?))
+}
+
+private func cacheSealedToolPath(path: String): Result<String, ToolError> {
+    return match System.cacheFileIdentity(path: path) {
+        .Ok(identity) => .Ok(cacheFrame(value: path) + cacheFrame(value: identity)),
+        .Err(error) => .Err(cacheFs(action: "identify sealed tool executable", path: path, error: error)),
+    }
+}
+
+private func cacheToolchainAdmission(path: String): Result<String, ToolError> {
+    let canonical = cacheCanonical(path: path)?
+    let text = match readIdentifiedFilePrefix(path: canonical, maximumBytes: 65537) {
+        .Ok(document) => document.contents,
+        .Err(error) => { return .Err(cacheFs(action: "read sealed toolchain identity", path: canonical, error: error)) },
+    }
+    let header = "fern-sealed-toolchain 1\n"
+    if text.count <= header.count || text.count > 65536 ||
+        substring(text: text, start: 0, end: header.count) != header {
+        return .Err(packageError(message: "cache identity file must declare 'fern-sealed-toolchain 1' and the sealed SDK identity"))
+    }
+    let fields = packageFields(text: text, separator: b'\n', maximum: 6)
+    if fields.count != 6 || fields[5] != "" ||
+        !packageHex(text: fields[1], length: 64) || !packageHex(text: fields[2], length: 64) ||
+        !packageHex(text: fields[3], length: 64) || !packageHex(text: fields[4], length: 64) {
+        return .Err(packageError(message: "sealed toolchain needs compiler, backend/runtime, library and SDK SHA-256 identities"))
+    }
+    return .Ok(cacheFrame(value: canonical) + cacheFrame(value: packageDigest(bytes: text)?))
+}
+
+@platform(linux)
+private func cacheToolchainVariables(): [String] {
+    return ["PATH", "LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT", "LIBRARY_PATH",
+        "GCC_EXEC_PREFIX", "COMPILER_PATH", "SOURCE_DATE_EPOCH", "LLD_REPRODUCE", "GLIBC_TUNABLES"]
+}
+
+@platform(macos)
+private func cacheToolchainVariables(): [String] {
+    return ["PATH", "DEVELOPER_DIR", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "SOURCE_DATE_EPOCH",
+        "LLD_REPRODUCE", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH", "DYLD_FALLBACK_LIBRARY_PATH",
+        "DYLD_FALLBACK_FRAMEWORK_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_IMAGE_SUFFIX"]
+}
+
+@platform(windows)
+private func cacheToolchainVariables(): [String] {
+    return ["PATH", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir",
+        "UniversalCRTSdkDir", "UCRTVersion", "VCToolsRedistDir", "SOURCE_DATE_EPOCH", "LLD_REPRODUCE"]
+}
+
+private func cacheToolchainEnvironment(): Result<String, ToolError> {
+    var parts: [String] = []
+    for name in cacheToolchainVariables() {
+        match System.environmentVariable(name: name) {
+            .Ok(.Some(value)) => { &parts.append(element: cacheFrame(value: name) + cacheFrame(value: value)) },
+            .Ok(.None) => {},
+            .Err(error) => { return .Err(cacheHostError(action: "read build-cache environment " + name, error: error)) },
+        }
+    }
+    return .Ok(joinPackageBytes(parts: consume parts))
+}
+
+@platform(posix)
+private func receiptPath(path: String): String { return path }
+
+@platform(windows)
+private func receiptPath(path: String): String {
+    // The compiler writes std::filesystem::path::generic_u8string().
+    var parts: [String] = []
+    var start = 0
+    for index in 0..<path.count {
+        if path[index] == b'\\' {
+            &parts.append(element: substring(text: path, start: start, end: index))
+            &parts.append(element: "/")
+            start = index + 1
+        }
+    }
+    &parts.append(element: substring(text: path, start: start, end: path.count))
+    return joinPackageBytes(parts: consume parts)
+}
+
+func buildCacheKey(plan: borrowing BuildPlan, options: borrowing CliOptions): Result<NativeBuildCache, ToolError> {
+    let cwd = match System.currentDirectory() {
+        .Ok(path) => path,
+        .Err(error) => { return .Err(cacheHostError(action: "resolve build-cache working directory", error: error)) },
+    }
+    let launcher = match System.executablePath() {
+        .Ok(path) => path,
+        .Err(error) => { return .Err(cacheHostError(action: "identify Fern build-cache executable", error: error)) },
+    }
+    let compiler = cacheCanonical(path: toolJoin(base: cwd, path: options.compiler)?)?
+    let libraries = toolJoin(base: pathDirectory(path: compiler, windows: System.isWindows()), path: "lib")?
+    let standardLibrary = match System.canonicalDirectoryPath(path: libraries) {
+        .Ok(value) => value,
+        .Err(error) => { return .Err(cacheFs(action: "identify sealed standard library", path: libraries, error: error)) },
+    }
+    let invocation = compilerInvocation(plan: plan, compiler: compiler, output: "__fern_cache_output__")?
+    var parts: [String] = [cacheFrame(value: cacheKeyVersion), cacheFrame(value: cwd),
+        cacheFrame(value: plan.profile), cacheFrame(value: plan.moduleName), cacheFrame(value: plan.workspaceDigest),
+        cacheSealedToolPath(path: launcher)?, cacheSealedToolPath(path: compiler)?,
+        cacheToolchainAdmission(path: toolJoin(base: cwd, path: options.cacheToolchain)?)?,
+        cacheFrame(value: cacheToolchainEnvironment()?),
+        cacheFrame(value: decimalString(value: invocation.arguments.count))]
+    for arg in invocation.arguments { &parts.append(element: cacheFrame(value: arg)) }
+    &parts.append(element: cacheFrame(value: decimalString(value: plan.modules.count)))
+    var sources: [String: String] = [:]
+    var fileIdentities: [FileIdentity] = []
+    for module in plan.modules {
+        &parts.append(element: cacheFrame(value: module.name) + cacheFrame(value: module.manifestDigest))
+        &parts.append(element: cacheFrame(value: decimalString(value: module.dependencies.count)))
+        for dependency in module.dependencies {
+            &parts.append(element: cacheFrame(value: dependency))
+        }
+        &parts.append(element: cacheFrame(value: decimalString(value: module.sources.count)))
+        for path in module.sources {
+            let absolute = toolJoin(base: cwd, path: path)?
+            let canonical = cacheCanonical(path: absolute)?
+            let physical = match System.readIdentifiedFilePrefix(path: canonical, maximumBytes: 0) {
+                .Ok(value) => value.identity,
+                .Err(error) => { return .Err(cacheFs(action: "identify build-cache source", path: canonical, error: error)) },
+            }
+            for first in fileIdentities {
+                if first == physical {
+                    return .Err(packageError(message: "source file is supplied more than once: " + canonical))
+                }
+            }
+            &fileIdentities.append(element: physical)
+            let digest = cachePathDigest(path: canonical)?
+            &sources[receiptPath(path: canonical)] = digest
+            &parts.append(element: cacheFrame(value: canonical) + cacheFrame(value: digest))
+        }
+        &parts.append(element: cacheFrame(value: decimalString(value: module.nativeLibraries.count)))
+        for path in module.nativeLibraries {
+            &parts.append(element: cacheFileFrame(path: toolJoin(base: cwd, path: path)?)?)
+        }
+    }
+    return .Ok(NativeBuildCache(key: packageDigest(bytes: joinPackageBytes(parts: consume parts))?,
+        sources: sources, compiler: compiler, standardLibrary: receiptPath(path: standardLibrary)))
+}
+
+private func cacheCanonical(path: String): Result<String, ToolError> {
+    return match System.canonicalFilePath(path: path) {
+        .Ok(value) => .Ok(value),
+        .Err(error) => .Err(cacheFs(action: "identify build-cache file", path: path, error: error)),
+    }
+}
+
+private func receiptNumber(text: String, cursor: inout Int, delimiter: UInt8): Result<Int, ToolError> {
+    let first = cursor
+    var number = 0
+    while cursor < text.count && text[cursor] != delimiter {
+        let digit = text[cursor]
+        if digit < b'0' || digit > b'9' || cursor - first >= 9 {
+            return .Err(packageError(message: "malformed compiler source input receipt"))
+        }
+        number = number * 10 + byteToInt(value: digit) - 48
+        &cursor = cursor + 1
+    }
+    if cursor == first || cursor == text.count {
+        return .Err(packageError(message: "truncated compiler source input receipt"))
+    }
+    &cursor = cursor + 1
+    return .Ok(number)
+}
+
+private func verifyBuildReceipt(generation: borrowing DirectoryAnchor, cache: borrowing NativeBuildCache): Result<Void, ToolError> {
+    let text = match System.readChildFilePrefix(parent: generation, name: ".fern-source-receipt",
+        maximumBytes: cacheMaximumFileBytes + 1) {
+        .Ok(bytes) => bytes,
+        .Err(error) => { return .Err(cacheFs(action: "read compiler source receipt", path: ".fern-source-receipt", error: error)) },
+    }
+    let header = "joyeer-source-files 1\n"
+    if text.count > cacheMaximumFileBytes || substring(text: text, start: 0, end: header.count) != header {
+        return .Err(packageError(message: "invalid or oversized compiler source input receipt"))
+    }
+    let bytes = text.utf8()
+    var cursor = header.count
+    var count = 0
+    while cursor < text.count {
+        let pathLength = receiptNumber(text: text, cursor: &cursor, delimiter: b':')?
+        let contentLength = receiptNumber(text: text, cursor: &cursor, delimiter: b'\n')?
+        if pathLength == 0 || pathLength > 16384 || pathLength > text.count - cursor ||
+            contentLength > text.count - cursor - pathLength {
+            return .Err(packageError(message: "truncated compiler source input receipt"))
+        }
+        let path = substring(text: text, start: cursor, end: cursor + pathLength)
+        cursor = cursor + pathLength
+        var digest = sha256Start()
+        if !sha256UpdateRange(state: &digest, bytes: bytes, start: cursor, count: contentLength) {
+            return .Err(packageError(message: "invalid compiler source input byte range"))
+        }
+        let expected = match cache.sources.get(key: path) {
+            .Some(value) => value,
+            .None => {
+                let prefix = cache.standardLibrary + "/"
+                if path.count <= prefix.count || substring(text: path, start: 0, end: prefix.count) != prefix {
+                    return .Err(packageError(message: "compiler read a source outside the build key and sealed library: " + path))
+                }
+                cachePathDigest(path: path)?
+            },
+        }
+        if sha256Digest(state: digest) != expected {
+            return .Err(packageError(message: "compiler read different source bytes than the build key: " + path))
+        }
+        cursor = cursor + contentLength
+        count = count + 1
+    }
+    if count == 0 { return .Err(packageError(message: "compiler produced an empty source input receipt")) }
+    return .Ok(())
+}
+
+func discardBuildReceipt(artifact: borrowing BuildArtifact): Result<Void, ToolError> {
+    let directory = pathDirectory(path: artifact.executable, windows: System.isWindows())
+    let generation = cacheOpenDirectory(path: directory)?
+    return match System.removeChildFile(parent: generation, name: ".fern-source-receipt") {
+        .Ok(_) => .Ok(()),
+        .Err(.NotFound(_)) => .Ok(()),
+        .Err(error) => .Err(cacheFs(action: "remove private compiler source receipt", path: directory, error: error)),
+    }
+}
+
+func cacheStage(store: borrowing DirectoryAnchor, base: String): Result<String, ToolError> {
+    let nonce = match System.monotonicMilliseconds() {
+        .Ok(value) => decimalString(value: value),
+        .Err(error) => { return .Err(cacheHostError(action: "obtain cache staging nonce", error: error)) },
+    }
+    var index = 1
+    while index <= 128 {
+        let name = base + nonce + "-" + decimalString(value: index)
+        match System.createPrivateChildDirectory(parent: store, name: name) {
+            .Ok(_) => { return .Ok(name) },
+            .Err(.AlreadyExists(_)) => {},
+            .Err(error) => { return .Err(cacheFs(action: "claim build-cache staging", path: name, error: error)) },
+        }
+        index = index + 1
+    }
+    return .Err(ToolError(message: "all 128 private build-cache stages collided", pos: -1))
+}
+
+@platform(linux)
+private func cacheRecord(parent: borrowing DirectoryAnchor, key: String): Result<String?, ToolError> {
+    let prefix = cacheRecordHeader + key + "\n"
+    return match System.readChildFilePrefix(parent: parent, name: key, maximumBytes: prefix.count + 66) {
+        .Ok(text) => {
+            if text.count != prefix.count + 65 || text[text.count - 1] != b'\n' ||
+                substring(text: text, start: 0, end: prefix.count) != prefix { return .Ok(nil) }
+            let digest = substring(text: text, start: prefix.count, end: prefix.count + 64)
+            if !packageHex(text: digest, length: 64) { return .Ok(nil) }
+            return .Ok(.Some(digest))
+        },
+        .Err(.NotFound(_)) => .Ok(nil),
+        .Err(.Other(22)) => .Ok(nil), // A link or other nonregular record cannot be a hit.
+        .Err(error) => .Err(cacheFs(action: "read build-cache record", path: key, error: error)),
+    }
+}
+
+func verifiedCopy(cacheFile: inout FileReader, target: inout FileWriter,
+    digest: String): Result<Bool, ToolError> {
+    var hash = sha256Start()
+    var total = 0
+    var reading = true
+    while reading {
+        let chunk = match System.readFileChunk(file: &cacheFile, maximumBytes: 65536) {
+            .Ok(bytes) => bytes,
+            .Err(error) => { return .Err(cacheFs(action: "read cache executable", path: digest, error: error)) },
+        }
+        if chunk.count == 0 { reading = false }
+        else {
+            total = total + chunk.count
+            let bytes = chunk.utf8()
+            if total > cacheMaximumFileBytes || !sha256Update(state: &hash, bytes: bytes) { return .Ok(false) }
+            match System.writeFileChunk(file: &target, contents: chunk) {
+                .Ok(_) => {},
+                .Err(error) => { return .Err(cacheFs(action: "stage cached executable", path: digest, error: error)) },
+            }
+        }
+    }
+    return .Ok(total > 0 && sha256Digest(state: hash) == digest)
+}
+
+@platform(linux)
+private func materializeCachedExecutable(blob: borrowing DirectoryAnchor, digest: String,
+    generation: borrowing DirectoryAnchor, output: String): Result<Bool, ToolError> {
+    match System.openChildFileRead(parent: blob, name: digest) {
+        .Err(.NotFound(_)) => { return .Ok(false) },
+        .Err(.Other(22)) => { return .Ok(false) },
+        .Err(.Other(40)) => { return .Ok(false) },
+        .Err(error) => { return .Err(cacheFs(action: "open cached executable", path: digest, error: error)) },
+        .Ok(source) => {
+            var origin = consume source
+            match System.openPrivateChildExecutableNew(parent: generation, name: ".fern-cache-executable") {
+                .Ok(target) => {
+                    var staged = consume target
+                    let valid = verifiedCopy(cacheFile: &origin, target: &staged, digest: digest)?
+                    match System.closeFileWriter(file: consume staged) {
+                        .Ok(_) => {},
+                        .Err(error) => { return .Err(cacheFs(action: "close staged cached executable", path: output, error: error)) },
+                    }
+                    if valid {
+                        if !publishPackageEntry(parent: generation, source: ".fern-cache-executable", destination: output, replace: false)? {
+                            return .Err(ToolError(message: "fresh build-cache output was already present", pos: -1))
+                        }
+                        return .Ok(true)
+                    }
+                    match System.removeChildFile(parent: generation, name: ".fern-cache-executable") {
+                        .Ok(_) => { return .Ok(false) },
+                        .Err(error) => { return .Err(cacheFs(action: "remove corrupt cached executable stage", path: output, error: error)) },
+                    }
+                },
+                .Err(error) => { return .Err(cacheFs(action: "create cached executable stage", path: output, error: error)) },
+            }
+        },
+    }
+}
+
+@platform(linux)
+func restoreBuildCache(root: borrowing DirectoryAnchor, plan: borrowing BuildPlan,
+    artifact: borrowing BuildArtifact, cache: borrowing NativeBuildCache): Result<Bool, ToolError> {
+    let state = ensurePackageDirectory(parent: root, name: ".fern")?
+    let store = ensurePackageDirectory(parent: state, name: "build-cache")?
+    let records = ensurePackageDirectory(parent: store, name: "records")?
+    let blobs = ensurePackageDirectory(parent: store, name: "objects")?
+    match cacheRecord(parent: records, key: cache.key)? {
+        .None => { return .Ok(false) },
+        .Some(digest) => {
+            let directory = pathDirectory(path: artifact.executable, windows: false)
+            match System.openDirectoryAnchor(path: directory) {
+                .Ok(generation) => {
+                    let hit = materializeCachedExecutable(blob: blobs, digest: digest, generation: generation, output: plan.outputName)?
+                    if !hit { toolStderr(contents: "fern: ignoring corrupt build-cache entry for '" + plan.moduleName + "'\n")? }
+                    return .Ok(hit)
+                },
+                .Err(error) => { return .Err(cacheFs(action: "open build-cache generation", path: directory, error: error)) },
+            }
+        },
+    }
+}
+
+func cachePublishStage(stage: borrowing DirectoryAnchor, source: String,
+    destination: borrowing DirectoryAnchor, name: String): Result<Void, ToolError> {
+    match System.syncChildFile(parent: stage, name: source) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(cacheFs(action: "sync build-cache stage", path: source, error: error)) },
+    }
+    match System.replaceChildFileFrom(parent: stage, source: source, destination: destination, name: name) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(cacheFs(action: "publish build-cache entry", path: name, error: error)) },
+    }
+    return flushPackageDirectory(parent: destination, name: name)
+}
+
+@platform(posix)
+func cacheSlotBlocked(parent: borrowing DirectoryAnchor, name: String): Result<Bool, ToolError> {
+    return match System.childFileKind(parent: parent, name: name) {
+        .Ok(.Directory) => .Ok(true),
+        .Ok(_) => .Ok(false),
+        .Err(.NotFound(_)) => .Ok(false),
+        .Err(error) => .Err(cacheFs(action: "inspect build-cache slot", path: name, error: error)),
+    }
+}
+
+@platform(windows)
+func cacheSlotBlocked(parent: borrowing DirectoryAnchor, name: String): Result<Bool, ToolError> {
+    return match System.childFileIsReadOnly(parent: parent, name: name) {
+        .Ok(readOnly) => .Ok(readOnly),
+        .Err(.NotFound(_)) => .Ok(false),
+        .Err(.Other(13)) => .Ok(true), // Nonregular entry.
+        .Err(.Other(4395)) => .Ok(true), // Reparse entry.
+        .Err(error) => .Err(cacheFs(action: "inspect build-cache slot", path: name, error: error)),
+    }
+}
+
+@platform(linux)
+private func cacheLinkError(code: Int): Bool { return code == 40 }
+
+@platform(macos)
+private func cacheLinkError(code: Int): Bool { return code == 62 }
+
+@platform(windows)
+private func cacheLinkError(code: Int): Bool { return code == 13 || code == 4395 }
+
+func isMissingCacheFile(error: FileSystemError): Bool {
+    return match error {
+        .NotFound(_) => true,
+        .Other(code) => code == 22 || cacheLinkError(code: code),
+        _ => false,
+    }
+}
+
+func existingCacheObject(objects: borrowing DirectoryAnchor, name: String): Result<Bool, ToolError> {
+    match System.openChildFileRead(parent: objects, name: name) {
+        .Ok(file) => {
+            var reader = consume file
+            return match cacheContentDigest(file: &reader, path: name)? {
+                .Some(digest) => .Ok(digest == name),
+                .None => .Ok(false),
+            }
+        },
+        .Err(error) => {
+            if isMissingCacheFile(error: error) { return .Ok(false) }
+            return .Err(cacheFs(action: "inspect existing build-cache object", path: name, error: error))
+        },
+    }
+}
+
+func discardCacheStage(store: borrowing DirectoryAnchor, stage: borrowing DirectoryAnchor,
+    name: String): Result<Void, ToolError> {
+    for file in ["artifact", "record"] {
+        match System.removeChildFile(parent: stage, name: file) {
+            .Ok(_) => {},
+            .Err(.NotFound(_)) => {},
+            .Err(error) => { return .Err(cacheFs(action: "remove build-cache staging file", path: file, error: error)) },
+        }
+    }
+    return match System.removeChildDirectory(parent: store, name: name) {
+        .Ok(_) => .Ok(()),
+        .Err(error) => .Err(cacheFs(action: "remove build-cache stage", path: name, error: error)),
+    }
+}
+
+@platform(linux)
+private func publishCachePair(stage: borrowing DirectoryAnchor, records: borrowing DirectoryAnchor,
+    objects: borrowing DirectoryAnchor, generation: borrowing DirectoryAnchor, key: String, output: String,
+    digest: String): Result<Void, ToolError> {
+    if !existingCacheObject(objects: objects, name: digest)? {
+        publishBuildCacheObject(stage: stage, objects: objects, generation: generation, output: output, digest: digest)?
+    }
+    let record = cacheRecordHeader + key + "\n" + digest + "\n"
+    return publishCacheRecord(stage: stage, records: records, key: key, record: record)
+}
+
+func publishCacheRecord(stage: borrowing DirectoryAnchor, records: borrowing DirectoryAnchor,
+    key: String, record: String): Result<Void, ToolError> {
+    match System.writeChildFileNew(parent: stage, name: "record", contents: record) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(cacheFs(action: "write build-cache record", path: key, error: error)) },
+    }
+    return cachePublishStage(stage: stage, source: "record", destination: records, name: key)
+}
+
+func publishBuildCacheObject(stage: borrowing DirectoryAnchor, objects: borrowing DirectoryAnchor,
+    generation: borrowing DirectoryAnchor, output: String, digest: String): Result<Void, ToolError> {
+    match System.openChildFileRead(parent: generation, name: output) {
+        .Ok(source) => {
+            var origin = consume source
+            match System.openPrivateChildExecutableNew(parent: stage, name: "artifact") {
+                .Ok(target) => {
+                    var staged = consume target
+                    if !verifiedCopy(cacheFile: &origin, target: &staged, digest: digest)? {
+                        return .Err(ToolError(message: "build output changed while staging build-cache object", pos: -1))
+                    }
+                    match System.closeFileWriter(file: consume staged) {
+                        .Ok(_) => {},
+                        .Err(error) => { return .Err(cacheFs(action: "close build-cache object", path: digest, error: error)) },
+                    }
+                    return cachePublishStage(stage: stage, source: "artifact", destination: objects, name: digest)
+                },
+                .Err(error) => { return .Err(cacheFs(action: "open build-cache staging file", path: digest, error: error)) },
+            }
+        },
+        .Err(error) => { return .Err(cacheFs(action: "open newly built executable", path: output, error: error)) },
+    }
+}
+
+func verifyCacheInputs(generation: borrowing DirectoryAnchor, plan: borrowing BuildPlan,
+    artifact: borrowing BuildArtifact, cache: borrowing NativeBuildCache, options: borrowing CliOptions): Result<Void, ToolError> {
+    let evidence = verifyBuildReceipt(generation: generation, cache: cache)
+    discardBuildReceipt(artifact: artifact)?
+    evidence?
+    let after = buildCacheKey(plan: plan, options: options)?
+    if after.key != cache.key {
+        return .Err(ToolError(message: "build-cache inputs changed during compilation; output was not cached or run", pos: -1))
+    }
+    return .Ok(())
+}
+
+@platform(linux)
+func publishBuildCache(root: borrowing DirectoryAnchor, plan: borrowing BuildPlan,
+    artifact: borrowing BuildArtifact, cache: borrowing NativeBuildCache, options: borrowing CliOptions): Result<Void, ToolError> {
+    let directory = pathDirectory(path: artifact.executable, windows: false)
+    let generation = cacheOpenDirectory(path: directory)?
+    verifyCacheInputs(generation: generation, plan: plan, artifact: artifact, cache: cache, options: options)?
+    let state = ensurePackageDirectory(parent: root, name: ".fern")?
+    var store = ensurePackageDirectory(parent: state, name: "build-cache")?
+    let records = ensurePackageDirectory(parent: store, name: "records")?
+    let objects = ensurePackageDirectory(parent: store, name: "objects")?
+    match System.lockDirectoryAnchor(parent: &store, exclusive: true) {
+        .Ok(_) => {},
+        .Err(.Other(11)) => {
+            return toolStderr(contents: "fern: concurrent build-cache publisher; keeping the fresh build\n")
+        },
+        .Err(error) => { return .Err(cacheFs(action: "coordinate build-cache publication", path: directory, error: error)) },
+    }
+    match cacheRecord(parent: records, key: cache.key)? {
+        .Some(winner) => {
+            if existingCacheObject(objects: objects, name: winner)? {
+                return flushPackageDirectory(parent: records, name: "records")
+            }
+        },
+        .None => {},
+    }
+    let digest = cacheChildDigest(parent: generation, name: plan.outputName)?
+    if cacheSlotBlocked(parent: records, name: cache.key)? || cacheSlotBlocked(parent: objects, name: digest)? {
+        return toolStderr(contents: "fern: build-cache slot cannot be replaced; keeping the fresh build\n")
+    }
+    let name = cacheStage(store: store, base: ".stage-" + cache.key + "-")?
+    match System.openChildDirectory(parent: store, name: name) {
+        .Ok(stage) => {
+            let published = publishCachePair(stage: stage, records: records, objects: objects,
+                generation: generation, key: cache.key, output: plan.outputName, digest: digest)
+            let cleared = discardCacheStage(store: store, stage: stage, name: name)
+            match published {
+                .Ok(_) => { cleared? },
+                .Err(error) => {
+                    match cleared {
+                        .Ok(_) => {},
+                        .Err(cleanup) => { toolStderr(contents: "fern: " + cleanup.message + "\n")? },
+                    }
+                    return .Err(error)
+                },
+            }
+        },
+        .Err(error) => { return .Err(cacheFs(action: "open build-cache stage", path: name, error: error)) },
+    }
+    flushPackageDirectory(parent: store, name: "build-cache")?
+    flushPackageDirectory(parent: state, name: ".fern")?
+    return flushPackageDirectory(parent: root, name: plan.workingDirectory)
+}

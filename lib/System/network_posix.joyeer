@@ -40,7 +40,7 @@ private func getSocketOptionP(socket: Int32, level: Int32, option: Int32, value:
 
 @platform(macos)
 @c_extern(symbol: "joyeer_intrinsic_darwin_fcntl_int")
-private func controlP(descriptor: Int32, command: Int32, argument: Int32): Int32
+func controlP(descriptor: Int32, command: Int32, argument: Int32): Int32
 
 @platform(macos)
 @c_extern(symbol: "recv", pointer: "buffer")

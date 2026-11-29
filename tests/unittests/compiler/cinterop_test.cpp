@@ -685,6 +685,28 @@ func use(descriptor: Int32): Int32 { return control(descriptor: descriptor, comm
     EXPECT_NE(joyeer::llvmbackend::dump(emitted.diagnostics).find("both a function and a data symbol"), std::string::npos);
 }
 
+TEST_F(CInteropTest, LowersDarwinOpenAtWithPromotedModeVararg) {
+    constexpr auto binding = R"(
+@c_extern(symbol: "joyeer_intrinsic_darwin_openat_mode", pointer: "path")
+func openChild(path: inout [UInt8], descriptor: Int32, flags: Int32, mode: Int32): Int32
+func use(path: inout [UInt8]): Int32 {
+    return openChild(path: &path, descriptor: 7, flags: 2561, mode: 384)
+}
+)";
+    check(binding, false);
+    EXPECT_TRUE(has(joyeer::typing::TypeCheckingDiagnosticId::unauthorizedNativeBinding));
+    check("@c_extern(symbol: \"joyeer_intrinsic_darwin_openat_mode\", pointer: \"path\")\n"
+          "func openChild(path: inout [UInt8], descriptor: Int32, flags: Int32, mode: UInt16): Int32\n");
+    EXPECT_FALSE(checking.succeeded());
+    ASSERT_NO_FATAL_FAILURE(lower(binding));
+    ASSERT_TRUE(joyeer::ir::Verifier().verify(*module).succeeded());
+    const auto emitted = joyeer::llvmbackend::Emitter().emit(*module);
+    ASSERT_TRUE(emitted.succeeded()) << joyeer::llvmbackend::dump(emitted.diagnostics);
+    EXPECT_NE(emitted.text.find("declare i32 @openat(i32, ptr, i32, ...)"), std::string::npos);
+    EXPECT_NE(emitted.text.find("call i32 (i32, ptr, i32, ...) @openat(i32 7, ptr"), std::string::npos);
+    EXPECT_NE(emitted.text.find(", i32 2561, i32 384)"), std::string::npos);
+}
+
 TEST_F(CInteropTest, AllowsManagedTypesInOrdinaryRuntimeUnits) {
     // The same code is fine in a runtime unit that is not a core unit.
     check("func f(text: String): Int { return text.count }\n"

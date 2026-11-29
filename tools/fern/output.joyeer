@@ -1,0 +1,387 @@
+import Foundation
+import System
+
+private let marker: String = ".fern-generation-v1"
+private let markerStage: String = ".fern-generation-staging"
+
+private func outputError(action: String, name: String, error: FileSystemError): ToolError {
+    return ToolError(message: "cannot " + action + " '" + name + "': " + fileSystemMessage(error: error), pos: -1)
+}
+
+@platform(linux)
+private func unavailable(error: FileSystemError): Bool {
+    return match error {
+        .Other(code) => code == 38 || code == 95, // ENOSYS, EOPNOTSUPP
+        _ => false,
+    }
+}
+
+@platform(macos)
+private func unavailable(error: FileSystemError): Bool {
+    return match error { .Other(45) => true, _ => false } // ENOTSUP
+}
+
+@platform(windows)
+private func unavailable(error: FileSystemError): Bool {
+    return match error { .Other(50) => true, _ => false } // ERROR_NOT_SUPPORTED
+}
+
+@platform(linux)
+private func lockContentionCode(): Int { return 11 }
+
+@platform(macos)
+private func lockContentionCode(): Int { return 35 }
+
+@platform(windows)
+private func lockContentionCode(): Int { return 32 }
+
+private func lockOutputRoot(root: inout DirectoryAnchor, directory: String,
+    exclusive: Bool): Result<Void, ToolError> {
+    return match System.lockDirectoryAnchor(parent: &root, exclusive: exclusive) {
+        .Ok(_) => .Ok(()),
+        .Err(error) => {
+            let busy = match error { .Other(code) => code == lockContentionCode(), _ => false }
+            if busy {
+                return .Err(ToolError(message: "cannot lock project output root '" + directory +
+                    "': another fern operation is using its outputs; retry after it exits", pos: -1))
+            }
+            return .Err(outputError(action: "lock project output root", name: directory, error: error))
+        },
+    }
+}
+
+func executeWithOutputLock(plans: borrowing [BuildPlan], options: borrowing CliOptions,
+    directory: String): Result<Int, ToolError> {
+    if plans.count == 0 || !plans[0].native {
+        return executePlans(plans: plans, options: options, root: System.noDirectoryAnchor())
+    }
+    match System.openDirectoryAnchor(path: directory) {
+        .Ok(anchor) => {
+            // An in-place write must not race a generation's initial marker
+            // creation, including when its destination uses an alias.
+            var root = consume anchor
+            lockOutputRoot(root: &root, directory: directory, exclusive: options.binDir.count != 0)?
+            return executePlans(plans: plans, options: options, root: root)
+        },
+        .Err(error) => {
+            if unavailable(error: error) {
+                toolStderr(contents: "fern: anchored output operations are unavailable; leaving an unowned generation\n")?
+                return executePlans(plans: plans, options: options, root: System.noDirectoryAnchor())
+            }
+            return .Err(outputError(action: "open project output root", name: directory, error: error))
+        },
+    }
+}
+
+private func outputDirectory(parent: borrowing DirectoryAnchor, name: String): Result<DirectoryAnchor, ToolError> {
+    match System.createChildDirectory(parent: parent, name: name) {
+        .Ok(_) => {},
+        .Err(.AlreadyExists(_)) => {},
+        .Err(error) => { return .Err(outputError(action: "create directory for output", name: name, error: error)) },
+    }
+    return match System.openChildDirectory(parent: parent, name: name) {
+        .Ok(directory) => .Ok(consume directory),
+        .Err(error) => .Err(outputError(action: "open output directory", name: name, error: error)),
+    }
+}
+
+private func openGenerationDirectory(parent: borrowing DirectoryAnchor,
+    name: String): Result<DirectoryAnchor, ToolError> {
+    return match System.openChildDirectory(parent: parent, name: name) {
+        .Ok(directory) => .Ok(consume directory),
+        .Err(error) => .Err(outputError(action: "open build generation directory", name: name, error: error)),
+    }
+}
+
+func finishArtifact(plan: borrowing BuildPlan, root: borrowing DirectoryAnchor,
+    artifact: borrowing BuildArtifact): Result<Void, ToolError> {
+    if artifact.generation.count == 0 { return .Ok(()) }
+    // A stopped parent may leave its child running. Leave unfinished stages
+    // unowned by clean until the compiler and any direct child have exited.
+    let target = openGenerationDirectory(parent: root, name: "target")?
+    let profile = openGenerationDirectory(parent: target, name: plan.profile)?
+    let module = openGenerationDirectory(parent: profile, name: artifactModuleDirectory(name: plan.moduleName))?
+    let generation = openGenerationDirectory(parent: module, name: artifact.generation)?
+    return match System.publishChildFile(parent: generation, source: markerStage, destination: marker, replace: false) {
+        .Ok(_) => .Ok(()),
+        .Err(.NotPublished(error)) => .Err(outputError(action: "publish build generation ownership", name: artifact.executable, error: error)),
+        .Err(.DurabilityUnconfirmed(error)) => .Err(outputError(action: "confirm build generation ownership durability", name: artifact.executable, error: error)),
+    }
+}
+
+private func allocateAnchoredArtifact(plan: borrowing BuildPlan,
+    root: borrowing DirectoryAnchor, privateGeneration: Bool): Result<BuildArtifact, ToolError> {
+    let target = outputDirectory(parent: root, name: "target")?
+    let profile = outputDirectory(parent: target, name: plan.profile)?
+    let module = outputDirectory(parent: profile, name: artifactModuleDirectory(name: plan.moduleName))?
+    let output = plan.outputName + executableSuffix()
+    var id = 1
+    while id <= 128 {
+        let name = "build-" + decimalString(value: id)
+        let directory = toolJoin(base: plan.artifactParent, path: name)?
+        let claimed = if privateGeneration {
+            System.createPrivateChildDirectory(parent: module, name: name)
+        } else {
+            System.createChildDirectory(parent: module, name: name)
+        }
+        match claimed {
+            .Ok(_) => {
+                let generation = openGenerationDirectory(parent: module, name: name)?
+                match System.writeChildFileNew(parent: generation, name: markerStage, contents: plan.outputName) {
+                    .Ok(_) => {
+                        let executable = toolJoin(base: directory, path: output)?
+                        return .Ok(BuildArtifact(executable: executable, generation: name))
+                    },
+                    .Err(error) => { return .Err(outputError(action: "stage build generation ownership", name: directory, error: error)) },
+                }
+            },
+            .Err(.AlreadyExists(_)) => {},
+            .Err(error) => { return .Err(generationError(plan: plan, directory: directory, error: error)) },
+        }
+        id = id + 1
+    }
+    return .Err(ToolError(message: "module '" + plan.moduleName + "': all 128 fresh build directory claims collided under '" +
+        plan.artifactParent + "'; existing generations were left untouched", pos: -1))
+}
+
+func allocateArtifact(plan: borrowing BuildPlan, root: borrowing DirectoryAnchor,
+    privateGeneration: Bool): Result<BuildArtifact, ToolError> {
+    if System.hasDirectoryAnchor(parent: root) {
+        return allocateAnchoredArtifact(plan: plan, root: root, privateGeneration: privateGeneration)
+    }
+    if privateGeneration {
+        return .Err(ToolError(message: "build cache requires an anchored native build generation", pos: -1))
+    }
+    return .Ok(BuildArtifact(executable: allocateLegacyArtifact(plan: plan)?, generation: ""))
+}
+
+private func optionalOutputDirectory(parent: borrowing DirectoryAnchor,
+    name: String): Result<DirectoryAnchor?, ToolError> {
+    return match System.openChildDirectory(parent: parent, name: name) {
+        .Ok(handle) => .Ok(.Some(consume handle)),
+        .Err(.NotFound(_)) => .Ok(nil),
+        .Err(error) => .Err(outputError(action: "open for clean", name: name, error: error)),
+    }
+}
+
+func checkInPlaceDestination(path: String): Result<Void, ToolError> {
+    // Managed generations transition from staged to published, never
+    // backwards. Inspect in that order so a rename cannot evade both checks.
+    for name in [markerStage, marker] {
+        match fileKind(path: toolJoin(base: path, path: name)?) {
+            .Ok(_) => {
+                return .Err(ToolError(message: "--bin-dir must not name a managed build generation: " + path, pos: -1))
+            },
+            .Err(.NotFound(_)) => {},
+            .Err(error) => { return .Err(outputError(action: "check in-place output ownership", name: path, error: error)) },
+        }
+    }
+    return .Ok(())
+}
+
+@platform(linux)
+private func generationEntryLimit(): Int { return 2 }
+
+@platform(windows, macos)
+private func generationEntryLimit(): Int { return 3 }
+
+@platform(linux)
+private func isGenerationSidecar(name: String, output: String): Bool { return false }
+
+@platform(macos)
+private func isGenerationSidecar(name: String, output: String): Bool { return name == output + ".dSYM" }
+
+@platform(windows)
+private func isGenerationSidecar(name: String, output: String): Bool { return name == output + ".pdb" }
+
+private func checkGenerationFile(parent: borrowing DirectoryAnchor, name: String): Result<Void, ToolError> {
+    return match System.childFileKind(parent: parent, name: name) {
+        .Ok(.File) => .Ok(()),
+        .Ok(_) => .Err(ToolError(message: "nonregular entry '" + name + "' in owned generation", pos: -1)),
+        .Err(error) => .Err(outputError(action: "inspect generation entry", name: name, error: error)),
+    }
+}
+
+private func removeOutputFile(parent: borrowing DirectoryAnchor, name: String): Result<Void, ToolError> {
+    return match System.removeChildFile(parent: parent, name: name) {
+        .Ok(_) => .Ok(()),
+        .Err(.NotFound(_)) => .Ok(()),
+        .Err(error) => .Err(outputError(action: "remove generation entry", name: name, error: error)),
+    }
+}
+
+private func removeOutputDirectory(parent: borrowing DirectoryAnchor, name: String): Result<Void, ToolError> {
+    return match System.removeChildDirectory(parent: parent, name: name) {
+        .Ok(_) => .Ok(()),
+        .Err(error) => .Err(outputError(action: "remove owned output directory", name: name, error: error)),
+    }
+}
+
+@platform(macos)
+private func walkDebugBundle(directory: borrowing DirectoryAnchor, level: String,
+    output: String, remove: Bool): Result<Void, ToolError> {
+    let entries = match System.listChildEntries(parent: directory, maximum: 2) {
+        .Ok(names) => names,
+        .Err(error) => { return .Err(outputError(action: "inspect owned dSYM", name: output + ".dSYM/" + level, error: error)) },
+    }
+    for entry in entries {
+        let isFile = (level == "Contents" && entry == "Info.plist") ||
+            (level == "DWARF" && entry == output) || (level == "aarch64" && entry == output + ".yml")
+        let isDirectory = (level == "" && entry == "Contents") ||
+            (level == "Contents" && entry == "Resources") ||
+            (level == "Resources" && (entry == "DWARF" || entry == "Relocations")) ||
+            (level == "Relocations" && entry == "aarch64")
+        if isFile {
+            checkGenerationFile(parent: directory, name: entry)?
+            if remove { removeOutputFile(parent: directory, name: entry)? }
+        } else if isDirectory {
+            let child = openGenerationDirectory(parent: directory, name: entry)?
+            walkDebugBundle(directory: child, level: entry, output: output, remove: remove)?
+            if remove { removeOutputDirectory(parent: directory, name: entry)? }
+        } else {
+            return .Err(ToolError(message: "unexpected entry '" + entry + "' in owned dSYM for '" + output + "'", pos: -1))
+        }
+    }
+    return .Ok(())
+}
+
+@platform(macos)
+func handleGenerationSidecar(generation: borrowing DirectoryAnchor, output: String,
+    remove: Bool): Result<Void, ToolError> {
+    let name = output + ".dSYM"
+    match optionalOutputDirectory(parent: generation, name: name)? {
+        .None => {},
+        .Some(bundle) => {
+            walkDebugBundle(directory: bundle, level: "", output: output, remove: remove)?
+            if remove { removeOutputDirectory(parent: generation, name: name)? }
+        },
+    }
+    return .Ok(())
+}
+
+@platform(linux)
+func handleGenerationSidecar(generation: borrowing DirectoryAnchor, output: String,
+    remove: Bool): Result<Void, ToolError> { return .Ok(()) }
+
+@platform(windows)
+func handleGenerationSidecar(generation: borrowing DirectoryAnchor, output: String,
+    remove: Bool): Result<Void, ToolError> {
+    let name = output + ".pdb"
+    if remove { return removeOutputFile(parent: generation, name: name) }
+    return checkGenerationFile(parent: generation, name: name)
+}
+
+private func generationOutput(generation: borrowing DirectoryAnchor, name: String): Result<String, ToolError> {
+    let output = match System.readChildFilePrefix(parent: generation, name: marker, maximumBytes: 256) {
+        .Ok(contents) => contents,
+        .Err(.NotFound(_)) => { return .Ok("") },
+        .Err(error) => { return .Err(outputError(action: "read build generation ownership", name: name, error: error)) },
+    }
+    if !validPortableName(name: output) || output == marker {
+        return .Err(ToolError(message: "invalid build generation ownership in '" + name + "'", pos: -1))
+    }
+    let entries = match System.listChildEntries(parent: generation, maximum: generationEntryLimit()) {
+        .Ok(names) => names,
+        .Err(error) => { return .Err(outputError(action: "inspect owned generation", name: name, error: error)) },
+    }
+    for entry in entries {
+        if entry == marker || entry == output + executableSuffix() {
+            checkGenerationFile(parent: generation, name: entry)?
+        } else if isGenerationSidecar(name: entry, output: output) {
+            handleGenerationSidecar(generation: generation, output: output, remove: false)?
+        } else {
+            return .Err(ToolError(message: "unexpected entry '" + entry + "' in owned generation '" + name + "'", pos: -1))
+        }
+    }
+    return .Ok(output)
+}
+
+private func removeCleaningGeneration(parent: borrowing DirectoryAnchor, generation: borrowing DirectoryAnchor,
+    name: String, output: String): Result<Void, ToolError> {
+    if output.count == 0 {
+        let remaining = match System.listChildEntries(parent: generation, maximum: 2) {
+            .Ok(entries) => entries,
+            .Err(error) => { return .Err(outputError(action: "inspect retired generation", name: name, error: error)) },
+        }
+        if remaining.count != 0 {
+            return .Err(ToolError(message: "unrecognized retired build generation '" + name + "'", pos: -1))
+        }
+    } else {
+        handleGenerationSidecar(generation: generation, output: output, remove: true)?
+        for entry in [output + executableSuffix(), marker] {
+            removeOutputFile(parent: generation, name: entry)?
+        }
+    }
+    return removeOutputDirectory(parent: parent, name: name)
+}
+
+private func cleanModule(module: borrowing DirectoryAnchor): Result<Void, ToolError> {
+    var id = 1
+    while id <= 128 {
+        let name = "build-" + decimalString(value: id)
+        let retired = ".fern-clean-" + name
+        match optionalOutputDirectory(parent: module, name: retired)? {
+            .None => {},
+            .Some(generation) => {
+                let output = generationOutput(generation: generation, name: retired)?
+                removeCleaningGeneration(parent: module, generation: generation, name: retired, output: output)?
+            },
+        }
+        match optionalOutputDirectory(parent: module, name: name)? {
+            .None => {},
+            .Some(generation) => {
+                let output = generationOutput(generation: generation, name: name)?
+                if output.count != 0 {
+                    match System.moveChildDirectoryNew(parent: module, source: name, destination: retired) {
+                        .Ok(_) => {},
+                        .Err(error) => { return .Err(outputError(action: "retire build generation", name: name, error: error)) },
+                    }
+                    removeCleaningGeneration(parent: module, generation: generation, name: retired, output: output)?
+                }
+            },
+        }
+        id = id + 1
+    }
+    return .Ok(())
+}
+
+private func cleanProfile(target: borrowing DirectoryAnchor, profile: String,
+    project: borrowing Project, selected: borrowing [Int]): Result<Void, ToolError> {
+    match optionalOutputDirectory(parent: target, name: profile)? {
+        .None => {},
+        .Some(directory) => {
+            for index in selected {
+                let name = artifactModuleDirectory(name: project.modules[index].spec.name)
+                match optionalOutputDirectory(parent: directory, name: name)? {
+                    .None => {},
+                    .Some(module) => { cleanModule(module: module)? },
+                }
+            }
+        },
+    }
+    return .Ok(())
+}
+
+func cleanProject(project: borrowing Project, options: borrowing CliOptions,
+    selected: borrowing [Int]): Result<Int, ToolError> {
+    if selected.count == 0 { return .Ok(0) }
+    match System.openDirectoryAnchor(path: project.directory) {
+        .Ok(anchor) => {
+            var root = consume anchor
+            lockOutputRoot(root: &root, directory: project.directory, exclusive: true)?
+            match optionalOutputDirectory(parent: root, name: "target")? {
+                .None => {},
+                .Some(target) => {
+                    if !options.release {
+                        cleanProfile(target: target, profile: "debug", project: project, selected: selected)?
+                    }
+                    cleanProfile(target: target, profile: "release", project: project, selected: selected)?
+                },
+            }
+            return .Ok(0)
+        },
+        .Err(error) => {
+            return .Err(outputError(action: "open project output root", name: project.directory, error: error))
+        },
+    }
+}

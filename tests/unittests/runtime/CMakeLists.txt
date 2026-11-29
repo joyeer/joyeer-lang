@@ -418,11 +418,12 @@ if(APPLE)
         __error _exit atexit bzero dyld_stub_binder isatty memcmp memcpy memmove memset mmap munmap
         os_unfair_lock_lock os_unfair_lock_trylock os_unfair_lock_unlock pthread_sigmask sleep)
     set(joyeer_macos_system_imports
-        _NSGetEnviron accept access bind clock_gettime close closedir connect fcntl filesec_free fstat
-        filesec_init filesec_set_property getcwd getpid getsockname getsockopt kevent64 kqueue listen lstat
-        mkdir opendir openx_np poll posix_spawn posix_spawn_file_actions_addchdir_np
-        posix_spawn_file_actions_destroy posix_spawn_file_actions_init proc_pidpath read readdir_r readlink recv rename rmdir
-        send setsockopt socket unlink waitpid write)
+        _NSGetEnviron accept access bind clock_gettime close closedir connect fchmod fcntl fdopendir
+        filesec_free filesec_init filesec_set_property flock fstat fstatat fstatfs getcwd getpid getsockname getsockopt
+        kevent64 kqueue listen lstat mkdir mkdirat openat opendir openx_np poll posix_spawn
+        posix_spawn_file_actions_addchdir_np posix_spawn_file_actions_destroy posix_spawn_file_actions_init
+        proc_pidpath read readdir_r readlink realpath recv rename renameatx_np rmdir send setsockopt socket unlink unlinkat
+        waitpid write)
     foreach(fixture IN ITEMS filesystem process read_file stdin_lines)
         set(required_imports write)
         if(fixture STREQUAL "filesystem" OR fixture STREQUAL "read_file")

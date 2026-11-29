@@ -86,7 +86,7 @@ private func fileInformationW(handle: Int, information: inout [UInt8]): Int32
 
 @platform(windows)
 @c_extern(symbol: "GetFileInformationByHandleEx", pointer: "information")
-private func fileIdentityW(handle: Int, kind: Int32, information: inout [UInt8], count: UInt32): Int32
+func fileIdentityW(handle: Int, kind: Int32, information: inout [UInt8], count: UInt32): Int32
 
 @platform(windows)
 func invalidInputCode(): Int { return 87 }

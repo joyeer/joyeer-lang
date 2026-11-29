@@ -1,0 +1,396 @@
+import Foundation
+import System
+
+struct CachedPackage {
+    let directory: String
+    let spec: ModuleSpec
+    let contents: String
+}
+
+struct PackageManifest {
+    let spec: ModuleSpec
+    let contents: String
+    let paths: [String]
+}
+
+func packageDigest(bytes: String): Result<String, ToolError> {
+    let data = bytes.utf8()
+    return match sha256(bytes: data) {
+        .Some(value) => .Ok(value),
+        .None => .Err(packageError(message: "cannot hash bounded package bytes")),
+    }
+}
+
+func packageTreeManifest(bytes: String, files: borrowing [PackageFile]): Result<PackageManifest, ToolError> {
+    var found = ""
+    var paths: [String] = []
+    for file in files {
+        if file.path == "project.toml" {
+            if file.length == 0 || file.length > 65536 {
+                return .Err(packageError(message: "remote project.toml must contain 1..65536 bytes"))
+            }
+            found = substring(text: bytes, start: file.offset, end: file.offset + file.length)
+        }
+        &paths.append(element: file.path)
+    }
+    if found.count == 0 { return .Err(packageError(message: "remote package is missing project.toml")) }
+    return .Ok(PackageManifest(spec: parseManifest(contents: found)?, contents: found, paths: paths))
+}
+
+func packageFs(action: String, name: String, error: FileSystemError): ToolError {
+    return packageError(message: "cannot " + action + " '" + name + "': " + fileSystemMessage(error: error))
+}
+
+func packageRoot(directory: String): Result<DirectoryAnchor, ToolError> {
+    return match System.openDirectoryAnchor(path: directory) {
+        .Ok(handle) => .Ok(consume handle),
+        .Err(error) => .Err(packageFs(action: "open package workspace", name: directory, error: error)),
+    }
+}
+
+func ensurePackageDirectory(parent: borrowing DirectoryAnchor, name: String): Result<DirectoryAnchor, ToolError> {
+    match System.createPrivateChildDirectory(parent: parent, name: name) {
+        .Ok(_) => {},
+        .Err(.AlreadyExists(_)) => {},
+        .Err(error) => { return .Err(packageFs(action: "claim package directory", name: name, error: error)) },
+    }
+    return match System.openChildDirectory(parent: parent, name: name) {
+        .Ok(handle) => .Ok(consume handle),
+        .Err(error) => .Err(packageFs(action: "open package directory", name: name, error: error)),
+    }
+}
+
+func readWorkspaceLock(root: borrowing DirectoryAnchor, required: Bool): Result<PackageLock?, ToolError> {
+    return match System.readChildFilePrefix(parent: root, name: "fern.lock", maximumBytes: maximumLockBytes + 1) {
+        .Ok(text) => .Ok(.Some(parsePackageLock(text: text)?)),
+        .Err(.NotFound(_)) => {
+            if required { return .Err(packageError(message: "remote dependencies require a matching fern.lock")) }
+            return .Ok(nil)
+        },
+        .Err(error) => .Err(packageFs(action: "read workspace lock", name: "fern.lock", error: error)),
+    }
+}
+
+@platform(posix)
+func absolutePackageWorkspace(directory: String): Result<String, ToolError> {
+    return match System.currentDirectory() {
+        .Ok(cwd) => toolJoin(base: cwd, path: directory),
+        .Err(error) => {
+            return .Err(packageError(message: "cannot resolve package workspace: " + hostQueryMessage(error: error)))
+        },
+    }
+}
+
+@platform(windows)
+func absolutePackageWorkspace(directory: String): Result<String, ToolError> {
+    return match System.normalizedAbsolutePath(path: directory) {
+        .Ok(value) => .Ok(value),
+        .Err(error) => .Err(packageFs(action: "resolve package workspace", name: directory, error: error)),
+    }
+}
+
+func acquirePackageRoot(directory: String, exclusive: Bool): Result<DirectoryAnchor, ToolError> {
+    var root = packageRoot(directory: directory)?
+    return match System.lockDirectoryAnchor(parent: &root, exclusive: exclusive) {
+        .Ok(_) => .Ok(consume root),
+        .Err(error) => .Err(packageFs(action: "lock package workspace; retry if another operation is active",
+            name: directory, error: error)),
+    }
+}
+
+func writeWorkspaceLock(root: borrowing DirectoryAnchor, text: String): Result<Void, ToolError> {
+    if text.count > maximumLockBytes { return .Err(packageError(message: "fern.lock exceeds 1 MiB")) }
+    parsePackageLock(text: text)?
+    match System.readChildFilePrefix(parent: root, name: "fern.lock", maximumBytes: maximumLockBytes + 1) {
+        .Ok(previous) => {
+            if previous == text { return flushPackageDirectory(parent: root, name: "fern.lock") }
+        },
+        .Err(.NotFound(_)) => {},
+        .Err(error) => { return .Err(packageFs(action: "read old workspace lock", name: "fern.lock", error: error)) },
+    }
+    let clock = match System.monotonicMilliseconds() {
+        .Ok(value) => decimalString(value: value),
+        .Err(error) => { return .Err(packageError(message: "cannot obtain lock staging nonce: " + hostQueryMessage(error: error))) },
+    }
+    var attempt = 1
+    while attempt <= 128 {
+        let stage = ".fern-lock-" + clock + "-" + decimalString(value: attempt)
+        match System.writeChildFileNew(parent: root, name: stage, contents: text) {
+            .Err(.AlreadyExists(_)) => {},
+            .Err(error) => { return .Err(packageFs(action: "stage fern.lock", name: stage, error: error)) },
+            .Ok(_) => {
+                if !publishPackageEntry(parent: root, source: stage, destination: "fern.lock", replace: true)? {
+                    return .Err(packageError(message: "cannot replace fern.lock"))
+                }
+                return .Ok(())
+            },
+        }
+        attempt = attempt + 1
+    }
+    return .Err(packageError(message: "all 128 private lock stages collided"))
+}
+
+func clearWorkspaceLock(root: borrowing DirectoryAnchor): Result<Void, ToolError> {
+    match readWorkspaceLock(root: root, required: false)? {
+        .None => { return flushPackageDirectory(parent: root, name: "fern.lock") },
+        .Some(_) => {},
+    }
+    return match System.removeChildFile(parent: root, name: "fern.lock") {
+        .Ok(_) => flushPackageDirectory(parent: root, name: "fern.lock"),
+        .Err(error) => .Err(packageFs(action: "remove obsolete workspace lock", name: "fern.lock", error: error)),
+    }
+}
+
+private func cacheMiss(pin: borrowing LockedPackage, offline: Bool, frozen: Bool): ToolError {
+    if offline { return packageError(message: "offline package cache miss for '" + pin.name + "'") }
+    let mode = if frozen { "frozen " } else { "" }
+    return packageError(message: mode + "package cache miss for '" + pin.name + "'")
+}
+
+private func cachedPackageBytes(root: borrowing DirectoryAnchor, pin: borrowing LockedPackage): Result<String?, ToolError> {
+    match System.openChildDirectory(parent: root, name: ".fern") {
+        .Ok(state) => {
+            match System.openChildDirectory(parent: state, name: "packages") {
+                .Ok(store) => {
+                    let name = pin.digest + packageFileSuffix(kind: pin.kind)
+                    return match System.readChildFilePrefix(parent: store, name: name, maximumBytes: packageFileLimit(kind: pin.kind) + 1) {
+                        .Ok(bytes) => .Ok(.Some(bytes)),
+                        .Err(.NotFound(_)) => .Ok(nil),
+                        .Err(error) => .Err(packageFs(action: "read immutable package", name: name, error: error)),
+                    }
+                },
+                .Err(.NotFound(_)) => { return .Ok(nil) },
+                .Err(error) => { return .Err(packageFs(action: "open package cache", name: "packages", error: error)) },
+            }
+        },
+        .Err(.NotFound(_)) => { return .Ok(nil) },
+        .Err(error) => { return .Err(packageFs(action: "open package state", name: ".fern", error: error)) },
+    }
+}
+
+private func verifiedPackageBytes(root: borrowing DirectoryAnchor, pin: borrowing LockedPackage,
+    directory: String, offline: Bool, frozen: Bool): Result<String, ToolError> {
+    var bytes = ""
+    match cachedPackageBytes(root: root, pin: pin)? {
+        .Some(value) => { bytes = value },
+        .None => {
+            if offline { return .Err(cacheMiss(pin: pin, offline: offline, frozen: frozen)) }
+            fetchPackage(root: root, directory: directory,
+                request: FetchRequest(kind: pin.kind, identity: pin.identity, digest: pin.digest, name: pin.name))?
+            match cachedPackageBytes(root: root, pin: pin)? {
+                .Some(value) => { bytes = value },
+                .None => { return .Err(cacheMiss(pin: pin, offline: offline, frozen: frozen)) },
+            }
+        },
+    }
+    if bytes.count > packageFileLimit(kind: pin.kind) {
+        return .Err(packageError(message: "cached package exceeds its byte limit: '" + pin.name + "'"))
+    }
+    let digest = packageDigest(bytes: bytes)?
+    if digest != pin.digest {
+        return .Err(packageError(message: "package digest mismatch for '" + pin.name + "'"))
+    }
+    verifyRecordedPackageIdentity(root: root, pin: pin)?
+    return .Ok(bytes)
+}
+
+private func packagePayloadFile(parent: borrowing DirectoryAnchor, names: borrowing [String], index: Int,
+    bytes: String, file: borrowing PackageFile): Result<Void, ToolError> {
+    let name = names[index]
+    if index + 1 != names.count {
+        let next = ensurePackageDirectory(parent: parent, name: name)?
+        packagePayloadFile(parent: next, names: names, index: index + 1, bytes: bytes, file: file)?
+        return flushPackageDirectory(parent: next, name: name)
+    }
+    return match System.writeChildFileRangeNew(parent: parent, name: name,
+        contents: bytes, start: file.offset, length: file.length) {
+        .Ok(_) => {
+            match System.sealChildFile(parent: parent, name: name) {
+                .Ok(_) => {},
+                .Err(error) => { return .Err(packageFs(action: "seal verified package source", name: file.path, error: error)) },
+            }
+            return .Ok(())
+        },
+        .Err(error) => .Err(packageFs(action: "write verified package source", name: file.path, error: error)),
+    }
+}
+
+func flushPackageDirectory(parent: borrowing DirectoryAnchor, name: String): Result<Void, ToolError> {
+    return match System.syncDirectoryAnchor(parent: parent) {
+        .Ok(_) => .Ok(()),
+        .Err(error) => .Err(packageFs(action: "confirm package directory durability", name: name, error: error)),
+    }
+}
+
+private func packageSourceChild(parent: borrowing DirectoryAnchor, file: String, names: borrowing [String],
+    index: Int, bytes: String, source: borrowing PackageFile): Result<Void, ToolError> {
+    let name = names[index]
+    if index + 1 < names.count {
+        return match System.openChildDirectory(parent: parent, name: name) {
+            .Ok(child) => packageSourceChild(parent: child, file: file, names: names, index: index + 1,
+                bytes: bytes, source: source),
+            .Err(error) => .Err(packageFs(action: "verify extracted package source directory", name: file, error: error)),
+        }
+    }
+    let contents = match System.readChildFilePrefix(parent: parent, name: name, maximumBytes: source.length + 1) {
+        .Ok(text) => text,
+        .Err(error) => { return .Err(packageFs(action: "verify extracted package source", name: file, error: error)) },
+    }
+    if contents.count != source.length {
+        return .Err(packageError(message: "extracted package source length mismatch: " + file))
+    }
+    var offset = 0
+    while offset < contents.count {
+        if contents[offset] != bytes[source.offset + offset] {
+            return .Err(packageError(message: "extracted package source digest mismatch: " + file))
+        }
+        offset = offset + 1
+    }
+    return .Ok(())
+}
+
+private func verifyMaterialization(parent: borrowing DirectoryAnchor, bytes: String,
+    files: borrowing [PackageFile], spec: borrowing ModuleSpec): Result<Void, ToolError> {
+    for file in files {
+        if packageIncludesPath(paths: spec.sources, path: file.path) {
+            let names = packageFields(text: file.path, separator: b'/', maximum: 32)
+            packageSourceChild(parent: parent, file: file.path, names: names, index: 0, bytes: bytes, source: file)?
+        }
+    }
+    return .Ok(())
+}
+
+@platform(linux)
+private func directoryNotEmptyCode(): Int { return 39 }
+
+@platform(macos)
+private func directoryNotEmptyCode(): Int { return 66 }
+
+@platform(windows)
+private func directoryNotEmptyCode(): Int { return 145 }
+
+private func removeStagedSource(parent: borrowing DirectoryAnchor, names: borrowing [String], index: Int): Result<Void, ToolError> {
+    let name = names[index]
+    if index + 1 == names.count {
+        return match removeSealedPackageFile(parent: parent, name: name) {
+            .Ok(_) => .Ok(()),
+            .Err(error) => .Err(packageFs(action: "remove losing staged source", name: name, error: error)),
+        }
+    }
+    match System.openChildDirectory(parent: parent, name: name) {
+        .Ok(child) => { removeStagedSource(parent: child, names: names, index: index + 1)? },
+        .Err(error) => { return .Err(packageFs(action: "open losing staged source directory", name: name, error: error)) },
+    }
+    return match System.removeChildDirectory(parent: parent, name: name) {
+        .Ok(_) => .Ok(()),
+        .Err(error) => {
+            // ENOTEMPTY: another declared source still uses it.
+            if match error { .Other(code) => code == directoryNotEmptyCode(), _ => false } { return .Ok(()) }
+            return .Err(packageFs(action: "remove losing staged source directory", name: name, error: error))
+        },
+    }
+}
+
+private func packageMaterialization(store: borrowing DirectoryAnchor, base: String, pin: borrowing LockedPackage,
+    bytes: String, files: borrowing [PackageFile], manifest: String,
+    spec: borrowing ModuleSpec): Result<CachedPackage, ToolError> {
+    let finalPath = toolJoin(base: base, path: pin.digest)?
+    match System.openChildDirectory(parent: store, name: pin.digest) {
+        .Ok(existing) => {
+            verifyMaterialization(parent: existing, bytes: bytes, files: files, spec: spec)?
+            return .Ok(CachedPackage(directory: finalPath, spec: spec, contents: manifest))
+        },
+        .Err(.NotFound(_)) => {},
+        .Err(error) => { return .Err(packageFs(action: "open extracted package", name: pin.digest, error: error)) },
+    }
+    let clock = match System.monotonicMilliseconds() {
+        .Ok(value) => decimalString(value: value),
+        .Err(error) => {
+            return .Err(packageError(message: "cannot obtain package staging nonce: " + hostQueryMessage(error: error)))
+        },
+    }
+    var attempt = 1
+    while attempt <= 128 {
+        let name = pin.digest + "-" + clock + "-" + decimalString(value: attempt)
+        match System.createPrivateChildDirectory(parent: store, name: name) {
+            .Ok(_) => {
+                match System.openChildDirectory(parent: store, name: name) {
+                    .Ok(destination) => {
+                        for file in files {
+                            if packageIncludesPath(paths: spec.sources, path: file.path) {
+                                let components = packageFields(text: file.path, separator: b'/', maximum: 32)
+                                packagePayloadFile(parent: destination, names: components, index: 0, bytes: bytes, file: file)?
+                            }
+                        }
+                        flushPackageDirectory(parent: destination, name: name)?
+                        match System.moveChildDirectoryNew(parent: store, source: name, destination: pin.digest) {
+                            .Ok(_) => { flushPackageDirectory(parent: store, name: base)? },
+                            .Err(.AlreadyExists(_)) => {
+                                match System.openChildDirectory(parent: store, name: pin.digest) {
+                                    .Ok(winner) => { verifyMaterialization(parent: winner, bytes: bytes, files: files, spec: spec)? },
+                                    .Err(error) => {
+                                        return .Err(packageFs(action: "open concurrent extracted package", name: pin.digest, error: error))
+                                    },
+                                }
+                                for path in spec.sources {
+                                    let names = packageFields(text: path, separator: b'/', maximum: 32)
+                                    removeStagedSource(parent: destination, names: names, index: 0)?
+                                }
+                                match System.removeChildDirectory(parent: store, name: name) {
+                                    .Ok(_) => {},
+                                    .Err(error) => { return .Err(packageFs(action: "remove losing package staging", name: name, error: error)) },
+                                }
+                            },
+                            .Err(error) => { return .Err(packageFs(action: "publish extracted package", name: pin.digest, error: error)) },
+                        }
+                        return .Ok(CachedPackage(directory: finalPath, spec: spec, contents: manifest))
+                    },
+                    .Err(error) => { return .Err(packageFs(action: "open private package staging", name: name, error: error)) },
+                }
+            },
+            .Err(.AlreadyExists(_)) => {},
+            .Err(error) => { return .Err(packageFs(action: "create package staging", name: name, error: error)) },
+        }
+        attempt = attempt + 1
+    }
+    return .Err(packageError(message: "all 128 private package staging names collided"))
+}
+
+private func packageIncludesPath(paths: borrowing [String], path: String): Bool {
+    for candidate in paths {
+        if candidate == path { return true }
+    }
+    return false
+}
+
+func checkedPackageSources(parsed: borrowing PackageManifest, name: String): Result<ModuleSpec, ToolError> {
+    let spec = parsed.spec
+    if name.count != 0 && spec.name != name {
+        return .Err(packageError(message: "locked module '" + name +
+            "' declares a different module name '" + spec.name + "'"))
+    }
+    if spec.kind != "source" || spec.nativeBindings || spec.nativeLibraries.count != 0 ||
+        spec.pathDependencies.count != 0 || spec.nativeNames.count != 0 || spec.nativeSearchPaths.count != 0 {
+        return .Err(packageError(message: "remote package must contain a source-only module with no native or path dependencies"))
+    }
+    for name in spec.sources {
+        if !portablePackagePath(path: name) || name == "project.toml" ||
+            !packageIncludesPath(paths: parsed.paths, path: name) {
+            return .Err(packageError(message: "remote manifest source is not an ordinary file of the package: " + name))
+        }
+    }
+    return .Ok(spec)
+}
+
+func materializeLockedPackage(root: borrowing DirectoryAnchor, directory: String, pin: borrowing LockedPackage,
+    offline: Bool, frozen: Bool): Result<CachedPackage, ToolError> {
+    let bytes = verifiedPackageBytes(root: root, pin: pin, directory: directory, offline: offline, frozen: frozen)?
+    let payload = decodePackagePayload(kind: pin.kind, bytes: bytes)?
+    let parsed = packageTreeManifest(bytes: payload.bytes, files: payload.files)?
+    let selected = checkedPackageSources(parsed: parsed, name: pin.name)?
+    let state = ensurePackageDirectory(parent: root, name: ".fern")?
+    let stage = ensurePackageDirectory(parent: state, name: "sources")?
+    let base = toolJoin(base: toolJoin(base: directory, path: ".fern")?, path: "sources")?
+    return packageMaterialization(store: stage, base: base, pin: pin, bytes: payload.bytes,
+        files: payload.files, manifest: parsed.contents, spec: selected)
+}

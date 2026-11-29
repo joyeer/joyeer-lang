@@ -40,7 +40,7 @@ func nativeReadLink(path: [UInt8], buffer: inout [UInt8]): Int {
 
 // The kernel's O_DIRECTORY differs between architectures.
 @platform(linux)
-private func directoryFlag(): Int {
+func directoryFlag(): Int {
     if onArm() { return 16384 }
     return 65536
 }
@@ -176,9 +176,6 @@ private func modeKind(mode: Int): Int {
     return 3
 }
 
-// Kind tags: 0 file, 1 directory, 2 symlink, 3 other. The leaf is never followed.
-// statx(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW, STATX_TYPE, buffer); stx_mode sits at
-// offset 28 of struct statx.
 @platform(linux)
 func nativeKind(path: [UInt8]): Int {
     var bytes = path
@@ -186,6 +183,16 @@ func nativeKind(path: [UInt8]): Int {
     let outcome = linuxCall(x86: 332, arm: 291, first: currentDirectory,
         second: addressOfBytes(bytes: &bytes), third: 256, fourth: 1,
         fifth: addressOfBytes(bytes: &buffer), sixth: 0)
+    if kernelFailed(outcome: outcome) { return outcome }
+    return modeKind(mode: halfWord(bytes: buffer, offset: 28))
+}
+
+@platform(linux)
+func linuxHandleKind(handle: Int): Int {
+    var empty: [UInt8] = [0]
+    var buffer = zeroBuffer(count: statxBufferSize)
+    let outcome = linuxCall(x86: 332, arm: 291, first: handle, second: addressOfBytes(bytes: &empty),
+        third: 4096, fourth: 1, fifth: addressOfBytes(bytes: &buffer), sixth: 0)
     if kernelFailed(outcome: outcome) { return outcome }
     return modeKind(mode: halfWord(bytes: buffer, offset: 28))
 }
@@ -219,8 +226,13 @@ func nativeDirectoryNext(directory: inout DirectoryReader): Result<String?, Int>
 func nativeOpenDirectory(path: String, bytes: [UInt8]): Result<DirectoryReader, FileSystemError> {
     let handle = openPath(path: bytes, flags: directoryFlag() + closeOnExec, mode: 0)
     if handle < 0 { return .Err(classifyError(code: 0 - handle)) }
-    return .Ok(DirectoryReader(handle: handle, state: 0, buffer: zeroBuffer(count: entriesBufferSize),
-        cursor: 0, limit: 0))
+    return .Ok(linuxDirectoryReader(handle: handle))
+}
+
+@platform(linux)
+func linuxDirectoryReader(handle: Int): DirectoryReader {
+    return DirectoryReader(handle: handle, state: 0, buffer: zeroBuffer(count: entriesBufferSize),
+        cursor: 0, limit: 0)
 }
 
 @platform(linux)

@@ -5,8 +5,10 @@ Run these commands from the repository root. For language usage, see the
 
 ## Source-build prerequisites
 
-Install CMake 3.20+, Ninja, Git, a C++20 host compiler, and an **LLVM 22.1.8
-development SDK** matching the native architecture.
+Make CMake 3.20+, Ninja, Git, a C++20 host compiler, and an **LLVM 22.1.8
+development SDK** available on the build host. You can set them up yourself
+or explicitly ask an agent to [provision them](#dependency-policy) on the
+machine or VM where the build will run.
 
 | Platform | Additional requirements |
 |---|---|
@@ -30,11 +32,24 @@ See [troubleshooting](#troubleshooting) for SDK compatibility and discovery.
 
 ### Dependency policy
 
-Toolchains are developer-managed: CMake does not install compilers, platform
-SDKs, or LLVM. It acquires pinned project dependencies as needed:
-LibXml2 2.14.5 on Windows, GoogleTest 1.15.2 for unit tests, and miniz 3.1.0
-for the optional [Compression](impl/compression.md) module. First-time
-dependency population requires network access.
+Toolchain provisioning is separate from building. Configure, build, and
+validation commands use the existing toolchain; they do not install or
+upgrade host tools. A request to build or test does not authorize
+installation.
+
+On explicit request, an agent may provision the prerequisites on the
+developer-approved machine or VM if it has access and permission. It should
+reuse compatible installations, use official installers or trusted package
+sources, and verify versions, architecture, and development SDK contents
+from the shell that will run the build. Stop for any required approval
+that the agent cannot grant, such as an interactive elevation or license
+prompt. Do not silently substitute a different SDK version or a tool-only
+distribution.
+
+CMake may acquire pinned project dependencies as needed: LibXml2 2.14.5
+on Windows, GoogleTest 1.15.2 for unit tests, and miniz 3.1.0 for the
+optional [Compression](impl/compression.md) module. First-time dependency
+population requires network access.
 
 Python is not required for source builds or compiled programs. The optional
 installer and full-platform validator below require Python 3.9+.
@@ -200,6 +215,12 @@ fern workflows) and `InstalledCompilerNativeHello`. See the
 [macOS ARM64 relocation results](impl/fern.md#macos-arm64-toolchain-validation).
 These layout gates do not establish standalone distributable packaging.
 
+The earlier x86-64 runs at `5d75dad` report complete-suite totals. That
+[revision registered `Fern.HostFailures` and `Fern.Installed`](https://github.com/joyeer/joyeer-lang/blob/5d75dadece5e904aec2b2338117d59156487d3b4/tests/fern/CMakeLists.txt#L102-L104)
+on both platforms, but the available records have no per-case logs.
+`DebugInstallerRelocatesStandardLibrary` was added later at `9dd339d` and
+is not covered by those runs.
+
 ## Local Debug installation
 
 After building a native Debug preset:
@@ -257,7 +278,8 @@ not the SDK or test tools; it refuses test-hook and sanitizer builds.
 
 - `JoyeerRuntime` installs the compiler and backend at the prefix, the static
   runtime archive under `<prefix>/lib/`, and the Joyeer license.
-- `PRODUCT` and `Moss` install fern and moss respectively when enabled.
+- `PRODUCT` installs fern and its `fern-package-transport` companion.
+  `Moss` installs moss when enabled.
 - `StandardLibrary` installs standard modules, including Compression when enabled.
 - `NativeDevelopment` provides optional C adapter headers and must be selected
   explicitly.
@@ -270,12 +292,36 @@ Collect the exact notice files from the build's SDKs and dependencies in
 `--notice-dir`: `LLVM.txt`, `LLD.txt`, `Platform.txt`, plus `LibXml2.txt`
 on Windows or `Clang.txt` on Linux. `Platform.txt` records the SDK and
 support-library audit; add any other required notices as separate `.txt`
-files. The script copies them verbatim and writes a sorted relative-path
-inventory with each file's size and SHA-256. It does not infer a license
+files. The script copies them verbatim and rejects both missing and unexpected
+files before writing the sorted relative-path inventory with each file's size
+and SHA-256. It does not infer a license
 from a binary, supply missing legal text, or certify redistribution.
 Compression already carries the miniz notice in its module package.
 An interrupted or failed stage is not a publishable package; use a new
 destination on retry.
+
+On macOS, add `--macos-dylibs <reviewed-dylibs.json>` if the build uses shared
+non-system libraries. The JSON array must contain one object per required
+library, for example:
+
+```json
+[
+  {
+    "path": "/absolute/path/to/libExample.dylib",
+    "sha256": "<64 lowercase hex digits of the original library>",
+    "notice": "Example.txt"
+  }
+]
+```
+
+Give the transitive closure, not just the libraries linked directly by the
+backend. The script checks the hashes and matching notice filenames, rejects
+missing, ambiguous, or unused libraries, and copies only the reviewed ARM64
+dylibs to `lib/`. It removes the original Mach-O runpaths, rewrites non-system
+references to `@loader_path`, and ad-hoc signs modified images. It uses the
+installed platform tools (`lipo`, `otool`, `install_name_tool`, and `codesign`);
+no SDK tools are staged. This does not sign a package for distribution or
+remove the compatible platform SDK prerequisite for native compilation.
 
 `Fern.Installed` verifies separate components, the combined inventory
 (including Moss and Compression when enabled), and relocation to a path
@@ -290,12 +336,71 @@ backend still needed the SDK's shared `libLLVM.so.22.1`, zlib, and zstd
 in addition to the system runtime; this is relocation evidence on the
 build host, not a standalone distribution.
 
-**Shared SDK limitation:** the backend follows the SDK's LLVM linkage on
-Linux and macOS. With a shared SDK (such as LLVM's Ubuntu packages or
-Homebrew), the install does not bundle or relocate the backend's shared
-dependencies. Even for a local Debug install, the matching libraries must be
-on the system loader's search path (`LLVM_HOME` only selects the build SDK).
-A standalone package needs a suitable static SDK or dependency bundling/relocation.
+On 2026-11-29, two separate Linux AArch64 stages from that build produced
+identical 42-file inventories and passed the relocated native smoke check
+again. With the new Linux package transport, two further production stages
+produced identical 44-file inventories; the relocated toolchain acquired a
+fixture over loopback HTTPS and then built from it offline. On Windows ARM64,
+LLVM/LLD 22.1.8 and MSVC 14.52.37025 produced
+identical inventories from two independent stages of one Release build
+with backend test hooks and sanitizers disabled. The relocated compiler,
+fern, and Moss ran from a path with spaces. PE import inspection found only
+the packaged backend and Windows system DLLs; there was no external LLVM
+or MSVC runtime DLL dependency. These are product and relocation checks
+on the build hosts, not legal clearance or coverage of other platforms.
+
+The Windows ARM64 NTFS update based on `d2777bd` produced two identical
+48-file inventories (SHA-256
+`83460eb75007e33238b79ffeb508eef2df9c264515353c147ee090ddaae44be6`).
+The five PE images imported only Windows system
+DLLs or the staged `joyeer-backend.dll`; the transport did not import an
+external C runtime. From the relocated stage, Fern acquired an exact Git
+commit and a registry package over loopback HTTPS, then built and ran both
+offline without further requests. A COFF
+reproduction archive from the relocated compiler contained its staged
+`JoyeerRuntime.lib`, MSVC 14.52.37025 `libcmt.lib`, and Windows SDK
+10.0.28000.0 ARM64 `kernel32.lib`, `ws2_32.lib`, `ntdll.lib`, and
+`advapi32.lib`. The SDK and HTTPS clients were host inputs, not staged
+products. This audit does not establish any redistribution permission.
+
+On Ubuntu 24.04.5 AArch64 under QEMU, a separate production build of the
+working tree based on `3f56094f` passed all 2300 CTests with backend test
+hooks and sanitizers disabled. The audit recorded the backend's static
+Clang and LLD link inputs, the glibc and GCC startup inputs used to link a new
+program, and the staged ELF loader closure. The compiler loaded its
+backend from the relocated stage, but the backend still needed the
+host's LLVM shared library and its transitive dependencies, including
+libffi, libedit, Z3, libxml2, ncurses, ICU, and liblzma. Git and curl
+remained host prerequisites for HTTPS acquisition, not staged products.
+Two stages with exact installed package notices produced identical
+64-file inventories (SHA-256
+`1ffe531eab4c4feed34cead5f483361dba4f2b475e34aff1b224de959efce2c2`).
+From a relocated path containing spaces and non-ASCII characters, the
+compiler linked and ran a Foundation program, Moss ran, and Fern
+acquired a fixture over HTTPS and ran it offline. This is a technical
+audit of this Linux build, not a standalone distribution or approval
+to redistribute it.
+
+On 2026-11-29, a native macOS ARM64 production Release using SDK 26.5 and
+Homebrew LLVM/LLD 22.1.8 staged the five non-system dylibs in the backend's
+closure: LLD Mach-O, LLD Common, LLVM, Z3 4.16.0, and zstd 1.5.7. Two stages
+from the build produced identical 52-file inventories (SHA-256
+`b2a48eebedd3fbf7a5fa29327b276a439e8a8231d80d4d927e8741b25aa19977`).
+The relocated toolchain ran fern, the compiler, and Moss, and fetched a
+test package over HTTPS before building it offline. `otool` and the dyld
+loader trace confirmed that the relocated compiler did not load from
+Homebrew. The stage contains the exact installed LLVM, LLD, Z3, and zstd
+notice files. An SDK audit matched the bytes of 40 macOS 26.5 SDK stubs
+and the staged runtime archive in the linker reproduction of a relocated
+build. The SDK and `dsymutil` are host prerequisites, not shipped files;
+distribution review remains separate.
+
+**Shared SDK limitation:** ordinary CMake installs and the local Debug
+installer do not bundle or relocate the backend's shared dependencies;
+`LLVM_HOME` only selects the build SDK. On Linux, Release staging still
+requires a suitable static SDK or separate dependency bundling for a
+standalone package. On macOS, use the audited Release staging option above
+and check the staged compiler, backend, and bundled closure with `otool -L`.
 Generated Joyeer programs do not inherit LLVM/LLD dependencies.
 
 ## Troubleshooting
