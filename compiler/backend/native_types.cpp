@@ -86,9 +86,9 @@ std::vector<Diagnostic> Builder::build() {
             const auto& binding = *function.nativeBinding;
             if (binding.dataSymbol) {
                 declareDataSymbol(binding.symbol);
-            } else if (const auto* descriptor = intrinsic::find(binding.symbol);
-                    descriptor != nullptr && descriptor->operation == intrinsic::Operation::darwinFcntlInt) {
-                declareDarwinFcntl();
+            } else if (const auto* descriptor = intrinsic::find(binding.symbol); descriptor != nullptr) {
+                if (descriptor->operation == intrinsic::Operation::darwinFcntlInt) declareDarwinFcntl();
+                if (descriptor->operation == intrinsic::Operation::darwinOpenAtMode) declareDarwinOpenAt();
             } else if (!intrinsic::reserved(binding.symbol)) {
                 declareNativeFunction(function);
             }
@@ -399,6 +399,13 @@ llvm::Function* Builder::declareDarwinFcntl() {
     auto* i32 = builder.getInt32Ty();
     return declareCFunction("fcntl", i32, {i32, i32},
             {typing::TypeKind::int32, typing::TypeKind::int32}, typing::TypeKind::int32, true);
+}
+
+llvm::Function* Builder::declareDarwinOpenAt() {
+    using typing::TypeKind;
+    auto* i32 = builder.getInt32Ty();
+    return declareCFunction("openat", i32, {i32, pointer(), i32},
+            {TypeKind::int32, TypeKind::voidType, TypeKind::int32}, TypeKind::int32, true);
 }
 
 llvm::Function* Builder::declareCFunction(std::string_view name, llvm::Type* result,

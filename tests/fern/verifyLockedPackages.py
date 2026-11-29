@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import zipfile
@@ -96,6 +97,13 @@ def main():
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(lambda _: run(offline, root, 0), range(2)))
         assert all(good.stdout == b"42\n" for good in results)
+        if sys.platform == "darwin":
+            # A dotted module is not a macOS application bundle. Both writers
+            # must publish outside any .app directory, even when a sibling runs.
+            profile = root / "target/release"
+            assert not (profile / "test.app").exists()
+            for generation in ("build-1", "build-2"):
+                assert (profile / "test-app" / generation / ".fern-generation-v1").read_bytes() == b"app"
         assert {entry.name for entry in (root / ".fern" / "sources").iterdir()} == {digest, leaf_digest}
         frozen = run(command + ["--frozen"], root, 0)
         assert frozen.stdout == b"42\n"

@@ -152,7 +152,7 @@ func planModule(project: borrowing Project, options: borrowing CliOptions,
     if native {
         let targetDirectory = toolJoin(base: project.directory, path: "target")?
         let profileDirectory = toolJoin(base: targetDirectory, path: profile)?
-        artifactParent = toolJoin(base: profileDirectory, path: name)?
+        artifactParent = toolJoin(base: profileDirectory, path: artifactModuleDirectory(name: name))?
         for directory in project.modules[moduleIndex].spec.nativeSearchPaths {
             let path = toolJoin(base: project.modules[moduleIndex].directory, path: directory)?
             &nativeLinkArguments.append(element: "--link-path")

@@ -102,6 +102,7 @@ private:
     llvm::Function* declareFunction(const ir::Function& function);
     llvm::Function* declareNativeFunction(const ir::Function& function);
     llvm::Function* declareDarwinFcntl();
+    llvm::Function* declareDarwinOpenAt();
     // The external global behind a `@c_data` binding; declared once per symbol.
     llvm::GlobalVariable* declareDataSymbol(const std::string& symbol);
     llvm::Function* declareCFunction(std::string_view name, llvm::Type* result,

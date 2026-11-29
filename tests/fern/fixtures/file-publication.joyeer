@@ -14,7 +14,7 @@ func main(args: [String]): Int {
     }
 }
 
-@platform(linux)
+@platform(posix)
 private func publishDurably(directory: String, source: String, target: String): Int {
     return match System.openDirectoryAnchor(path: directory) {
         .Ok(parent) => match System.publishChildFile(parent: parent, source: source,
@@ -37,5 +37,5 @@ private func publishDurably(directory: String, source: String, target: String): 
     }
 }
 
-@platform(macos, windows)
+@platform(windows)
 private func publishDurably(directory: String, source: String, target: String): Int { return 64 }

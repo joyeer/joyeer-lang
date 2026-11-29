@@ -2,10 +2,9 @@
 
 - Status: in progress (updated 2026-11-29)
 - Decisions: [0034](../decisions/0034-fern-local-dependency-identity.md),
-  [0035](../decisions/0035-fern-compiler-discovery.md) (macOS Fern gates passed;
-  committed full validation remains pending),
+  [0035](../decisions/0035-fern-compiler-discovery.md),
   [0036](../decisions/0036-fern-remote-package-locking.md) and
-  [0037](../decisions/0037-fern-cache-publication.md) (Linux implementation)
+  [0037](../decisions/0037-fern-cache-publication.md) (Linux and macOS)
 - Spec: [§12](../../specs/12-modules.md), [§18](../../specs/18-host.md)
 
 ## Goal
@@ -53,12 +52,23 @@ and [host operations](../../specs/18-host.md).
   single-file publication with file and directory flushes. On WSL2 AArch64,
   concurrent no-replace publishers left exactly one complete winner and
   preserved the loser's stage; `Fern.Clean` rejected links and lock contention.
-- [ ] Complete the P6/P7 publication contract: whole-entry publication and
-  crash-interruption checks on Linux beyond the tested process interruption;
-  durable publication, coordination, and
-  anchored cleanup on Windows and macOS. Portable `replaceFile` is not a
-  fallback for these guarantees. Native Windows and macOS implementations
-  still need their own filesystem contracts and failure tests.
+- [x] macOS local APFS descriptor-relative operations, writer coordination,
+  and staged file and directory flushes. `System.ConcurrentFilePublication`
+  verified no-replace arbitration and rejected a linked stage; `Fern.Clean`
+  and `Fern.LockedPackages` checked contention.
+- [ ] Windows durable publication, coordination, and anchored cleanup.
+  Blocked: the Parallels Windows 11 ARM64 guest runs Git and Python but
+  has no configured MSVC ARM64, Windows SDK, CMake/Ninja, or LLVM 22.1.8
+  development SDK. The separate QEMU ARM64 guest is not provisioned with
+  Windows.
+  Portable `replaceFile` is not a fallback for these guarantees.
+- [x] Verify whole-entry recovery after lost writes on Linux ext4.
+  A disposable QEMU guest replayed 56 block-level crash cuts for lock
+  creation, lock replacement, and sealed cache publication. See
+  [ext4 recovery](../impl/fern.md#linux-ext4-storage-fault-recovery).
+- [ ] Verify whole-entry recovery after lost writes on macOS APFS.
+  Blocked: no isolated APFS storage-fault environment is available.
+  Process interruption does not establish recovery after lost writes.
 - [x] Compiler discovery: implement executable-location, sibling and `PATH` lookup
   with explicit overrides. `Fern.CompilerDiscovery` and relocated `Fern.Installed`
   passed on Windows ARM64 and Linux AArch64 (WSL2); see [decision 0035](../decisions/0035-fern-compiler-discovery.md).
@@ -88,8 +98,8 @@ across the closure, and local paths are mutable rather than locked.
 ### P6: rebuild avoidance
 
 A whole-target cache, not compiler incremental compilation. Fingerprint inputs: source bytes, manifests
-and resolution graph, compiler/backend/runtime/SDK identity, profile and options, target. Linux
-supports an explicit seal; automatic reuse still needs complete native input evidence.
+and resolution graph, compiler/backend/runtime/SDK identity, profile and options, target. Linux and macOS
+support an explicit seal; automatic reuse still needs complete native input evidence.
 
 - [x] Add an incremental SHA-256 primitive that hashes arbitrary bytes without
   materializing the entire input at once. `FoundationTests` passes the one-shot,
@@ -108,12 +118,20 @@ supports an explicit seal; automatic reuse still needs complete native input evi
   unsealed toolchains, including selected providers and loader inputs. The
   source receipt alone must not enable automatic reuse. The native linker
   contract must record the bytes consumed and the lookup inputs that decide
-  the provider, not only the names passed to the linker.
-- [ ] Portable cache publication and inventory: Windows PDB and macOS dSYM
-  completeness, corruption behavior, and crash/concurrency evidence.
+  the provider, not only the names passed to the linker. The bundled
+  LLD entry point does not provide that unified receipt; see the verified
+  [provider-change counterexample](../decisions/0037-fern-cache-publication.md#implemented-input-boundary).
+- [x] Opt-in macOS sealed-toolchain cache. `Fern.BuildCache` verifies Release
+  hits, concurrent writers, and executable corruption, and checks all Debug
+  dSYM files against a fresh build. A truncated inventory or missing DWARF
+  blob rebuilds rather than hitting an incomplete entry.
+- [ ] Windows executable/PDB inventory and publication, with corruption and
+  concurrency checks. Blocked on the Windows anchored host contract and
+  native runs.
 - [x] Anchored `clean` on supported Linux filesystems: `Fern.Clean` checks
   scope, lock contention, links, legacy outputs, and interrupted cleanup.
-- [ ] Anchored `clean` on Windows and macOS; no unanchored fallback.
+- [x] Anchored macOS `clean`; `Fern.Clean` rejects unknown dSYM entries and
+  links, preserves unowned files, and resumes interrupted cleanup.
 
 ### P7: remote packages
 
@@ -128,8 +146,13 @@ supports an explicit seal; automatic reuse still needs complete native input evi
   `Fern.PackageTransportHttps` checks actual local Git and registry HTTPS.
 - [x] Linux offline and frozen modes: matching graph, verified cache, offline
   misses without transport, and exact frozen fetches without lock changes.
+- [x] Enable Git/registry resolution, lock publication, and offline/frozen
+  behavior on macOS with the same digest and source-only checks.
+  `Fern.LockedPackages` passed 75 consecutive native runs after the
+  [module output directory fix](../impl/fern.md#4-paths-execution-and-bootstrap);
+  the relocated `Fern.PackageTransportHttps` fixture also passed.
 - [ ] Enable and verify Git/registry, lock publication, and offline/frozen
-  behavior on Windows and macOS after their anchored host contracts exist.
+  behavior on Windows after its anchored host contract exists.
 
 ### Native platform validation
 
@@ -149,6 +172,10 @@ implementation notes, not here.
   host-failure regressions, install component inventories, and relocated workflows.
   Evidence: [toolchain layout validation](../building.md#toolchain-library-layout)
   at `a362c88`.
+- [x] Validate the updated tree in a separate Linux AArch64 QEMU guest.
+  Debug and Release passed the full validator and the relocated workflows,
+  including the Debug installer. See the
+  [Linux package and cache validation](../impl/fern.md#linux-package-and-cache-validation).
 - [x] The local Debug installer stages the bundled standard modules;
   `DebugInstallerRelocatesStandardLibrary` installs into a fresh prefix, moves it,
   and compiles and runs a `System` import. Passed on both ARM64 hosts.
@@ -156,18 +183,19 @@ implementation notes, not here.
   `Fern.Bootstrap`, `Fern.SelfBuild`, `Fern.Installed`, `Moss.Serve`, and root
   `fern test` passed with `--define JOYEER_DSYMUTIL_EXECUTABLE=` in an independent
   checkout. Explicit `-gfull` exited 1 with `linker.missing-tool` naming `dsymutil`.
-- [ ] Pass the full macOS ARM64 validator on a committed revision in Debug and
-  Release and in a separate Debug run without `dsymutil`. Blocked: the Mach-O
-  fixes are committed at `9dd339d`, but no native run of that committed tree
-  has been recorded; see the
+- [x] Pass the full macOS ARM64 validator on a committed revision in Debug and
+  Release and in a separate Debug run without `dsymutil`. All three passed at
+  `3f56094f`; see the
   [macOS validation evidence](../impl/fern.md#macos-arm64-toolchain-validation).
-- [ ] Standalone Homebrew dependency packaging. Blocked: the installed backend still links
-  external Homebrew libraries; [local relocation](../building.md#release-staging) does not
-  establish a standalone distribution.
-- [ ] Remaining native workflow evidence: confirm the x86-64 fern host-failure and
-  installer evidence against the existing full Debug/Release runs. The
-  available `5d75dad` records are aggregate counts, not case-level logs;
-  `DebugInstallerRelocatesStandardLibrary` was added later at `9dd339d`.
+- [x] Stage the macOS ARM64 Homebrew dependency closure without external
+  Homebrew loader dependencies. The relocated compiler's dyld trace loaded
+  all five audited libraries from the stage; see
+  [Release staging](../building.md#release-staging).
+- [ ] Record case-level x86-64 Fern host-failure and relocated installer
+  evidence in Debug and Release. The available
+  [historic runs](../building.md#toolchain-library-layout) have aggregate counts
+  and predate the relocated Debug installer test. Blocked: no native
+  x86-64 validation host with the required toolchain is available.
 
 Intel and universal macOS builds are not claimed targets; CMake explicitly rejects them.
 
@@ -183,14 +211,27 @@ standard-library Python 3.9+, never required to build or run Joyeer.
 - [x] Repeat staging and relocation on Linux AArch64 and Windows ARM64.
   Two stages per host produced identical inventories; the relocated compiler,
   fern and Moss ran. The staging inventory is an exact file allowlist.
-- [ ] Third-party license and notice assembly for LLVM/LLD and platform libraries before binary
-  redistribution. `scripts/stage_release.py` assembles an explicitly audited
-  notice set and records a per-file digest; platform-specific notice content
-  and redistribution terms still require review.
+- [x] Assemble exact notices for the macOS ARM64 staged LLVM/LLD, Z3, and zstd
+  payloads. Both stages preserve the original notice bytes in their hashed
+  inventories.
+- [x] Audit the Linux AArch64 production build's ELF closure, native link
+  inputs, installed notices, and product inventory on Ubuntu under QEMU.
+  Two identical stages passed relocation and HTTPS/offline checks; see
+  [Release staging](../building.md#release-staging).
+- [x] Audit the macOS ARM64 production inventory, loaded Mach-O closure,
+  and actual SDK stub and runtime archive bytes in a relocated link. No
+  platform SDK or SDK tools are staged.
+- [ ] Approve the required notices and redistribution terms for all release
+  dependencies, including platform SDK and runtime dependencies. Blocked:
+  the technical audit does not constitute a redistribution approval.
 - [ ] Per-platform audit of SDK and runtime dependencies and product inventory; exclude test SDKs and
-  LLVM tools; verify relocation. Local ARM64 component inventories and relocation pass;
-  the audit must still cover the complete release product and all target dependencies.
-- [ ] Verify repeatable release staging on macOS ARM64 and the supported x86-64 hosts.
+  LLVM tools; verify relocation. Linux AArch64 and macOS ARM64 technical
+  audits passed. The complete Windows and x86-64 release audits remain open.
+- [x] Verify repeatable release staging on macOS ARM64. Two stages produced
+  identical 52-file inventories; the relocated toolchain acquired a registry
+  fixture over HTTPS and ran it offline.
+- [ ] Verify repeatable release staging on the supported x86-64 hosts.
+  Blocked: no native x86-64 execution environment or case-level stage evidence.
 
 ## Open questions
 
@@ -203,6 +244,29 @@ scoped, not prerequisites.
 
 ## Progress log
 
+- 2026-11-29: Confirmed signed-in PowerShell access to the Parallels
+  Windows ARM64 guest and verified Git and Python. Native Windows
+  implementation and validation still need a configured developer toolchain.
+- 2026-11-29: Audited the QEMU Linux and native macOS ARM64 production
+  packages, and verified Linux ext4 recovery at 56 block-level crash cuts.
+  Reproduced a native provider change that leaves the source receipt
+  unchanged, so automatic reuse remains disabled. APFS recovery, Windows
+  implementation and audit, native x86-64 runs, and redistribution approval
+  stay open.
+- 2026-11-29: Verified the updated working tree on Ubuntu AArch64 under QEMU
+  with LLVM 22.1.8. Both full validator runs passed without skips or retries,
+  including the package, cache, host-failure, and relocation gates. This
+  adds Linux evidence independent of WSL2; the remaining platform, recovery,
+  and release gates stay open.
+- 2026-11-29: Verified the committed macOS ARM64 baseline and enabled APFS
+  publication, anchored cleanup, locked packages, and sealed build reuse with
+  complete dSYMs. Fixed the concurrent macOS `.app` generation race.
+  The [updated working tree](../impl/fern.md#macos-arm64-toolchain-validation)
+  passed all three validator configurations without retries. Verified
+  reproducible, relocated production staging without Homebrew loader
+  dependencies. Windows implementation/native acceptance,
+  x86-64 evidence, storage-fault recovery, automatic native input receipts,
+  and redistribution review stay open.
 - 2026-11-29: Implemented Linux exact Git/registry resolution, `fern lock`,
   offline/frozen modes, durable package cache publication, and the opt-in
   sealed-toolchain build cache. [Linux native validation](../impl/fern.md#linux-package-and-cache-validation)

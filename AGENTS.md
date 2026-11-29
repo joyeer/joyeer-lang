@@ -9,7 +9,7 @@ Read any directory-specific `AGENTS.md` before changing that area.
 
 ## Essential commands
 
-Install the prerequisites in [docs/building.md](docs/building.md) first.
+Ensure the prerequisites in [docs/building.md](docs/building.md) are available.
 On Windows, use an MSVC Developer shell matching the target architecture.
 
 For local verification, follow the [build and test commands](docs/building.md#configure-build-and-test)
@@ -19,10 +19,11 @@ backend test hooks needed by `E2EOptimizedDebugInfoIsVerified`.
 - Build out of source; never run `cmake .` at the repository root. Keep
   separate build trees for each architecture.
 - Reconfigure after adding or removing registered fixtures or test targets.
-- Toolchains are developer-managed. Automation must not install or resolve
-  host compilers, platform SDKs, CMake, Ninja, LLVM, Clang, or LLD. CMake may
-  acquire pinned project dependencies under the documented
-  [dependency policy](docs/building.md#dependency-policy).
+- Keep toolchain provisioning separate from configure, build, and test.
+  Agents may provision host tools only on explicit request and on the
+  developer-approved host. Follow the
+  [dependency policy](docs/building.md#dependency-policy), including its
+  distinction between host tools and pinned CMake dependencies.
 
 ## Architectural constraints
 

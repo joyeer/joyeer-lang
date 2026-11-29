@@ -138,6 +138,32 @@ class StageReleaseTests(unittest.TestCase):
                 self.stage()
         self.assertFalse((self.destination / "release-inventory.json").exists())
 
+    def test_requires_the_audited_dylib_bytes_and_notice(self):
+        dependency = self.root / "libAudited.dylib"
+        dependency.write_bytes(b"audited library")
+        notice = self.notices / "Dependency.txt"
+        manifest = self.root / "dylibs.json"
+        manifest.write_text(json.dumps([{"path": str(dependency),
+                                         "sha256": hashlib.sha256(b"audited library").hexdigest(),
+                                         "notice": notice.name}]), encoding="utf-8")
+        with self.assertRaisesRegex(stage_release.InstallError, "Dependency.txt"):
+            stage_release.macos_dylibs(manifest, list(self.notices.iterdir()))
+        notice.write_text("Test dependency notice", encoding="utf-8")
+        dependency.write_bytes(b"updated library")
+        with self.assertRaisesRegex(stage_release.InstallError, "digest mismatch"):
+            stage_release.macos_dylibs(manifest, list(self.notices.iterdir()))
+
+    def test_rejects_an_ambiguous_macho_library_search(self):
+        first = self.root / "first"
+        second = self.root / "second"
+        for directory in (first, second):
+            directory.mkdir()
+            (directory / "libSelected.dylib").touch()
+        owner = first / "binary"
+        with self.assertRaisesRegex(stage_release.InstallError, "Ambiguous"):
+            stage_release.resolve_macho_dependency("@rpath/libSelected.dylib", owner,
+                                                   ["@loader_path", str(second)])
+
     def test_does_not_record_an_inventory_when_cmake_fails(self):
         error = subprocess.CalledProcessError(1, ["cmake"])
         with patch.object(stage_release.shutil, "which", return_value="cmake"), \

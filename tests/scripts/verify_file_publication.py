@@ -46,7 +46,7 @@ def main():
     args = parser.parse_args()
     old, first, second = (bytes([value]) * 65536 for value in (0x10, 0x20, 0x30))
     with tempfile.TemporaryDirectory(prefix="joyeer-publish-") as directory:
-        root = Path(directory)
+        root = Path(directory).resolve()
         target = root / "published"
         target.write_bytes(old)
         stop = threading.Event()
@@ -90,7 +90,7 @@ def main():
             raise RuntimeError(f"concurrent reader failed: {problems[0]}")
         if target.read_bytes() not in (first, second) or any(path.exists() for path in paths):
             raise RuntimeError("publication did not leave exactly the final target")
-        if sys.platform.startswith("linux"):
+        if sys.platform.startswith("linux") or sys.platform == "darwin":
             verify_durable_first_writer(args.program, root, [first, second])
 
 

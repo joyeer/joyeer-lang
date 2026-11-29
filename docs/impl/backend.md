@@ -295,8 +295,9 @@ reread source paths. Do not combine it with other stdout report options or
 treat it as a complete native cache key. The report contains source bytes;
 keep it local unless they are meant to be shared.
 
-On Linux, `--source-receipt <file>` writes the same parsed input evidence
-to a new regular file, exclusively. The binary form starts with
+On Linux and macOS, `--source-receipt <file>` writes the same parsed input
+evidence to a new regular file, exclusively. Neither follows a final
+symbolic link; macOS also rejects links in ancestor components. The binary form starts with
 `joyeer-source-files 1` and LF. Each record is two decimal byte counts
 separated by `:`, LF, then exactly the canonical path bytes and source
 bytes. Records have no trailing delimiter. Fern places the receipt only in

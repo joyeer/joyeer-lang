@@ -13,7 +13,7 @@ struct FetchedPackage {
     let digest: String
 }
 
-@platform(linux)
+@platform(posix)
 private func readOptionalPackageFile(parent: borrowing DirectoryAnchor, name: String,
     maximum: Int): Result<String?, ToolError> {
     return match System.readChildFilePrefix(parent: parent, name: name, maximumBytes: maximum + 1) {
@@ -26,7 +26,7 @@ private func readOptionalPackageFile(parent: borrowing DirectoryAnchor, name: St
     }
 }
 
-@platform(linux)
+@platform(posix)
 private func packageTransportExecutable(): Result<String, ToolError> {
     match System.environmentVariable(name: "FERN_PACKAGE_TRANSPORT") {
         .Ok(.Some(value)) => { return .Ok(value) },
@@ -44,7 +44,7 @@ private func packageTransportExecutable(): Result<String, ToolError> {
     return toolJoin(base: pathDirectory(path: image, windows: false), path: "fern-package-transport")
 }
 
-@platform(linux)
+@platform(posix)
 private func invokePackageTransport(directory: String, request: borrowing FetchRequest,
     output: String): Result<Void, ToolError> {
     let transport = packageTransportExecutable()?
@@ -63,7 +63,7 @@ private func invokePackageTransport(directory: String, request: borrowing FetchR
     }
 }
 
-@platform(linux)
+@platform(posix)
 func verifyRecordedPackageIdentity(root: borrowing DirectoryAnchor, pin: borrowing LockedPackage): Result<Void, ToolError> {
     match System.openChildDirectory(parent: root, name: ".fern") {
         .Err(.NotFound(_)) => { return .Ok(()) },
@@ -89,7 +89,7 @@ func verifyRecordedPackageIdentity(root: borrowing DirectoryAnchor, pin: borrowi
     }
 }
 
-@platform(linux)
+@platform(posix)
 private func recordPackageIdentity(state: borrowing DirectoryAnchor, request: borrowing FetchRequest,
     digest: String, nonce: String): Result<Void, ToolError> {
     let pins = ensurePackageDirectory(parent: state, name: "identities")?
@@ -125,7 +125,7 @@ private func recordPackageIdentity(state: borrowing DirectoryAnchor, request: bo
     return flushPackageDirectory(parent: pins, name: "identities")
 }
 
-@platform(linux)
+@platform(posix)
 func publishPackageEntry(parent: borrowing DirectoryAnchor, source: String, destination: String,
     replace: Bool): Result<Bool, ToolError> {
     return match System.publishChildFile(parent: parent, source: source, destination: destination, replace: replace) {
@@ -136,7 +136,7 @@ func publishPackageEntry(parent: borrowing DirectoryAnchor, source: String, dest
     }
 }
 
-@platform(linux)
+@platform(posix)
 private func verifiedFetch(state: borrowing DirectoryAnchor, store: borrowing DirectoryAnchor,
     stage: borrowing DirectoryAnchor, stagePath: String, directory: String,
     request: borrowing FetchRequest, nonce: String): Result<FetchedPackage, ToolError> {
@@ -191,7 +191,7 @@ private func verifiedFetch(state: borrowing DirectoryAnchor, store: borrowing Di
     return .Ok(FetchedPackage(name: parsed.spec.name, digest: digest))
 }
 
-@platform(linux)
+@platform(posix)
 func fetchPackage(root: borrowing DirectoryAnchor, directory: String, request: borrowing FetchRequest): Result<FetchedPackage, ToolError> {
     let state = ensurePackageDirectory(parent: root, name: ".fern")?
     let store = ensurePackageDirectory(parent: state, name: "packages")?
@@ -237,7 +237,7 @@ func fetchPackage(root: borrowing DirectoryAnchor, directory: String, request: b
     return .Err(packageError(message: "all 128 private package downloads collided"))
 }
 
-@platform(windows, macos)
+@platform(windows)
 func fetchPackage(root: borrowing DirectoryAnchor, directory: String, request: borrowing FetchRequest): Result<FetchedPackage, ToolError> {
     return .Err(packageError(message: "remote package acquisition is not supported on this host"))
 }

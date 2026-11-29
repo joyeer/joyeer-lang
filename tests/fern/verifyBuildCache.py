@@ -2,10 +2,12 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 
@@ -13,6 +15,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fern", type=Path)
     parser.add_argument("compiler", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--debug-bundle", action="store_true")
+    mode.add_argument("--debug-without-bundle", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="joyeer-build-cache-") as directory:
         root = Path(directory)
@@ -46,7 +51,8 @@ def main():
         match = re.search(br"running module .* from '([^']+)'", hit.stderr)
         assert match, hit.stderr
         artifact = Path(match.group(1).decode())
-        assert (root / artifact).read_bytes().startswith(b"\x7fELF")
+        magic = b"\xcf\xfa\xed\xfe" if sys.platform == "darwin" else b"\x7fELF"
+        assert (root / artifact).read_bytes().startswith(magic)
         objects = root / ".fern" / "build-cache" / "objects"
         for cached in objects.iterdir():
             cached.write_bytes(b"damaged executable")
@@ -89,6 +95,42 @@ def main():
         manifest.write_bytes(manifest.read_bytes() + b"# changed manifest bytes\n")
         run(b"42\n")
         run(b"42\n", hit=True)
+        def artifact_path(child):
+            match = re.search(br"running module .* from '([^']+)'", child.stderr)
+            assert match, child.stderr
+            return root / match.group(1).decode()
+
+        def debug_contents(child):
+            bundle = Path(str(artifact_path(child)) + ".dSYM")
+            return {path.relative_to(bundle).as_posix(): path.read_bytes()
+                    for path in bundle.rglob("*") if path.is_file()}
+
+        if args.debug_bundle or args.debug_without_bundle:
+            command.remove("--release")
+            release_records = set(records.iterdir())
+            debug_built = run(b"42\n")
+            if args.debug_bundle:
+                complete = debug_contents(debug_built)
+                assert complete["Contents/Info.plist"]
+                dwarf = complete["Contents/Resources/DWARF/cache-app"]
+                assert dwarf.startswith(magic)
+                assert debug_contents(run(b"42\n", hit=True)) == complete
+                debug_record, = set(records.iterdir()) - release_records
+                if "Contents/Resources/Relocations/aarch64/cache-app.yml" in complete:
+                    rows = debug_record.read_bytes().splitlines(keepends=True)
+                    debug_record.write_bytes(b"".join(rows[:-1]))
+                    rebuilt = run(b"42\n")
+                    assert debug_contents(run(b"42\n", hit=True)) == debug_contents(rebuilt)
+                    dwarf = debug_contents(rebuilt)["Contents/Resources/DWARF/cache-app"]
+                (objects / hashlib.sha256(dwarf).hexdigest()).unlink()
+                rebuilt = run(b"42\n")
+                assert debug_contents(run(b"42\n", hit=True)) == debug_contents(rebuilt)
+            else:
+                for child in (debug_built, run(b"42\n")):
+                    assert b"keeping the Debug build without caching it" in child.stderr
+                    assert not Path(str(artifact_path(child)) + ".dSYM").exists()
+                assert set(records.iterdir()) == release_records
+            command.append("--release")
         second_source.unlink()
         os.link(first_source, second_source)
         duplicate = run(None, exit_code=1)

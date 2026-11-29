@@ -323,9 +323,9 @@ void CommandLineArguments::parse(std::vector<std::string>& arguments) {
         } else if (parseOptions && *iterator == "--report-source-inputs") {
             reportSourceInputs = true;
         } else if (parseOptions && *iterator == "--source-receipt") {
-#if !defined(__linux__)
+#if !defined(__linux__) && !defined(__APPLE__)
             diagnostics->reportDiagnostic(ErrorLevel::failure, "driver.source-report-write-failed",
-                    "--source-receipt is currently supported only on Linux");
+                    "--source-receipt is currently supported only on Linux and macOS");
 #endif
             ++iterator;
             if (iterator == arguments.end() || iterator->empty() || iterator->starts_with('-')) {

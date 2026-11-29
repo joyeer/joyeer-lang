@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef __linux__
+#ifndef _WIN32
 #include <fcntl.h>
 #include <sys/file.h>
 #endif
@@ -34,7 +34,7 @@ static int failure(const char* message) {
     return 125;
 }
 
-#ifdef __linux__
+#ifndef _WIN32
 static int sharedDirectoryLock(char** argv) {
     const int directory = open(argv[2], O_RDONLY);
     if (directory < 0 || flock(directory, LOCK_SH | LOCK_NB) != 0)
@@ -206,7 +206,7 @@ static int compile(int argc, HostChar** argv) {
 
 int hostMain(int argc, HostChar** argv) {
     if (argc < 2) return failure("missing action");
-#ifdef __linux__
+#ifndef _WIN32
     if (argc >= 4 && hostCompare(argv[1], "shared-directory-lock") == 0)
         return sharedDirectoryLock(argv);
 #endif

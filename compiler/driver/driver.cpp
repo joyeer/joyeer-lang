@@ -9,7 +9,9 @@
 #define NOMINMAX
 #include <windows.h>
 #elif defined(__APPLE__)
+#include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <unistd.h>
 #elif defined(__linux__)
 #include <fcntl.h>
 #include <unistd.h>
@@ -106,7 +108,7 @@ bool printSourceInputs(const CompilerService& compiler, Diagnostics& diagnostics
     return false;
 }
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 bool writeSourceReceipt(const CompilerService& compiler, const std::filesystem::path& path,
         Diagnostics& diagnostics) {
     const auto fail = [&]() {
@@ -114,7 +116,12 @@ bool writeSourceReceipt(const CompilerService& compiler, const std::filesystem::
                                      "cannot write the source input receipt to a fresh local file");
         return false;
     };
-    const int file = open(path.c_str(), O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+#if defined(__APPLE__)
+    constexpr int noFollow = O_NOFOLLOW_ANY;
+#else
+    constexpr int noFollow = O_NOFOLLOW;
+#endif
+    const int file = open(path.c_str(), O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL | noFollow, 0600);
     if (file < 0) return fail();
     const auto writeAll = [file](const char* data, size_t size) {
         while (size != 0) {
@@ -315,7 +322,7 @@ int Driver::run() {
         diagnostics->printErrors(diagnosticOutput);
         return 1;
     }
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
     if (!arguments->sourceReceipt.empty() && !writeSourceReceipt(compiler, arguments->sourceReceipt, *diagnostics)) {
         diagnostics->printErrors(diagnosticOutput);
         return 1;

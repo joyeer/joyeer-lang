@@ -83,7 +83,7 @@ private func lstatP(path: [UInt8], buffer: inout [UInt8]): Int32
 
 @platform(macos)
 @c_extern(symbol: "fstat", pointer: "buffer")
-private func fstatP(descriptor: Int32, buffer: inout [UInt8]): Int32
+func fstatP(descriptor: Int32, buffer: inout [UInt8]): Int32
 
 @platform(macos)
 @c_extern(symbol: "access", pointer: "path")
@@ -217,7 +217,7 @@ func nativeFileIdentity(handle: Int, directory: Bool): Result<FileIdentity, File
         return .Err(failure(code: 0 - lastFailure()))
     }
 
-    if modeKind(mode: halfWord(bytes: info, offset: 4)) != (if directory { 1 } else { 0 }) {
+    if darwinModeKind(mode: halfWord(bytes: info, offset: 4)) != (if directory { 1 } else { 0 }) {
         return .Err(.Other(invalidInputCode()))
     }
     return .Ok(FileIdentity(volume: hostWord(bytes: info, offset: 0) & 0xFFFFFFFF,
@@ -294,7 +294,7 @@ func nativeRemoveDirectory(path: [UInt8]): Int {
 }
 
 @platform(macos)
-private func modeKind(mode: Int): Int {
+func darwinModeKind(mode: Int): Int {
     let format = mode & kindMask
     if format == kindFile { return 0 }
     if format == kindDirectory { return 1 }
@@ -312,7 +312,7 @@ func halfWord(bytes: [UInt8], offset: Int): Int {
 func nativeKind(path: [UInt8]): Int {
     var buffer = zeroBuffer(count: statxBufferSize)
     if lstatP(path: path, buffer: &buffer) != 0 { return lastFailure() }
-    return modeKind(mode: halfWord(bytes: buffer, offset: 4))
+    return darwinModeKind(mode: halfWord(bytes: buffer, offset: 4))
 }
 
 @platform(macos)

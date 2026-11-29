@@ -1,0 +1,230 @@
+import Foundation
+import System
+
+private let macRecordHeader: String = "fern-macos-build-record 1\n"
+
+@platform(macos)
+private func macArtifactPaths(output: String, count: Int): [[String]] {
+    var paths = [[output]]
+    if count > 1 {
+        let bundle = output + ".dSYM"
+        &paths.append(element: [bundle, "Contents", "Info.plist"])
+        &paths.append(element: [bundle, "Contents", "Resources", "DWARF", output])
+        if count == 4 {
+            &paths.append(element: [bundle, "Contents", "Resources", "Relocations", "aarch64", output + ".yml"])
+        }
+    }
+    return paths
+}
+
+@platform(macos)
+private func macRecord(records: borrowing DirectoryAnchor, key: String, debug: Bool): Result<[String], ToolError> {
+    let prefix = macRecordHeader + key + "\n"
+    return match System.readChildFilePrefix(parent: records, name: key, maximumBytes: prefix.count + 263) {
+        .Ok(text) => {
+            if text.count <= prefix.count || substring(text: text, start: 0, end: prefix.count) != prefix {
+                return .Ok([])
+            }
+            let payload = substring(text: text, start: prefix.count, end: text.count)
+            let fields = packageFields(text: payload, separator: b'\n', maximum: 6)
+            let count = fields.count - 2
+            if (debug && count != 3 && count != 4) || (!debug && count != 1) ||
+                fields[0] != decimalString(value: count) || fields[fields.count - 1] != "" { return .Ok([]) }
+            var digests: [String] = []
+            var index = 1
+            while index + 1 < fields.count {
+                let digest = fields[index]
+                if !packageHex(text: digest, length: 64) { return .Ok([]) }
+                &digests.append(element: digest)
+                index = index + 1
+            }
+            return .Ok(digests)
+        },
+        .Err(.NotFound(_)) => .Ok([]),
+        .Err(.Other(22)) => .Ok([]),
+        .Err(.Other(62)) => .Ok([]), // ELOOP
+        .Err(error) => .Err(cacheFs(action: "read build-cache record", path: key, error: error)),
+    }
+}
+
+@platform(macos)
+private func restoreMacLeaf(objects: borrowing DirectoryAnchor, directory: borrowing DirectoryAnchor,
+    path: borrowing [String], index: Int, digest: String): Result<Bool, ToolError> {
+    let name = path[index]
+    if index + 1 < path.count {
+        let child = ensurePackageDirectory(parent: directory, name: name)?
+        return restoreMacLeaf(objects: objects, directory: child, path: path, index: index + 1, digest: digest)
+    }
+    match System.openChildFileRead(parent: objects, name: digest) {
+        .Ok(source) => {
+            var input = consume source
+            match System.openPrivateChildFileNew(parent: directory, name: name, executable: index == 0) {
+                .Ok(target) => {
+                    var output = consume target
+                    let valid = verifiedCopy(cacheFile: &input, target: &output, digest: digest)?
+                    match System.closeFileWriter(file: consume output) {
+                        .Ok(_) => {},
+                        .Err(error) => { return .Err(cacheFs(action: "close restored build output", path: name, error: error)) },
+                    }
+                    return .Ok(valid)
+                },
+                .Err(error) => { return .Err(cacheFs(action: "claim restored build output", path: name, error: error)) },
+            }
+        },
+        .Err(.NotFound(_)) => { return .Ok(false) },
+        .Err(.Other(22)) => { return .Ok(false) },
+        .Err(.Other(62)) => { return .Ok(false) },
+        .Err(error) => { return .Err(cacheFs(action: "open cached build output", path: digest, error: error)) },
+    }
+}
+
+@platform(macos)
+func restoreBuildCache(root: borrowing DirectoryAnchor, plan: borrowing BuildPlan,
+    artifact: borrowing BuildArtifact, cache: borrowing NativeBuildCache): Result<Bool, ToolError> {
+    let state = ensurePackageDirectory(parent: root, name: ".fern")?
+    let store = ensurePackageDirectory(parent: state, name: "build-cache")?
+    let records = ensurePackageDirectory(parent: store, name: "records")?
+    let objects = ensurePackageDirectory(parent: store, name: "objects")?
+    let digests = macRecord(records: records, key: cache.key, debug: plan.profile == "debug")?
+    if digests.count == 0 { return .Ok(false) }
+    let paths = macArtifactPaths(output: plan.outputName, count: digests.count)
+    let generation = cacheOpenDirectory(path: pathDirectory(path: artifact.executable, windows: false))?
+    var index = 0
+    while index < paths.count {
+        if !restoreMacLeaf(objects: objects, directory: generation, path: paths[index], index: 0, digest: digests[index])? {
+            handleGenerationSidecar(generation: generation, output: plan.outputName, remove: true)?
+            match System.removeChildFile(parent: generation, name: plan.outputName) {
+                .Ok(_) => {},
+                .Err(.NotFound(_)) => {},
+                .Err(error) => { return .Err(cacheFs(action: "remove corrupt restored output", path: plan.outputName, error: error)) },
+            }
+            toolStderr(contents: "fern: ignoring corrupt build-cache entry for '" + plan.moduleName + "'\n")?
+            return .Ok(false)
+        }
+        index = index + 1
+    }
+    return .Ok(true)
+}
+
+@platform(macos)
+private func macArtifactCount(generation: borrowing DirectoryAnchor, plan: borrowing BuildPlan): Result<Int, ToolError> {
+    let name = plan.outputName + ".dSYM"
+    match System.openChildDirectory(parent: generation, name: name) {
+        .Ok(bundle) => {
+            if plan.profile != "debug" {
+                return .Err(packageError(message: "unexpected dSYM from a Release build"))
+            }
+            handleGenerationSidecar(generation: generation, output: plan.outputName, remove: false)?
+            match System.openChildDirectory(parent: bundle, name: "Contents") {
+                .Ok(contents) => match System.openChildDirectory(parent: contents, name: "Resources") {
+                    .Ok(resources) => {
+                        return match System.openChildDirectory(parent: resources, name: "Relocations") {
+                            .Ok(_) => .Ok(4),
+                            .Err(.NotFound(_)) => .Ok(3),
+                            .Err(error) => .Err(cacheFs(action: "open dSYM relocations", path: name, error: error)),
+                        }
+                    },
+                    .Err(error) => { return .Err(cacheFs(action: "open dSYM resources", path: name, error: error)) },
+                },
+                .Err(error) => { return .Err(cacheFs(action: "open dSYM contents", path: name, error: error)) },
+            }
+        },
+        .Err(.NotFound(_)) => { return .Ok(if plan.profile == "debug" { 0 } else { 1 }) },
+        .Err(error) => { return .Err(cacheFs(action: "open build dSYM", path: name, error: error)) },
+    }
+}
+
+@platform(macos)
+private func publishMacLeaf(stage: borrowing DirectoryAnchor, objects: borrowing DirectoryAnchor,
+    directory: borrowing DirectoryAnchor, path: borrowing [String], index: Int): Result<String?, ToolError> {
+    let name = path[index]
+    if index + 1 < path.count {
+        return match System.openChildDirectory(parent: directory, name: name) {
+            .Ok(child) => publishMacLeaf(stage: stage, objects: objects, directory: child, path: path, index: index + 1),
+            .Err(error) => .Err(cacheFs(action: "open built artifact directory", path: name, error: error)),
+        }
+    }
+    let digest = cacheChildDigest(parent: directory, name: name)?
+    if cacheSlotDirectory(parent: objects, name: digest)? { return .Ok(nil) }
+    if !existingCacheObject(objects: objects, name: digest)? {
+        publishBuildCacheObject(stage: stage, objects: objects, generation: directory, output: name, digest: digest)?
+    }
+    return .Ok(.Some(digest))
+}
+
+@platform(macos)
+private func publishMacRecord(stage: borrowing DirectoryAnchor, objects: borrowing DirectoryAnchor,
+    records: borrowing DirectoryAnchor, generation: borrowing DirectoryAnchor,
+    plan: borrowing BuildPlan, key: String, count: Int): Result<Void, ToolError> {
+    let paths = macArtifactPaths(output: plan.outputName, count: count)
+    var parts = [macRecordHeader, key + "\n", decimalString(value: count) + "\n"]
+    for path in paths {
+        match publishMacLeaf(stage: stage, objects: objects, directory: generation, path: path, index: 0)? {
+            .Some(digest) => { &parts.append(element: digest + "\n") },
+            .None => {
+                return toolStderr(contents: "fern: build-cache slot contains an unknown directory; keeping the fresh build\n")
+            },
+        }
+    }
+    flushPackageDirectory(parent: objects, name: "objects")?
+    return publishCacheRecord(stage: stage, records: records, key: key, record: joinPackageBytes(parts: consume parts))
+}
+
+@platform(macos)
+private func openMacCacheStage(store: borrowing DirectoryAnchor, name: String): Result<DirectoryAnchor, ToolError> {
+    return match System.openChildDirectory(parent: store, name: name) {
+        .Ok(handle) => .Ok(consume handle),
+        .Err(error) => .Err(cacheFs(action: "open build-cache stage", path: name, error: error)),
+    }
+}
+
+@platform(macos)
+func publishBuildCache(root: borrowing DirectoryAnchor, plan: borrowing BuildPlan,
+    artifact: borrowing BuildArtifact, cache: borrowing NativeBuildCache, options: borrowing CliOptions): Result<Void, ToolError> {
+    let path = pathDirectory(path: artifact.executable, windows: false)
+    let generation = cacheOpenDirectory(path: path)?
+    verifyCacheInputs(generation: generation, plan: plan, artifact: artifact, cache: cache, options: options)?
+    let count = macArtifactCount(generation: generation, plan: plan)?
+    if count == 0 {
+        return toolStderr(contents: "fern: no dSYM produced; keeping the Debug build without caching it\n")
+    }
+    let state = ensurePackageDirectory(parent: root, name: ".fern")?
+    let store = ensurePackageDirectory(parent: state, name: "build-cache")?
+    let records = ensurePackageDirectory(parent: store, name: "records")?
+    let objects = ensurePackageDirectory(parent: store, name: "objects")?
+    match System.lockDirectoryAnchor(parent: store, exclusive: true) {
+        .Ok(_) => {},
+        .Err(.Other(35)) => {
+            return toolStderr(contents: "fern: concurrent build-cache publisher; keeping the fresh build\n")
+        },
+        .Err(error) => { return .Err(cacheFs(action: "coordinate build-cache publication", path: path, error: error)) },
+    }
+    let previous = macRecord(records: records, key: cache.key, debug: plan.profile == "debug")?
+    if previous.count > 0 {
+        var intact = true
+        for digest in previous {
+            if !existingCacheObject(objects: objects, name: digest)? { intact = false }
+        }
+        if intact { return flushPackageDirectory(parent: records, name: "records") }
+    } else if cacheSlotDirectory(parent: records, name: cache.key)? {
+        return toolStderr(contents: "fern: build-cache slot contains an unknown directory; keeping the fresh build\n")
+    }
+    let name = cacheStage(store: store, base: ".stage-" + cache.key + "-")?
+    let stage = openMacCacheStage(store: store, name: name)?
+    let published = publishMacRecord(stage: stage, objects: objects, records: records,
+        generation: generation, plan: plan, key: cache.key, count: count)
+    let cleared = discardCacheStage(store: store, stage: stage, name: name)
+    match published {
+        .Ok(_) => { cleared? },
+        .Err(error) => {
+            match cleared {
+                .Ok(_) => {},
+                .Err(cleanup) => { toolStderr(contents: "fern: " + cleanup.message + "\n")? },
+            }
+            return .Err(error)
+        },
+    }
+    flushPackageDirectory(parent: store, name: "build-cache")?
+    flushPackageDirectory(parent: state, name: ".fern")?
+    return flushPackageDirectory(parent: root, name: plan.workingDirectory)
+}

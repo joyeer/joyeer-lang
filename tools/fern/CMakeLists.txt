@@ -20,6 +20,7 @@ set(JOYEER_FERN_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/project.joyeer"
     "${CMAKE_CURRENT_SOURCE_DIR}/planner.joyeer"
     "${CMAKE_CURRENT_SOURCE_DIR}/build_cache.joyeer"
+    "${CMAKE_CURRENT_SOURCE_DIR}/build_cache_macos.joyeer"
     "${CMAKE_CURRENT_SOURCE_DIR}/executor.joyeer"
     "${CMAKE_CURRENT_SOURCE_DIR}/output.joyeer"
     "${CMAKE_CURRENT_SOURCE_DIR}/main.joyeer"
@@ -85,7 +86,7 @@ add_dependencies(fern JoyeerToolchain JoyeerStandardLibrary)
 
 install(PROGRAMS "${JOYEER_FERN_EXECUTABLE}"
     DESTINATION . COMPONENT PRODUCT)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(FernPackageTransport package_transport.cpp)
     set_target_properties(FernPackageTransport PROPERTIES
         OUTPUT_NAME fern-package-transport

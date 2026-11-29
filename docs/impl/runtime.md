@@ -362,6 +362,11 @@ umask to mode `0666`. `opendir` supplies a close-on-exec directory stream.
 `replaceFile` publishes a closed file with `MoveFileExW`, `renameat`, or
 `rename`, without a cross-filesystem copy fallback. It does not flush data
 or metadata or coordinate competing lockfile writers.
+The separate [anchored operations](../../specs/18-host.md#anchored-output-operations-provisional)
+on Linux and macOS coordinate cooperating tools and flush both staged data
+and containing directories. Darwin uses local APFS anchors, the runtime-only
+fixed-mode `openat` binding, `renameatx_np`, and `F_FULLFSYNC`. The native fixture
+checks the Darwin `stat` and `statfs` fields read by these operations.
 Directory enumeration uses the same cursor for the owned API and
 `listDirectory`. [Process owners](../../specs/18-host.md#183-child-processes)
 are created by the same launcher as `runProcess`; the scoped owner consumes

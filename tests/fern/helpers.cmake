@@ -26,6 +26,13 @@ set(work "${TEST_ROOT}/${run_name}")
 file(MAKE_DIRECTORY "${work}" "${work}/invocation outside package")
 set(outside "${work}/invocation outside package")
 
+function(jp_module_directory result module)
+    if(CMAKE_HOST_APPLE)
+        string(REPLACE "." "-" module "${module}")
+    endif()
+    set(${result} "${module}" PARENT_SCOPE)
+endfunction()
+
 function(jp_fail text)
     message(FATAL_ERROR "${text}\nstdout:\n${jp_out}\nstderr:\n${jp_err}")
 endfunction()

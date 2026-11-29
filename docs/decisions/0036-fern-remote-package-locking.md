@@ -1,6 +1,6 @@
 # 0036: Fern remote package identity and lock policy
 
-- Status: implemented on Linux; portable acceptance remains open
+- Status: implemented on Linux and macOS; Windows support remains open
 - Plan: [0001 P7](../plan/0001-package-manager.md#p7-remote-packages)
 
 ## Context
@@ -133,8 +133,8 @@ either; only an explicit update may change the graph. Locked online builds
 may acquire the exact missing bytes. An integrity mismatch is fatal rather
 than repaired by silently replacing a locked identity.
 
-On Linux, fern runs a sibling `fern-package-transport` for cache misses or
-new pins. The companion uses system Git and curl with HTTPS certificate
+On Linux and macOS, fern runs a sibling `fern-package-transport` for cache
+misses or new pins. The companion uses system Git and curl with HTTPS certificate
 verification, no redirects or inherited transport configuration, and a
 private bounded download. `FERN_PACKAGE_CA_BUNDLE` can name an explicit
 absolute trusted CA bundle. An explicit trusted `FERN_PACKAGE_TRANSPORT`

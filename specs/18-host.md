@@ -142,7 +142,10 @@ Portable crash-durable replacement, canonicalization, arbitrary-byte POSIX
 paths, and recursive cleanup are deferred. See §18.9 for sequential owned
 handles.
 
-#### Anchored output operations (provisional, Linux)
+#### Anchored output operations (provisional)
+
+Available on Linux 5.6+ with a supported local filesystem and on macOS with
+a local APFS volume. They are not available on Windows.
 
 `openDirectoryAnchor(path:)` opens a directory without following links in
 any component. It returns an owned, non-inheritable `DirectoryAnchor` that
@@ -151,8 +154,8 @@ closes on destruction. `openChildDirectory`, `createChildDirectory`,
 `writeChildFileNew`, `removeChildFile`, and `removeChildDirectory` operate
 relative to that handle; each child name must be a single UTF-8 component
 of at most 255 bytes, without separators, `:`, or `.`/`..` components.
-Child opens reject links and mount crossings, including bind mounts, and
-the bounded listing fails if the entry count exceeds its limit. Removal of
+Child opens reject links and volume crossings; Linux also rejects bind mounts.
+The bounded listing fails if the entry count exceeds its limit. Removal of
 an empty child directory or a final file entry never recurses or follows it.
 `moveChildDirectoryNew` renames an owned child directory to another child
 name in the same anchor, without replacing an entry or falling back to copy.
@@ -176,17 +179,22 @@ staging names they publish.
 exclusive `flock` without waiting. Contention is an explicit host error;
 destruction of the handle releases the lock. `publishChildFile(parent:source:destination:replace:)`
 flushes the already written, closed, regular staging file, renames within
-the anchored directory with `renameat2` (no replacement unless requested),
-then flushes that directory. `.NotPublished(error)` reports failure before
+the anchored directory with `renameat2` on Linux or `renameatx_np` on macOS
+(no replacement unless requested), then flushes that directory.
+`.NotPublished(error)` reports failure before
 or at rename, with no copy fallback. `.DurabilityUnconfirmed(error)` means
 the rename succeeded but the directory flush failed; the new name can
 already be visible. The caller must own the stage and must not mutate it.
-Successful durability depends on a local filesystem and storage honoring
-`fsync`; newly created ancestors must be made durable separately.
+The flush is `fsync` on Linux and `F_FULLFSYNC` on macOS. Successful
+durability depends on the filesystem and storage honoring the flush;
+newly created ancestors must be made durable separately.
 
-Opening anchors requires Linux 5.6+ (`openat2`). Unsupported kernels, mounts,
-or filesystems report errors rather than falling back to unchecked deletion
-or publication. The portable pathname operations above are unchanged.
+Linux opens anchors with `openat2`; macOS uses descriptor-relative opens with
+`O_NOFOLLOW_ANY` and verifies the local APFS mount. Use the physical pathname
+when a path normally passes through a link such as `/var` on macOS. Unsupported
+kernels, mounts, or filesystems report errors rather than falling back to
+unchecked deletion or publication. The portable pathname operations above are
+unchanged.
 
 #### Physical identity for bounded document loading (provisional)
 

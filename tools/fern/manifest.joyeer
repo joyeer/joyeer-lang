@@ -178,10 +178,27 @@ func validArtifactModuleName(name: String): Bool {
     return validModuleName(name: name) && manifestSourcePath(path: name)
 }
 
-func artifactModuleNamesEqual(first: String, second: String): Bool {
-    if System.isWindows() { return manifestAsciiEqual(first: first, second: second) }
-    return first == second
+@platform(macos)
+func artifactModuleDirectory(name: String): String {
+    // macOS treats a directory ending in .app as a bundle. A hyphen
+    // cannot occur in a logical module name, so this mapping is reversible.
+    var directory = ""
+    for byte in name.utf8() {
+        directory = directory + if byte == b'.' { "-" } else { byteToString(value: byte) }
+    }
+    return directory
 }
+
+@platform(windows, linux)
+func artifactModuleDirectory(name: String): String { return name }
+
+@platform(windows, macos)
+func artifactModuleNamesEqual(first: String, second: String): Bool {
+    return manifestAsciiEqual(first: first, second: second)
+}
+
+@platform(linux)
+func artifactModuleNamesEqual(first: String, second: String): Bool { return first == second }
 
 func manifestSourceKey(path: String): String {
     // A lexical duplicate key only. Physical aliases and Unicode filesystem

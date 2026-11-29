@@ -307,10 +307,10 @@ func printHelp() {
         "  fern --version\n" +
         "  fern init <directory> --name <module> [--kind source|bin|test] [--output <name>]\n" +
         "  fern check|build|run|test [--compiler <path>] [project options] [--module <name>]\n" +
-        "  fern clean [--manifest-path <project.toml> OR --workspace <workspace.toml>] [--module <name>] [--release] (Linux)\n" +
-        "  fern lock [--manifest-path <project.toml> OR --workspace <workspace.toml>] [--compiler <path>] (Linux)\n" +
+        "  fern clean [--manifest-path <project.toml> OR --workspace <workspace.toml>] [--module <name>] [--release] (Linux and macOS)\n" +
+        "  fern lock [--manifest-path <project.toml> OR --workspace <workspace.toml>] [--compiler <path>] (Linux and macOS)\n" +
         "  --offline forbids package transport; --frozen keeps the existing lock and may fetch exact missing bytes.\n" +
-        "  --cache-toolchain <identity-file> opts into cached Linux native builds with a sealed toolchain.\n" +
+        "  --cache-toolchain <identity-file> opts into cached native builds with a sealed toolchain on Linux and macOS.\n" +
         "Project options: --manifest-path <project.toml> OR --workspace <workspace.toml>, --release, --verbose\n" +
         "build --bin-dir <dir>: write each built executable to <dir>/<output> in place (no build-N generation).\n" +
         "Default input: project.toml in the current directory; no upward discovery.\n" +
@@ -321,6 +321,7 @@ func printHelp() {
         "then absolute PATH directories. No shell is used.\n" +
         "Debug: -O0 -gfull (macOS native: -gauto). Release: -O2 -g0. Selected modules always rebuild.\n" +
         "Outputs: target/<profile>/<module>/build-1 through build-128; no automatic cleanup.\n" +
+        "On macOS, dots in the module directory name become hyphens (sample.app -> sample-app).\n" +
         "Limits: 65536 bytes/manifest, 4096 bytes/string, 256 members, 1024 entries/array.\n" +
         "Status: 0 success, 1 manifest/build/host failure, 2 usage/selection error.")
 }

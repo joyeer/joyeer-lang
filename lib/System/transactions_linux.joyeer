@@ -1,37 +1,11 @@
 import Foundation
 
-// Linux directory handles keep each lookup relative to an open parent.
-
-public struct DirectoryAnchor {
-    let handle: Int
-
-    deinit() {
-        if self.handle >= 0 { nativeClose(handle: self.handle) }
-    }
-}
-
-public func noDirectoryAnchor(): DirectoryAnchor { return DirectoryAnchor(handle: -1) }
-public func hasDirectoryAnchor(parent: borrowing DirectoryAnchor): Bool { return parent.handle >= 0 }
-
 private let resolveNoLinks: Int = 0x04
 private let noCrossMount: Int = 0x01
 private let nonblocking: Int = 0x800
 private let closeOnExec: Int = 0x80000
 private let noControllingTerminal: Int = 0x100
 private let pathOnly: Int = 0x200000
-
-@platform(linux)
-private func childName(name: String): Result<[UInt8], FileSystemError> {
-    if name == "." || name == ".." || name.count > 255 {
-        return .Err(.InvalidPath(invalidInputCode()))
-    }
-    for byte in name.utf8() {
-        if byte == b'/' || byte == b'\\' || byte == b':' {
-            return .Err(.InvalidPath(invalidInputCode()))
-        }
-    }
-    return encodePath(path: name)
-}
 
 @platform(linux)
 private func openRelative(parent: Int, name: [UInt8], flags: Int, mode: Int, resolution: Int): Int {
@@ -54,9 +28,8 @@ private func openRelative(parent: Int, name: [UInt8], flags: Int, mode: Int, res
     }
     return status
 }
-
 @platform(linux)
-private func childMetadata(parent: borrowing DirectoryAnchor, name: [UInt8]): Int {
+func childMetadata(parent: borrowing DirectoryAnchor, name: [UInt8]): Int {
     let noFollow = if onArm() { 32768 } else { 131072 }
     let handle = openChild(parent: parent, name: name, flags: pathOnly | noFollow, mode: 0)
     if handle < 0 { return handle }
@@ -74,12 +47,6 @@ private func openChild(parent: borrowing DirectoryAnchor, name: [UInt8], flags: 
 }
 
 @platform(linux)
-private func anchor(status: Int): Result<DirectoryAnchor, FileSystemError> {
-    if status < 0 { return .Err(failure(code: 0 - status)) }
-    return .Ok(DirectoryAnchor(handle: status))
-}
-
-@platform(linux)
 public func openDirectoryAnchor(path: String): Result<DirectoryAnchor, FileSystemError> {
     let name = encodePath(path: path)?
     return anchor(status: openRelative(parent: -100, name: name, flags: directoryFlag(),
@@ -90,12 +57,6 @@ public func openDirectoryAnchor(path: String): Result<DirectoryAnchor, FileSyste
 public func openChildDirectory(parent: borrowing DirectoryAnchor,
     name: String): Result<DirectoryAnchor, FileSystemError> {
     return anchor(status: openChild(parent: parent, name: childName(name: name)?, flags: directoryFlag(), mode: 0))
-}
-
-@platform(linux)
-private func transactionStatus(status: Int): Result<Void, FileSystemError> {
-    if status < 0 { return .Err(failure(code: 0 - status)) }
-    return .Ok(())
 }
 
 @platform(linux)
@@ -136,16 +97,6 @@ public func listChildEntries(parent: borrowing DirectoryAnchor, maximum: Int): R
         }
     }
     return .Ok(names)
-}
-
-@platform(linux)
-public func childFileKind(parent: borrowing DirectoryAnchor, name: String): Result<FileKind, FileSystemError> {
-    let tag = childMetadata(parent: parent, name: childName(name: name)?)
-    if tag < 0 { return .Err(failure(code: 0 - tag)) }
-    if tag == 0 { return .Ok(.File) }
-    if tag == 1 { return .Ok(.Directory) }
-    if tag == 2 { return .Ok(.Symlink) }
-    return .Ok(.Other)
 }
 
 @platform(linux)
@@ -207,12 +158,6 @@ public func sealChildFile(parent: borrowing DirectoryAnchor, name: String): Resu
     }
     let code = firstFailure(work: 0 - status, closed: nativeClose(handle: handle))
     return transactionStatus(status: 0 - code)
-}
-
-@platform(linux)
-public func writeChildFileNew(parent: borrowing DirectoryAnchor, name: String,
-    contents: String): Result<Void, FileSystemError> {
-    return writeChildFileRangeNew(parent: parent, name: name, contents: contents, start: 0, length: contents.count)
 }
 
 @platform(linux)
@@ -278,7 +223,7 @@ private func moveChildFile(parent: borrowing DirectoryAnchor, source: String,
 }
 
 @platform(linux)
-private func renameChild(parent: borrowing DirectoryAnchor, source: [UInt8],
+func renameChild(parent: borrowing DirectoryAnchor, source: [UInt8],
     destination: [UInt8], replace: Bool): Int {
     return renameBetween(parent: parent, source: source, target: parent, destination: destination, replace: replace)
 }
@@ -352,16 +297,7 @@ private func cacheIdentityFromHandle(handle: Int): Result<String, FileSystemErro
     if (mask & 961) != 961 || mode != 32768 {
         return .Err(.Other(invalidInputCode()))
     }
-    let digits = "0123456789abcdef"
-    var text = ""
-    for offset in [32, 40, 96, 104, 112, 120, 136] {
-        let word = hostWord(bytes: info, offset: offset)
-        for index in 0..<16 {
-            let nibble = ((word >> ((15 - index) * 4)) & 15) as Int
-            text = text + byteToString(value: digits[nibble])
-        }
-    }
-    return .Ok(text)
+    return .Ok(cacheIdentityWords(info: info, offsets: [32, 40, 96, 104, 112, 120, 136]))
 }
 
 @platform(linux)
@@ -390,12 +326,6 @@ private func canonicalLinuxPath(path: String, directory: Bool): Result<String, F
     return linked
 }
 
-// A post-rename sync failure is distinct: the destination may already be visible.
-public enum PublicationError {
-    NotPublished(FileSystemError),
-    DurabilityUnconfirmed(FileSystemError),
-}
-
 @platform(linux)
 private func syncPublicationSource(parent: borrowing DirectoryAnchor,
     name: [UInt8]): Result<Void, FileSystemError> {
@@ -410,34 +340,4 @@ private func syncPublicationSource(parent: borrowing DirectoryAnchor,
     if tag == 0 { status = syncDescriptor(handle: handle) }
     let code = firstFailure(work: 0 - status, closed: nativeClose(handle: handle))
     return transactionStatus(status: 0 - code)
-}
-
-@platform(linux)
-public func publishChildFile(parent: borrowing DirectoryAnchor, source: String,
-    destination: String, replace: Bool): Result<Void, PublicationError> {
-    if parent.handle < 0 || source == destination {
-        return .Err(.NotPublished(.InvalidPath(invalidInputCode())))
-    }
-    let from = match childName(name: source) {
-        .Ok(bytes) => bytes,
-        .Err(error) => { return .Err(.NotPublished(error)) },
-    }
-    let to = match childName(name: destination) {
-        .Ok(bytes) => bytes,
-        .Err(error) => { return .Err(.NotPublished(error)) },
-    }
-    match syncPublicationSource(parent: parent, name: from) {
-        .Ok(_) => {},
-        .Err(error) => { return .Err(.NotPublished(error)) },
-    }
-    let destinationKind = childMetadata(parent: parent, name: to)
-    if destinationKind != 0 && destinationKind != -2 {
-        let code = if destinationKind < 0 { 0 - destinationKind } else { invalidInputCode() }
-        return .Err(.NotPublished(failure(code: code)))
-    }
-    let status = renameChild(parent: parent, source: from, destination: to, replace: replace)
-    if status < 0 { return .Err(.NotPublished(failure(code: 0 - status))) }
-    let synchronized = syncDescriptor(handle: parent.handle)
-    if synchronized < 0 { return .Err(.DurabilityUnconfirmed(failure(code: 0 - synchronized))) }
-    return .Ok(())
 }
