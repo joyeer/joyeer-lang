@@ -129,7 +129,14 @@ Values and addresses are different `ValueCategory` values. Mutable local
 storage uses `alloc_stack`, `load`, and `store`. Ordinary borrowing parameters
 enter by value and are shallow-stored in nonowning local slots; this is not a
 recursive owned copy. `inout` parameters and arguments are
-addresses, preserving aliasing instead of silently copying them.
+addresses, so the callee writes the caller's storage instead of a silent copy.
+The Law of Exclusivity ([spec §4.4](../../specs/04-memory.md#44-the-law-of-exclusivity))
+gives each address argument the only access to its storage for the whole call,
+and the backend marks address parameters `noalias`. A `call` to a Joyeer
+function and a `call_indirect` therefore must not pass overlapping storage to two
+address parameters. The verifier rejects the same address value in two operands;
+distinct addresses into one place are the frontend's exclusivity check to reject,
+so IR built by hand must keep the rule itself.
 `consuming` parameters enter by value but become owned local storage in the
 callee; its normal/early-return cleanup destroys them unless ownership moves
 onward.

@@ -1,0 +1,56 @@
+// Address parameters are `noalias` in LLVM (spec 4.4, docs/impl/backend.md): a mutating receiver that is an array
+// element and hands `self` to the runtime through `append`, then reads other fields; an `inout` parameter reached
+// through a function value; a recursive `inout` call; and a deinit that reads `self` after runtime calls. The output
+// must be the same at every optimization level.
+struct Stack {
+    var items: [Int]
+    var pushes: Int
+    mutating func push(value: Int) {
+        &self.items.append(element: value)
+        &self.pushes = self.pushes + 1
+    }
+}
+
+struct Label {
+    var name: String
+    var id: Int
+    deinit() {
+        let text = self.name + "!"
+        print(value: text)
+        print(value: self.id + text.count)
+    }
+}
+
+func pushPair(stack: inout Stack, value: Int): Int {
+    &stack.push(value: value)
+    &stack.push(value: value + 1)
+    return stack.items.count * 10 + stack.pushes
+}
+
+func countDown(value: inout Int, steps: Int) {
+    if steps == 0 { return }
+    &value = value + steps
+    countDown(value: &value, steps: steps - 1)
+}
+
+func main() {
+    var stacks: [Stack] = [Stack(items: [], pushes: 0), Stack(items: [], pushes: 0)]
+    &stacks[1].push(value: 4)
+    &stacks[1].push(value: 5)
+    print(value: stacks[1].items.count)
+    print(value: stacks[1].pushes)
+    print(value: stacks[1].items[1])
+    print(value: stacks[0].pushes)
+
+    let f = pushPair
+    var single = Stack(items: [], pushes: 0)
+    print(value: f(&single, 7))
+    print(value: single.items[1])
+
+    var total = 0
+    countDown(value: &total, steps: 4)
+    print(value: total)
+
+    let label = Label(name: "tag", id: 5)
+    print(value: label.id)
+}

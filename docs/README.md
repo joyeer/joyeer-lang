@@ -73,6 +73,7 @@ iteration, a progress log, and deletion once every item is done. Start from the
 | Plan | Topic |
 |---|---|
 | [0001](plan/0001-package-manager.md) | Package manager: native and release gates, cache publication and cleanup, remote packages |
+| [0014](plan/0014-systems-language-readiness.md) | Language review follow-up: views, explicit copies, hashing, closures, the `unsafe` tier, backend optimizations, AI tooling |
 
 ## Decisions
 
@@ -120,6 +121,7 @@ in the spec.
 | [0036](decisions/0036-fern-remote-package-locking.md) | Remote package identity, integrity, locking, and offline/frozen modes (proposed) |
 | [0037](decisions/0037-fern-cache-publication.md) | Cache input identity, generation publication, and anchored cleanup (proposed) |
 | [0038](decisions/0038-scoped-native-memory.md) | Scoped native byte extents, explicit adapters, and resource ownership |
+| [0039](decisions/0039-non-escaping-views.md) | Non-escaping `StringView` and `Span<T>` views with compiler-tracked dependencies (proposed) |
 
 ## Conventions
 

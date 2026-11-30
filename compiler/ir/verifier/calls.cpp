@@ -17,6 +17,19 @@ ValueCategory effectCategory(syntax::AccessEffect effect) {
             : ValueCategory::value;
 }
 
+// Whether one address value is passed to two parameters of a call. The backend marks address parameters of a Joyeer
+// function `noalias`, which the Law of Exclusivity (spec 4.4) justifies, so such a call would be undefined behavior.
+// The rule compares value IDs only; distinct addresses into one place are the frontend's exclusivity check to reject.
+bool repeatsAnAddress(const std::vector<ValueId>& ids, const std::vector<const Value*>& operands, size_t first) {
+    for (size_t left = first; left < ids.size() && left < operands.size(); ++left) {
+        if (operands[left] == nullptr || operands[left]->category != ValueCategory::address) continue;
+        for (size_t right = left + 1; right < ids.size(); ++right) {
+            if (ids[right] == ids[left]) return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 // A direct call matches its callee's parameters and result; C bindings and literal factories
@@ -80,6 +93,10 @@ void FunctionVerifier::verifyCall(const InstructionSite& site) {
                 block.id,
                 location,
                 "call arguments or result do not match callee signature");
+    }
+    if (!callee.nativeBinding.has_value() && repeatsAnAddress(instruction.operands, operands, 0)) {
+        report(VerificationErrorId::callMismatch, functionId, block.id, location,
+               "call passes one address to two parameters");
     }
     // A call that cannot return ends its block (decision 0020).
     const auto* calleeResult = types.contains(callee.resultType) ? types.at(callee.resultType) : nullptr;
@@ -188,6 +205,10 @@ void FunctionVerifier::verifyIndirectCall(const InstructionSite& site) {
     if (!matches) {
         report(VerificationErrorId::callMismatch, functionId, block.id, location,
                "call_indirect arguments or result do not match the function type");
+    }
+    if (repeatsAnAddress(instruction.operands, operands, 1)) {
+        report(VerificationErrorId::callMismatch, functionId, block.id, location,
+               "call_indirect passes one address to two parameters");
     }
     // A call that cannot return ends its block.
     if (isNever && (index + 1 >= block.instructions.size() ||
