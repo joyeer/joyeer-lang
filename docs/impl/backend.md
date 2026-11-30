@@ -538,7 +538,34 @@ exhaustiveness. Tag branches precede payload interpretation, including nested
 patterns; the type checker accounts for refutable payload coverage.
 
 Internal Joyeer calls pass value parameters/results as their LLVM types;
-address parameters use pointers. Runtime C calls follow a separate convention:
+address parameters use pointers.
+
+Joyeer function definitions and calls through function values share their
+attributes, which come from the signature alone (`signatureAttributes`):
+
+- `nounwind`, because a panic ends the process and nothing unwinds.
+- `noalias` on each address parameter: an `inout` or `initializing`
+  argument, a `mutating` receiver, or a deinit's value. The
+  [Law of Exclusivity](../../specs/04-memory.md#44-the-law-of-exclusivity)
+  gives the call the only access to that storage until it returns. C exports
+  take scalars only, so no C caller supplies such a pointer.
+
+Neither attribute changes the calling convention.
+
+Every function the backend defines, including the generated ownership helpers
+and the entry adapters, is `nounwind` and keeps an asynchronous unwind table
+(`uwtable`, also set as the module flag) for debuggers, profilers and crash
+dumps. Imported C functions are not marked `nounwind`; they keep their ABI
+attributes and `noreturn` where their result is `Never`.
+
+Any new way to form an address, such as `for &x in` (§6.3), user `yield`
+accessors (§4.5.2), the views of
+[decision 0039](../decisions/0039-non-escaping-views.md), or borrowed aggregates
+passed by pointer, must keep the rule that one call never receives overlapping
+storage through two address parameters. Otherwise the result is undefined
+behavior that only an optimized build shows.
+
+Runtime C calls follow a separate convention:
 LLVM decomposes strings and collection handles into pointers/counts, or uses
 out-pointers for aggregate results rather than passing C structs by value.
 This avoids target-specific C aggregate calling-convention drift.
@@ -756,3 +783,31 @@ measures compiler overhead and existing-program footprint, not the cost of
 many instantiations. No additional cost budget or automatic CI/fern report
 archiving is introduced on this evidence. Program `-O2` here does not
 constitute Release-host or full-platform acceptance.
+
+### Function attribute sample
+
+On native Windows x64 on 2026-11-30, two Release compilers built from the same
+tree with MSVC and LLVM/LLD 22.1.8 compared `ff2737be` with the `nounwind`,
+`noalias` and `uwtable` attributes described in
+[section 3](#3-llvm-type-and-abi-mapping). Both built the array, dictionary
+and string programs of [tests/perf](../../tests/perf/README.md) at `-O0` and
+`-O2` with `-g0`, and each script's `measure` command ran 15 interleaved pairs.
+
+- No workload got faster. Every dictionary and string ratio was between 0.994
+  and 1.007, and executable sizes were byte-identical.
+- `array_index` at `-O2` measured 1.060 (95% interval 1.055 to 1.068). Its hot
+  loop is instruction-for-instruction identical in both executables, and the
+  code moved by 16 bytes, so this is a code-placement effect, not a code
+  change.
+- `array_nested_destroy` at `-O2` measured 1.022. Its destroy loop changed
+  register allocation.
+
+The attributes do not help these loops because element addresses are integers
+turned into pointers. After each element store, the loop reloads the array's
+count and data pointer from the stack, because LLVM cannot prove that the
+store did not overwrite the array header. A parameter attribute does not
+survive that once the loop is inlined. Typed element pointers with provenance
+would remove the reload ([plan 0014](../plan/0014-systems-language-readiness.md),
+Phase 5).
+
+This is one machine and one configuration, not a cross-platform claim.

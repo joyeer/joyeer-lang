@@ -70,8 +70,8 @@ record and a spec amendment.
 - **Tasks cannot share read-only data, and each task is one OS thread**
   ([§21](../../specs/21-concurrency.md)).
 - **The backend misses easy optimizations.**
-  - It emits no `noalias`, `nounwind`, `readonly`, `nocapture` or
-    `dereferenceable` attributes.
+  - It emits `nounwind` on every function and `noalias` on address
+    parameters, but no `readonly`, `nocapture` or `dereferenceable`.
   - Borrowed aggregates are passed by value.
   - Enum tags are `i32`, with no niche layout.
   - Every `deinit` type carries a `$live` byte that is checked at run time.
@@ -110,12 +110,25 @@ for one session, split it in this list before starting it.
   output only if a consumer needs it.
 - [ ] Record a backend performance baseline for the web-server example and the
   library benchmarks.
-- [ ] Emit `nounwind` on every function, and `noalias` on `inout` parameters,
+- [x] Emit `nounwind` on every function, and `noalias` on `inout` parameters,
   which the Law of Exclusivity
   ([§4.4](../../specs/04-memory.md#44-the-law-of-exclusivity)) guarantees.
   Get an `ir-backend-reviewer` review and record a performance comparison.
+  Evidence: `LLVMBackendTest.MarksEveryDefinedFunctionNounwindWithAsyncUnwindTables`,
+  `LLVMBackendTest.MarksExclusiveAddressParametersNoalias`,
+  `IRModelTest.RejectsOneAddressPassedToTwoParametersOfACall` and
+  `E2EExclusiveAddressParameters` at `-O0` to `-O3`; `ir-backend-reviewer`
+  found nothing blocking. On Windows x64, `scripts/validate.py` passed with
+  no retries: Debug CTest 2332/2332, Release CTest 2331/2331, and
+  `fern test` 7/7 in both. The
+  [measurement](../impl/backend.md#function-attribute-sample) shows no
+  speedup. Windows ARM64, Linux and macOS have not been validated.
 - [ ] Emit `readonly`, `nocapture` and `dereferenceable` wherever lowering can
-  prove them. Get an `ir-backend-reviewer` review.
+  prove them. Get an `ir-backend-reviewer` review. Because `noalias` gave no
+  speedup, measure before choosing which to emit.
+- [ ] Copy `signatureAttributes` to direct call sites explicitly, instead of
+  copying the callee's whole attribute list, which works today only because
+  `uwtable` is added after every body is emitted.
 - [ ] Pass borrowed aggregates above a size threshold by pointer, marked
   `readonly noalias`. Check that compile time for derived `==` improves.
 - [ ] Bind string literals to the compiler's built-in symbols, so that a user
@@ -196,9 +209,9 @@ for one session, split it in this list before starting it.
 - [ ] Write a decision record for error conversion in `?`, so that wrapping
   one error does not need a `match`. Amend
   [§8](../../specs/08-error-handling.md) and implement it.
-- [ ] Write a decision record for byte literals such as `b'\n'`. Amend
-  [§1](../../specs/01-lexical.md), implement them, and replace the hand-written
-  byte constants in the examples.
+- [ ] Replace the 24 hand-written `UInt8` byte constants in the web-server
+  example with the byte literals that [§1](../../specs/01-lexical.md) already
+  defines, such as `b'\n'`.
 - [ ] Write a decision record for string interpolation, then implement it.
 - [ ] Write a decision record that settles the `&` rule: one rule for argument
   markers and assignment. Compare the options on the evaluation suite.
@@ -216,7 +229,10 @@ for one session, split it in this list before starting it.
 - [ ] Implement typed pointers in the `unsafe` tier. Get an
   `ir-backend-reviewer` review.
 - [ ] Replace the `Int` addresses and `inttoptr` in the runtime with the typed
-  pointer intrinsic, and check that alias analysis improves.
+  pointer intrinsic, and check that alias analysis improves. The
+  [function attribute sample](../impl/backend.md#function-attribute-sample)
+  shows the target: `array_index` reloads the array header after every
+  element store.
 - [ ] Write a decision record for `@repr(C)` structs, then implement them in
   [§19](../../specs/19-c-interop.md).
 - [ ] Write a decision record for C function-pointer callbacks, then implement
@@ -288,5 +304,11 @@ for one session, split it in this list before starting it.
 
 ## Progress log
 
+- 2026-11-30: Emitted `nounwind`, `uwtable` and `noalias` on address
+  parameters. Added a verifier rule against one address passed to two
+  parameters. Recorded a neutral performance sample, and added the
+  direct-call attribute item. Corrected the byte-literal item: `b'\n'`
+  already exists. Windows x64 `scripts/validate.py` passed in Debug and
+  Release.
 - 2026-11-30: Created the plan from the language review. Decision 0039 is
   drafted and reviewed by `language-designer`.

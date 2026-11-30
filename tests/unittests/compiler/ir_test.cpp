@@ -618,6 +618,52 @@ TEST(IRModelTest, ReportsCallSignatureMismatches) {
     EXPECT_TRUE(hasError(verification, VerificationErrorId::callMismatch));
 }
 
+// The backend marks every address parameter `noalias` (exclusivity, spec 4.4), so one call may not pass the same
+// address to two parameters: that would be undefined behavior only an optimized build exposes.
+TEST(IRModelTest, RejectsOneAddressPassedToTwoParametersOfACall) {
+    const auto build = [](ValueId second) {
+        auto module = validAddModule();
+        Function pair;
+        pair.id = 1;
+        pair.name = "pair";
+        pair.parameters = {
+            Parameter { Value { 0, 1, ValueCategory::address }, std::nullopt, "a", true, {} },
+            Parameter { Value { 1, 1, ValueCategory::address }, std::nullopt, "b", true, {} },
+        };
+        pair.resultType = 0;
+        pair.entry = 0;
+        pair.blocks = { BasicBlock { 0, "entry", { Instruction { Opcode::ret } } } };
+        module.functions.push_back(std::move(pair));
+
+        Function caller;
+        caller.id = 2;
+        caller.name = "caller";
+        caller.resultType = 0;
+        caller.entry = 0;
+        caller.blocks = {
+            BasicBlock {
+                0,
+                "entry",
+                {
+                    Instruction { Opcode::stackAllocate, Value { 0, 1, ValueCategory::address } },
+                    Instruction { Opcode::zeroInitialize, std::nullopt, { 0 } },
+                    Instruction { Opcode::stackAllocate, Value { 1, 1, ValueCategory::address } },
+                    Instruction { Opcode::zeroInitialize, std::nullopt, { 1 } },
+                    Instruction { Opcode::call, std::nullopt, { 0, second }, {}, FunctionId { 1 } },
+                    Instruction { Opcode::ret },
+                },
+            },
+        };
+        module.functions.push_back(std::move(caller));
+        return module;
+    };
+
+    const auto distinct = Verifier().verify(build(1));
+    EXPECT_TRUE(distinct.succeeded()) << dump(distinct);
+    const auto repeated = Verifier().verify(build(0));
+    EXPECT_TRUE(hasError(repeated, VerificationErrorId::callMismatch)) << dump(repeated);
+}
+
 TEST(IRModelTest, ClassifiesNestedTypesThatRequireDestruction) {
     Module module;
     module.types = {

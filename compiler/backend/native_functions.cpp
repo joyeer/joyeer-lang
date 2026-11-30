@@ -300,8 +300,10 @@ bool Builder::emitInstruction(const ir::Instruction& instruction) {
             for (size_t index = 1; index < instruction.operands.size(); ++index) {
                 arguments.push_back(argument(index));
             }
-            result = builder.CreateCall(signatureType(values.at(instruction.operands[0]).type),
-                    argument(0), arguments);
+            const auto functionType = values.at(instruction.operands[0]).type;
+            auto* call = builder.CreateCall(signatureType(functionType), argument(0), arguments);
+            call->setAttributes(signatureAttributes(functionType));
+            result = call;
             break;
         }
         case Opcode::constructStruct:

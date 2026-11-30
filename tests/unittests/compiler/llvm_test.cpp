@@ -552,7 +552,7 @@ print(value: input)
 
     ASSERT_TRUE(result.succeeded()) << joyeer::llvmbackend::dump(result.diagnostics);
     EXPECT_NE(result.text.find("define void @joyeer_fn_"), std::string::npos);
-    EXPECT_NE(result.text.find(") !dbg !"), std::string::npos);
+    EXPECT_TRUE(std::regex_search(result.text, std::regex(R"(\) #[0-9]+ !dbg !)"))) << result.text;
     EXPECT_NE(result.text.find(", !dbg !"), std::string::npos);
     EXPECT_NE(result.text.find("!llvm.dbg.cu = !{"), std::string::npos);
     EXPECT_NE(result.text.find("emissionKind: LineTablesOnly"), std::string::npos);
@@ -654,8 +654,10 @@ print(value: text)
 
     ASSERT_TRUE(result.succeeded()) << joyeer::llvmbackend::dump(result.diagnostics);
     EXPECT_NE(result.text.find("define internal void @joyeer_destroy_type_"), std::string::npos);
-    EXPECT_NE(result.text.find("define i64 @joyeer_main(ptr %args) {"), std::string::npos);
-    EXPECT_EQ(result.text.find("define i64 @joyeer_main(ptr %args) !dbg"), std::string::npos);
+    EXPECT_TRUE(std::regex_search(result.text, std::regex(R"(define i64 @joyeer_main\(ptr %args\) #[0-9]+ \{)")))
+            << result.text;
+    EXPECT_FALSE(std::regex_search(result.text, std::regex(R"(define i64 @joyeer_main\(ptr %args\)[^\n]*!dbg)")))
+            << result.text;
     const auto helper = result.text.find("define internal void @joyeer_destroy_type_");
     const auto helperHeaderEnd = result.text.find('\n', helper);
     ASSERT_NE(helperHeaderEnd, std::string::npos);
@@ -1205,9 +1207,140 @@ TEST_F(LLVMBackendTest, StringByteReadsCallTheInlinedPreludeFromTheirLocation) {
     ASSERT_TRUE(std::regex_search(result.text, definition,
             std::regex("define internal i8 @" + callee + R"(\([^)]*\) (#[0-9]+))")))
             << result.text;
-    EXPECT_NE(result.text.find("attributes " + definition[1].str() + " = { alwaysinline }"), std::string::npos)
+    EXPECT_NE(result.text.find("attributes " + definition[1].str() + " = { alwaysinline nounwind uwtable }"),
+            std::string::npos)
             << result.text;
     EXPECT_NE(result.text.find("c\"string index out of bounds\\00\""), std::string::npos) << result.text;
+}
+
+// The attribute set of each function definition in emitted LLVM text, keyed by the function's name.
+std::vector<std::pair<std::string, std::string>> definitionAttributes(const std::string& text) {
+    std::vector<std::pair<std::string, std::string>> definitions;
+    const std::regex define(R"(\ndefine [^\n]*@([A-Za-z0-9_.]+)\([^\n]*\)([^\n{]*)\{)");
+    for (std::sregex_iterator match(text.begin(), text.end(), define), end; match != end; ++match) {
+        std::smatch group;
+        const auto suffix = (*match)[2].str();
+        std::string attributes;
+        if (std::regex_search(suffix, group, std::regex(R"(#([0-9]+))"))) {
+            const auto start = text.find("\nattributes #" + group[1].str() + " = {");
+            if (start != std::string::npos) attributes = text.substr(start, text.find('\n', start + 1) - start);
+        }
+        definitions.emplace_back((*match)[1].str(), attributes);
+    }
+    return definitions;
+}
+
+// A panic ends the process and nothing unwinds (spec §8), so every function the backend defines, generated
+// ownership helpers and the entry wrapper included, is `nounwind`. Each keeps an asynchronous unwind table, so
+// debuggers, profilers and crash dumps can still walk the stack.
+TEST_F(LLVMBackendTest, MarksEveryDefinedFunctionNounwindWithAsyncUnwindTables) {
+    for (const auto level : { joyeer::OptimizationLevel::O0, joyeer::OptimizationLevel::O2 }) {
+        SCOPED_TRACE(static_cast<int>(level));
+        ASSERT_NO_FATAL_FAILURE(emit(R"JOYEER(struct Box {
+    var text: String
+}
+func wrap(text: String): Box {
+    return Box(text: text)
+}
+func main() {
+    let box = wrap(text: "boxed")
+    print(value: box.text)
+}
+)JOYEER", false, { false, joyeer::DebugInfoFormat::dwarf, level }));
+        ASSERT_TRUE(result.succeeded()) << joyeer::llvmbackend::dump(result.diagnostics);
+        const auto definitions = definitionAttributes(result.text);
+        ASSERT_FALSE(definitions.empty()) << result.text;
+        bool sawOwnershipHelper = false;
+        bool sawEntryWrapper = false;
+        for (const auto& [name, attributes] : definitions) {
+            sawOwnershipHelper |= name.rfind("joyeer_destroy_type_", 0) == 0;
+            sawEntryWrapper |= name == "joyeer_main";
+            EXPECT_NE(attributes.find(" nounwind"), std::string::npos) << name << ": " << attributes;
+            EXPECT_NE(attributes.find(" uwtable"), std::string::npos) << name << ": " << attributes;
+            EXPECT_EQ(attributes.find("uwtable(sync)"), std::string::npos) << name << ": " << attributes;
+        }
+        if (level == joyeer::OptimizationLevel::O0) {
+            EXPECT_TRUE(sawOwnershipHelper) << result.text;
+            EXPECT_TRUE(sawEntryWrapper) << result.text;
+        }
+    }
+}
+
+// The Law of Exclusivity (spec §4.4) gives an `inout` or `initializing` argument, a `mutating` receiver and a deinit's
+// value the only access to their storage for the whole call, so the parameter is `noalias`. Borrowed values arrive as
+// SSA values and get no pointer attribute. Imported C functions are not `nounwind`.
+TEST_F(LLVMBackendTest, MarksExclusiveAddressParametersNoalias) {
+    ASSERT_NO_FATAL_FAILURE(emit(R"JOYEER(struct Point {
+    var x: Int
+    var y: Int
+    mutating func bump(amount: UInt8) {
+        &self.x = self.x + (amount as Int)
+    }
+}
+struct Guard {
+    var id: Int
+    deinit() {
+        print(value: self.id)
+    }
+}
+func shift(point: inout Point, by: Int) {
+    &point.x = point.x + by
+}
+func reset(out: initializing Point) {
+    &out = Point(x: 0, y: 0)
+}
+func length(point: Point): Int {
+    return point.x + point.y
+}
+func main() {
+    var point: Point
+    reset(out: &point)
+    shift(point: &point, by: 2)
+    &point.bump(amount: 3)
+    print(value: length(point: point))
+    let guard = Guard(id: 7)
+}
+)JOYEER", false, { false, joyeer::DebugInfoFormat::dwarf, joyeer::OptimizationLevel::O0 }));
+    ASSERT_TRUE(result.succeeded()) << joyeer::llvmbackend::dump(result.diagnostics);
+    // The definition line of the function a call matching `call` (one capture: the callee) reaches.
+    const auto definitionOf = [&](const std::string& text, const std::string& call) -> std::string {
+        std::smatch found;
+        if (!std::regex_search(text, found, std::regex(call))) return {};
+        std::smatch line;
+        if (!std::regex_search(result.text, line,
+                    std::regex(R"(\ndefine [^\n]*@)" + found[1].str() + R"(\([^\n]*)"))) {
+            return {};
+        }
+        return line[0].str();
+    };
+    const auto shift = definitionOf(result.text, R"(call void @(joyeer_fn_[0-9]+)\(ptr (?:noalias )?%[A-Za-z0-9_.]+, i64 2\))");
+    EXPECT_TRUE(std::regex_search(shift, std::regex(R"(\(ptr noalias %[A-Za-z0-9_.]+, i64 %[A-Za-z0-9_.]+\))")))
+            << shift << "\n" << result.text;
+    const auto bump = definitionOf(result.text, R"(call void @(joyeer_fn_[0-9]+)\(ptr (?:noalias )?%[A-Za-z0-9_.]+, i8 3\))");
+    EXPECT_TRUE(std::regex_search(bump, std::regex(R"(\(ptr noalias %[A-Za-z0-9_.]+, i8 %[A-Za-z0-9_.]+\))")))
+            << bump << "\n" << result.text;
+    const auto reset = definitionOf(result.text, R"(call void @(joyeer_fn_[0-9]+)\(ptr (?:noalias )?%v[0-9]+\) #)");
+    EXPECT_TRUE(std::regex_search(reset, std::regex(R"(\(ptr noalias %[A-Za-z0-9_.]+\))")))
+            << reset << "\n" << result.text;
+    const auto length = definitionOf(result.text, R"(call i64 @(joyeer_fn_[0-9]+)\(%joyeer\.struct)");
+    EXPECT_TRUE(std::regex_search(length, std::regex(R"(\(%joyeer\.struct\.[0-9]+ %[A-Za-z0-9_.]+\))")))
+            << length << "\n" << result.text;
+    // The destroy helper of Guard calls its deinit with the value's address.
+    const auto deinit = definitionOf(result.text, R"(call void @(joyeer_fn_[0-9]+)\(ptr %value\))");
+    EXPECT_TRUE(std::regex_search(deinit, std::regex(R"(\(ptr noalias %[A-Za-z0-9_.]+\))")))
+            << deinit << "\n" << result.text;
+    // The C print import keeps its own attributes: no `nounwind`.
+    std::smatch print;
+    ASSERT_TRUE(std::regex_search(result.text, print,
+            std::regex(R"(\ndeclare void @joyeer_print_[a-z0-9_]+\(i64\)( #[0-9]+)?)")))
+            << result.text;
+    if (print[1].matched) {
+        const auto group = print[1].str().substr(1);
+        const auto start = result.text.find("\nattributes " + group + " = {");
+        ASSERT_NE(start, std::string::npos);
+        EXPECT_EQ(result.text.substr(start, result.text.find('\n', start + 1) - start).find("nounwind"),
+                std::string::npos) << result.text;
+    }
 }
 
 TEST_F(LLVMBackendTest, EmitsStringUtf8AsOwnedByteArray) {
@@ -1555,7 +1688,8 @@ TEST(LLVMOwnershipBackendTest, EmitsRecursiveOwnershipHelpersAndOperations) {
 
 // Function values (decision 0020): a call through a value is one indirect call, and it can only agree
 // with the callee because every Joyeer function definition carries no calling convention or attribute
-// beyond what its type implies.
+// beyond what its type implies: `noalias` on each address parameter and `nounwind`, both repeated at the
+// indirect call, plus the definition-only `uwtable`.
 TEST_F(LLVMBackendTest, CallsThroughFunctionValuesAreOneIndirectCall) {
     emit("func square(value: Int): Int { return value * value }\n"
          "func bump(count: inout Int) { &count = count + 1 }\n"
@@ -1569,16 +1703,24 @@ TEST_F(LLVMBackendTest, CallsThroughFunctionValuesAreOneIndirectCall) {
     ASSERT_TRUE(result.succeeded()) << joyeer::llvmbackend::dump(result.diagnostics);
     EXPECT_TRUE(std::regex_search(result.text, std::regex(R"(call i64 %[A-Za-z0-9_.]+\(i64 )")))
             << result.text;
-    EXPECT_TRUE(std::regex_search(result.text, std::regex(R"(call void %[A-Za-z0-9_.]+\(ptr )")))
+    std::smatch indirect;
+    ASSERT_TRUE(std::regex_search(result.text, indirect,
+            std::regex(R"(call void %[A-Za-z0-9_.]+\(ptr noalias %[A-Za-z0-9_.]+\) (#[0-9]+))")))
+            << result.text;
+    EXPECT_NE(result.text.find("attributes " + indirect[1].str() + " = { nounwind }"), std::string::npos)
             << result.text;
     std::istringstream lines(result.text);
     std::string line;
-    const std::regex plainDefinition(R"(^define (internal )?[a-z0-9{}, %.\[\]]+ @joyeer_fn_[0-9]+\([^)]*\) \{$)");
+    const std::regex plainDefinition(
+            R"(^define (internal )?[a-z0-9{}, %.\[\]]+ @joyeer_fn_[0-9]+\(((ptr noalias|[a-z0-9{}.%\[\]]+) %[A-Za-z0-9_.]+(, )?)*\) (#[0-9]+) \{$)");
     size_t definitions = 0;
     while (std::getline(lines, line)) {
         if (line.rfind("define", 0) != 0 || line.find("@joyeer_fn_") == std::string::npos) continue;
         ++definitions;
-        EXPECT_TRUE(std::regex_match(line, plainDefinition)) << line;
+        std::smatch definition;
+        ASSERT_TRUE(std::regex_match(line, definition, plainDefinition)) << line;
+        EXPECT_NE(result.text.find("attributes " + definition[5].str() + " = { nounwind uwtable }"),
+                std::string::npos) << line;
     }
     EXPECT_GE(definitions, 3u);
 }

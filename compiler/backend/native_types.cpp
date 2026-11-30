@@ -118,6 +118,17 @@ std::vector<Diagnostic> Builder::build() {
             }
             if (!source.isRuntimeObject) emitEntry();
         }
+        // Every function defined here is `nounwind`: Joyeer functions through their signature attributes, and the
+        // generated ownership helpers and entry adapters because they call only those and the runtime, where a panic
+        // ends the process. Each keeps an asynchronous unwind table, which `nounwind` alone would drop, for debuggers,
+        // profilers and crash dumps. Imported C functions keep their own attributes.
+        // The module flag gives the same table to functions that later passes create, such as sanitizer constructors.
+        module().setUwtable(llvm::UWTableKind::Async);
+        for (auto& defined : module()) {
+            if (defined.isDeclaration()) continue;
+            defined.setDoesNotThrow();
+            defined.setUWTableKind(llvm::UWTableKind::Async);
+        }
         if (debug) {
             debug->finalize();
             // Preserve the existing textual debug-intrinsic contract while
@@ -325,7 +336,7 @@ llvm::FunctionType* Builder::signatureType(
     return llvm::FunctionType::get(unit(result) ? builder.getVoidTy() : llvmType(result), types, false);
 }
 
-llvm::FunctionType* Builder::signatureType(ir::TypeId functionType) {
+std::vector<std::pair<ir::TypeId, ir::ValueCategory>> Builder::signatureParameters(ir::TypeId functionType) {
     const auto& info = type(functionType);
     std::vector<std::pair<ir::TypeId, ir::ValueCategory>> parameters;
     for (size_t index = 0; index < info.effects.size(); ++index) {
@@ -335,7 +346,31 @@ llvm::FunctionType* Builder::signatureType(ir::TypeId functionType) {
                         ? ir::ValueCategory::address
                         : ir::ValueCategory::value);
     }
-    return signatureType(parameters, info.arguments.back());
+    return parameters;
+}
+
+llvm::FunctionType* Builder::signatureType(ir::TypeId functionType) {
+    return signatureType(signatureParameters(functionType), type(functionType).arguments.back());
+}
+
+// A panic ends the process and nothing unwinds (spec 8), so no Joyeer function throws: `nounwind`. An address
+// parameter is an `inout` or `initializing` argument, a `mutating` receiver or a deinit's value; the Law of
+// Exclusivity (spec 4.4) gives the call the only access to that storage until it returns, so no other pointer
+// reaches it: `noalias`. A C export takes scalars only (spec 19.2), so no C caller supplies one.
+llvm::AttributeList Builder::signatureAttributes(
+        const std::vector<std::pair<ir::TypeId, ir::ValueCategory>>& parameters) {
+    auto attributes = llvm::AttributeList().addFnAttribute(context(), llvm::Attribute::NoUnwind);
+    for (size_t index = 0; index < parameters.size(); ++index) {
+        if (parameters[index].second == ir::ValueCategory::address) {
+            attributes = attributes.addParamAttribute(context(), static_cast<unsigned>(index),
+                    llvm::Attribute::NoAlias);
+        }
+    }
+    return attributes;
+}
+
+llvm::AttributeList Builder::signatureAttributes(ir::TypeId functionType) {
+    return signatureAttributes(signatureParameters(functionType));
 }
 
 llvm::Function* Builder::declareFunction(const ir::Function& function) {
@@ -348,6 +383,7 @@ llvm::Function* Builder::declareFunction(const ir::Function& function) {
             source.isRuntimeObject || function.runtimeContext || function.nativeBinding.has_value()
                     ? llvm::GlobalValue::InternalLinkage : llvm::GlobalValue::ExternalLinkage,
             "joyeer_fn_" + std::to_string(function.id), module());
+    declared->setAttributes(signatureAttributes(parameters));
     // A library array's element addressor is a bounds check and an address computation; every `a[i]`
     // calls it, so it is inlined even at -O0, where LLVM's default pipeline runs only this inliner
     // (decision 0026).

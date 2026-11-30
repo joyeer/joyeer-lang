@@ -1266,6 +1266,10 @@ none
             "9\n-4\n25\n2\nmade?\nhello!\n11\n-7\n81\n-2\n8\n121\n3\n36\n-12\n"
             0 1 2 3)
     add_joyeer_native_regression(
+            E2EExclusiveAddressParameters exclusive_address_parameters
+            "2\n2\n5\n0\n22\n8\n10\n5\ntag!\n9\n"
+            0 1 2 3)
+    add_joyeer_native_regression(
             E2EGenerics generics
             "14\n36\n1\n10\ndropping\n2\nafter drop\n3\ntally=seen\nticket\n14\nhihi\nhi\nempty\n1\n4\n3\n"
             0 1 2 3)

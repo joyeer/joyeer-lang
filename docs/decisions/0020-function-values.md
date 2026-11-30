@@ -237,10 +237,16 @@ value to one indirect call.
 helper over (effects, parameter types, result type), used both by function definitions and by indirect
 calls; any future per-function attribute must be derived from the type and repeated at indirect call
 sites. This holds today ([native_types.cpp](../../compiler/backend/native_types.cpp) `declareFunction`:
-`ccc`, no attributes; `inout` and `initializing` passed as `ptr`, `borrowing` and `consuming` by value; a
-unit or `Never` result as `void`), but only by convention. A mismatch would be undefined behavior that
+`ccc`; `inout` and `initializing` passed as `ptr`, `borrowing` and `consuming` by value; a unit or `Never`
+result as `void`; since 2026-11-30, `nounwind` and `noalias` on each `ptr` parameter, from
+`signatureAttributes`, which indirect calls also apply; neither attribute affects the ABI), but only by
+convention. A mismatch in the calling convention or an ABI attribute would be undefined behavior that
 the -O2 pipeline turns into `unreachable` after devirtualization, so a unit test asserts that Joyeer
-function definitions carry no calling convention or attribute beyond what the type implies. Taking a
+function definitions carry no calling convention or attribute beyond what the type implies. Two kinds of
+attribute fall outside that rule. A call site that omits an optimization attribute such as `noalias` or
+`nounwind` is harmless, but one that claims it falsely is undefined behavior, so such an attribute is valid
+only when every function of the type satisfies it. Definition-only attributes (`uwtable` on every
+definition, `alwaysinline` on chosen library functions) do not take part in the call. Taking a
 function's address also stops the optimizer from changing its convention, which it may otherwise do for
 internal functions.
 
@@ -337,7 +343,8 @@ not needed now; if Phase 4 finds that it is, it gets its own record.
   callee type, a non-addressable callee, a wrong argument count, a wrong operand category, a result
   present or missing, a `Never` call without `unreachable`, effect count and range in the type table.
 - **Backend:** a wire-format round trip of a function type and both instructions; Joyeer function
-  definitions carry no calling convention or attribute beyond what the type implies.
+  definitions carry no calling convention or call attribute beyond what the type implies (definition-only
+  attributes such as `uwtable` excepted).
 - **End to end, both optimization profiles:** function values in structs, enums, `Optional`, arrays and
   dictionary values; sent as a task input and through a channel, then called on the other thread; a
   call through a `Never` value; recursion through a value; a debug-info stepping and type-printing test.

@@ -95,10 +95,16 @@ private:
                                     const llvm::DataLayout& target);
     // The LLVM type of a Joyeer function: the one place its convention comes from, shared by function
     // definitions and calls through a function value (decision 0020). `inout` and `initializing`
-    // parameters are pointers; a unit or `Never` result is void. No attributes are added.
+    // parameters are pointers; a unit or `Never` result is void.
     llvm::FunctionType* signatureType(
             const std::vector<std::pair<ir::TypeId, ir::ValueCategory>>& parameters, ir::TypeId result);
     llvm::FunctionType* signatureType(ir::TypeId functionType);
+    // The attributes of a Joyeer function, derived from its signature alone and shared the same way: `nounwind`,
+    // and `noalias` on each address parameter. Neither changes the calling convention.
+    llvm::AttributeList signatureAttributes(
+            const std::vector<std::pair<ir::TypeId, ir::ValueCategory>>& parameters);
+    llvm::AttributeList signatureAttributes(ir::TypeId functionType);
+    std::vector<std::pair<ir::TypeId, ir::ValueCategory>> signatureParameters(ir::TypeId functionType);
     llvm::Function* declareFunction(const ir::Function& function);
     llvm::Function* declareNativeFunction(const ir::Function& function);
     llvm::Function* declareDarwinFcntl();
