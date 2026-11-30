@@ -192,7 +192,7 @@ Option **A**. Rules, subject to review:
 7. **Seam.** The `dict_type` role is required only when a program mentions a dictionary (`invalid-prelude` at first
    use). The role tests that mention one (`collection_roles_test.cpp`, the `Buffer<[String: Int]>` test) either
    declare a `Dict` in their replaced prelude or are rewritten in the same stage; the other replaced-prelude users
-   (`array-addressor-probe`, `tests/perf/*_library`) are checked. The prototype replaces the whole collections prelude,
+   (`array-addressor-probe`, `benchmark/workloads/*_library`) are checked. The prototype replaces the whole collections prelude,
    so it also contains a working array.
 
 ### Lowering of `&d[k] = v` (observable ordering)
@@ -233,7 +233,7 @@ calls and are removed only at cleanup.
   `-O2`. `hello` front-end time at most +15% (the collections prelude grows). A rerun rule and a missed-gate rule as
   in 0026 Section 4. The `-O0` risk is real on tiny dictionaries (sizes 1 and 4): the wrapper adds a key alloca, the
   24-byte receiver by value and the `Optional` construction in `dict_get`.
-- **Benchmarks first.** No dictionary baseline exists. `tests/perf` gains `dict_*` programs and flat probe pairs like
+- **Benchmarks first.** No dictionary baseline exists. `benchmark/workloads` gains `dict_*` programs and flat probe pairs like
   `array_index_flat`: lookup at sizes 1, 4, 16 and 64 with `Int` and `String` keys, hit and miss; insert with growth
   across 4 and 8; replacement; a literal with duplicates; nested destruction. A builtin-against-builtin run records the
   noise. The prototype measures lookup, `get`, growth and drop through explicit method calls; `dict_set` and the
@@ -349,6 +349,6 @@ Revision 4 has not been reviewed.
 
 ## Evidence
 
-The inventory above, the [benchmark harnesses](../../tests/perf/README.md#comparing-two-builds), and the
+The inventory above, the [benchmark harnesses](../../benchmark/README.md#comparing-two-builds), and the
 [collection validation](../impl/runtime.md#collection-validation). Prior art: 0024, 0025 (the access-mode lowering
 of the dictionary subscript), 0026 (the array switch, its measurement method and its lessons).

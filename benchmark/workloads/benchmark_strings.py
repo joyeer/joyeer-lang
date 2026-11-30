@@ -4,9 +4,9 @@ String operations moved from IR opcodes to the collections prelude's always-inli
 the machinery of benchmark_concurrency.py with the String workloads, so the opcode baseline and the prelude
 candidate are measured the same way:
 
-    python tests/perf/benchmark_strings.py build --debug-compiler <debug-joyeer> \
+    python benchmark/workloads/benchmark_strings.py build --debug-compiler <debug-joyeer> \
         --release-compiler <release-joyeer> --output-dir <new-directory>
-    python tests/perf/benchmark_strings.py measure --baseline-dir <baseline> \
+    python benchmark/workloads/benchmark_strings.py measure --baseline-dir <baseline> \
         [--candidate-dir <candidate>] --repetitions 15 --report <report.json>
 """
 

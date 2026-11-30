@@ -3,9 +3,9 @@
 This reuses the machinery of benchmark_concurrency.py with a different set of workloads, so the
 baseline of the builtin array and the candidate of the library array are measured the same way:
 
-    python tests/perf/benchmark_arrays.py build --debug-compiler <debug-joyeer> \
+    python benchmark/workloads/benchmark_arrays.py build --debug-compiler <debug-joyeer> \
         --release-compiler <release-joyeer> --output-dir <new-directory>
-    python tests/perf/benchmark_arrays.py measure --baseline-dir <baseline> \
+    python benchmark/workloads/benchmark_arrays.py measure --baseline-dir <baseline> \
         [--candidate-dir <candidate>] --repetitions 15 --report <report.json>
 """
 

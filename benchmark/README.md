@@ -1,7 +1,17 @@
-# Runtime performance baselines
+# Benchmarks
 
-These are not tests. They measure the runtime so a change to it (decision 0017, thread safety) can
+These are not tests, and none is registered with CTest. They measure the runtime and the generated
+code so a change (decision 0017, thread safety, and the collection and equality decisions since) can
 be compared against a baseline on the same machine and configuration.
+
+| Directory | Contents |
+|---|---|
+| [runtime/](runtime/) | `runtime_benchmark.cpp`: the runtime measured through its C ABI |
+| [c-interop/](c-interop/) | `indirect-benchmark.c`: an indirect call from Joyeer against the same loop in C |
+| [workloads/](workloads/) | Joyeer programs that print one checksum, the Python scripts that build and compare them, and the `array-addressor-probe` tool |
+
+The CMake targets are defined in [CMakeLists.txt](CMakeLists.txt). Plain names of `.joyeer`
+programs and `.py` scripts below are in `workloads/`.
 
 - `runtime_benchmark` (`cmake --build <dir> --target runtime-benchmark`, a Release build): strings,
   arrays, dictionaries and the raw allocator, in nanoseconds per operation.
@@ -10,11 +20,11 @@ be compared against a baseline on the same machine and configuration.
 - The size of the compiled `tests/e2e/hello.joyeer` executable at `-O2`.
 - `task_churn.joyeer` (2048 tasks, batches of 64) and `channel_throughput.joyeer`
   (100000 messages, capacity 64): section 21 migration baselines. Build both profiles with
-  `python tests/perf/benchmark_concurrency.py build --debug-compiler <debug-joyeer>
+  `python benchmark/workloads/benchmark_concurrency.py build --debug-compiler <debug-joyeer>
   --release-compiler <release-joyeer> --output-dir <new-directory>`. The directory must not
   already exist, so the baseline executables cannot be overwritten accidentally.
 
-- `array_*.joyeer` and `benchmark_arrays.py` ([decision 0026](../../docs/decisions/0026-library-array.md)): growth by appending, `a[i]` reads and
+- `array_*.joyeer` and `benchmark_arrays.py` ([decision 0026](../docs/decisions/0026-library-array.md)): growth by appending, `a[i]` reads and
   writes including a nested array, `removeLast` drains, nested destruction (`[[String]]` build, copy, drop) and
   the linear drain of `[JoinHandle<Int>]`. The script reuses `benchmark_concurrency.py` (same `build` and
   `measure` commands, same interleaved paired comparison and bootstrap) with its own workloads. Each program
@@ -30,7 +40,7 @@ be compared against a baseline on the same machine and configuration.
   array as the baseline, so a ratio above 1 is a cost of the library array. The results and the gate numbers are in
   decision 0026, Section 4.
 
-- `dict_*.joyeer` and `benchmark_dicts.py` ([decision 0027](../../docs/decisions/0027-library-dict.md)): Int-key lookup at sizes 1, 4, 16 and
+- `dict_*.joyeer` and `benchmark_dicts.py` ([decision 0027](../docs/decisions/0027-library-dict.md)): Int-key lookup at sizes 1, 4, 16 and
   64 (strict reads, `get` hits and misses), String-key lookup at sizes 4 and 16, insertion with growth to 16 and
   replacement, a four-entry literal with a duplicate key, and nested destruction of `[String: [Int]]`. The same
   `build` and `measure` commands as `benchmark_arrays.py`; each program prints one checksum computed independently in
@@ -364,7 +374,7 @@ median. Drift then hits both builds equally. The gate for a runtime change is "n
 that noise", plus a stated limit on the growth of the hello-world executable at `-O2`.
 
 For the concurrency fixtures, record the unchanged build with
-`python tests/perf/benchmark_concurrency.py measure --baseline-dir <baseline>
+`python benchmark/workloads/benchmark_concurrency.py measure --baseline-dir <baseline>
 --repetitions 15 --report <baseline.json>`. After building the candidate in a different directory,
 add `--candidate-dir <candidate>` to measure them interleaved, reversing A/B order on alternate
 rounds. The report retains all samples, minima, medians, and executable sizes. Every execution must

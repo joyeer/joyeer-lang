@@ -7,7 +7,7 @@ bootstrap of benchmark_concurrency.py. The report treats the builtin array as th
 array as the candidate, so a ratio above 1 is a cost of the library array.
 Pass --candidate-compiler instead of --probe to compile the flat workload with the real library compiler.
 
-    python tests/perf/benchmark_addressor.py --compiler <joyeer> --probe <array-addressor-probe> \
+    python benchmark/workloads/benchmark_addressor.py --compiler <joyeer> --probe <array-addressor-probe> \
         --output-dir <new-directory> --report <report.json> [--debug none|lines|full] [--repetitions 15]
 """
 

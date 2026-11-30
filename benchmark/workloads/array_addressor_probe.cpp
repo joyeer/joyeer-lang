@@ -1,7 +1,7 @@
 // Builds an executable from a Joyeer program whose array library is supplied as a source file, through the
 // collections-prelude test seam of decision 0026. It exists so the cost
 // of a library array (decision 0026) can be measured before the library array exists in the product. Not a
-// test and not part of the product; see tests/perf/README.md.
+// test and not part of the product; see benchmark/README.md.
 //
 //   array-addressor-probe <program.joyeer> <library.joyeer> <output> [--O0|--O1|--O2|--O3] [--lines] [--full]
 //                         [--emit-llvm <file>]

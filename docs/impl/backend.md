@@ -790,7 +790,7 @@ On native Windows x64 on 2026-11-30, two Release compilers built from the same
 tree with MSVC and LLVM/LLD 22.1.8 compared `ff2737be` with the `nounwind`,
 `noalias` and `uwtable` attributes described in
 [section 3](#3-llvm-type-and-abi-mapping). Both built the array, dictionary
-and string programs of [tests/perf](../../tests/perf/README.md) at `-O0` and
+and string programs of [benchmark/workloads](../../benchmark/README.md) at `-O0` and
 `-O2` with `-g0`, and each script's `measure` command ran 15 interleaved pairs.
 
 - No workload got faster. Every dictionary and string ratio was between 0.994

@@ -1,7 +1,7 @@
 // Destroys `count` elements in reverse order by calling `function` on each
 // element's address, as the runtime's array destruction does with a generated
 // destroy function. Used only to measure the cost of an indirect call from
-// Joyeer against the same loop in C (indirect-benchmark.c).
+// Joyeer against the same loop in C (benchmark/c-interop/indirect-benchmark.c).
 @c_extern(symbol: "joyeer_intrinsic_call_void1")
 private func callVoid1(function: Int, first: Int): Void
 

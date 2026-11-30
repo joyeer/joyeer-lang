@@ -12,7 +12,7 @@
 
 A Joyeer programmer, or an AI agent, writes a benchmark in Joyeer, runs it
 with one Fern command, and gets per-operation times that are stable enough to
-compare two changes. Today every workload in [tests/perf/](../../tests/perf/README.md)
+compare two changes. Today every workload in [benchmark/workloads/](../../benchmark/README.md)
 is a whole program timed from outside by a Python script, so each one must run
 for 0.2 s or more to hide process startup, and nothing stops the optimizer from
 deleting the measured work. The model is Go's `testing.B` and Rust's
@@ -62,9 +62,9 @@ setup before the loop is not measured.
 - `fern bench` compares two runs from saved reports, and compares two
   compilers by interleaving their executables. Both use the paired median
   ratio and deterministic bootstrap interval of
-  [benchmark_concurrency.py](../../tests/perf/benchmark_concurrency.py).
-- The array, dictionary, string and equality workloads in `tests/perf/` run
-  as Fern benchmarks with their checksums. Their per-workload Python scripts
+  [benchmark_concurrency.py](../../benchmark/workloads/benchmark_concurrency.py).
+- The array, dictionary, string and equality workloads in
+  `benchmark/workloads/` run as Fern benchmarks with their checksums. Their per-workload Python scripts
   are removed.
 - `scripts/validate.py` runs every benchmark once in smoke mode (one
   iteration, checksums checked, no timing gate), and passes in Debug and
@@ -74,7 +74,7 @@ setup before the loop is not measured.
 
 ## Current state
 
-- **Workloads are whole programs.** [tests/perf/](../../tests/perf/README.md)
+- **Workloads are whole programs.** [benchmark/workloads/](../../benchmark/README.md)
   holds `.joyeer` programs that print one checksum. Python scripts
   (`benchmark_arrays.py`, `benchmark_dicts.py`, `benchmark_strings.py`,
   `benchmark_equality.py`) wrap `benchmark_concurrency.py`, which builds the
@@ -104,7 +104,7 @@ setup before the loop is not measured.
   `joyeer_runtime_active_allocations` reports live blocks, not the number of
   allocations made, so per-operation allocation counts are not available.
 - **The C++ harness stays.**
-  [runtime_benchmark.cpp](../../tests/unittests/runtime/runtime_benchmark.cpp)
+  [runtime_benchmark.cpp](../../benchmark/runtime/runtime_benchmark.cpp)
   measures the runtime through its C ABI against the frozen C runtime. It
   measures a different thing and is out of scope.
 
@@ -113,6 +113,10 @@ setup before the loop is not measured.
 Each item follows the
 [feature workflow](../decisions/README.md#workflow-for-a-user-visible-feature).
 Phases 2 and 3 can proceed in parallel after phase 1.
+
+Benchmarks and their harnesses live under [benchmark/](../../benchmark/README.md).
+The `Benchmark` standard module is the exception: it lives in `lib/Benchmark/`
+with the other standard modules, and its own tests in `tests/lib/Benchmark/`.
 
 ### Phase 1: Design
 
@@ -169,7 +173,7 @@ Phases 2 and 3 can proceed in parallel after phase 1.
   schema, with a version field, in `docs/impl/benchmark.md`.
 - [ ] Add an optional checksum to each benchmark: a run whose checksum
   differs from the expected value fails and reports no timing, as the
-  `tests/perf/` scripts require today.
+  `benchmark/workloads/` scripts require today.
 
 ### Phase 4: Fern integration
 
@@ -188,20 +192,21 @@ Phases 2 and 3 can proceed in parallel after phase 1.
   interleaved with alternating order, and report the paired median ratio and
   its bootstrap interval. This replaces the method of
   `benchmark_concurrency.py`.
-- [ ] Add `fern bench --smoke` to `scripts/validate.py`, after `fern test`,
-  in Debug and Release. Update the
+- [ ] Add `fern bench --smoke --workspace benchmark/workspace.toml` to
+  `scripts/validate.py`, after `fern test`, in Debug and Release. Update the
   [validation docs](../building.md#full-platform-validation).
 
 ### Phase 5: Migration and acceptance
 
 - [ ] Port the array, dictionary, string and equality workloads in
-  `tests/perf/` to a `tests/bench/` Fern workspace, keeping each checksum.
+  `benchmark/workloads/` to `bench` modules in a Fern workspace at
+  `benchmark/workspace.toml`, keeping each checksum.
 - [ ] On one machine, compare each ported workload with its Python-script
   result, and record both in `docs/impl/benchmark.md`. Explain any ratio that
   differs by more than the bootstrap interval.
 - [ ] Remove `benchmark_arrays.py`, `benchmark_dicts.py`,
   `benchmark_strings.py`, `benchmark_equality.py` and the ported programs, and
-  update [tests/perf/README.md](../../tests/perf/README.md). Keep the
+  update [benchmark/README.md](../../benchmark/README.md). Keep the
   concurrency fixtures and the C++ runtime harness.
 - [ ] Update [supported-features.md](../impl/supported-features.md) and the
   [documentation index](../README.md).
@@ -256,4 +261,7 @@ Decision 0040 settles each of these.
 
 Newest first, one line per iteration.
 
+- 2026-11-30: Moved `tests/perf/` and the runtime and C-interop benchmark
+  harnesses to `benchmark/`, and pointed the plan's paths there. Every item
+  is still open.
 - 2026-11-30: Created the plan. Every item is open.

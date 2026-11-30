@@ -3,14 +3,14 @@
 This reuses the machinery of benchmark_concurrency.py with a different set of workloads, so the baseline of the
 builtin dictionary and the candidate of the library dictionary are measured the same way:
 
-    python tests/perf/benchmark_dicts.py build --debug-compiler <debug-joyeer> \
+    python benchmark/workloads/benchmark_dicts.py build --debug-compiler <debug-joyeer> \
         --release-compiler <release-joyeer> --output-dir <new-directory>
-    python tests/perf/benchmark_dicts.py measure --baseline-dir <baseline> \
+    python benchmark/workloads/benchmark_dicts.py measure --baseline-dir <baseline> \
         [--candidate-dir <candidate>] --repetitions 25 --report <report.json>
 
 The stage 3 prototype (0027) compares the builtin dictionary with the `Table<K, V>` of dict_table_prelude.joyeer:
 
-    python tests/perf/benchmark_dicts.py prototype --debug-compiler <debug-joyeer> \
+    python benchmark/workloads/benchmark_dicts.py prototype --debug-compiler <debug-joyeer> \
         --release-compiler <release-joyeer> --debug-probe <debug-array-addressor-probe> \
         --release-probe <release-array-addressor-probe> --output-dir <new-directory> --report <report.json>
 

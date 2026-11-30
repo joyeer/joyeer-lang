@@ -152,7 +152,7 @@ stable system-call ABI to use). File I/O uses `openx_np` with `O_CLOEXEC`,
 ## Evidence
 
 The [native platform gates](../impl/runtime.md#runtime-migration-validation)
-and [same-host R0 results](../../tests/perf/README.md#r0-on-windows-x64)
+and [same-host R0 results](../../benchmark/README.md#r0-on-windows-x64)
 record functional and performance validation separately. The library
 `Array` and `Dict` still call the measured ABI; their R0 rows were not
 exempted on account of moving the public types into the library.

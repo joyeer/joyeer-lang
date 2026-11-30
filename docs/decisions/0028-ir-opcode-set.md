@@ -230,7 +230,7 @@ The user accepted these answers on 2026-11-21; each keeps the opcode set as stag
 - 0026 and 0027 removed eight opcodes and two type kinds without changing what programs observe. They showed that
   library code using the collection capabilities can replace builtin opcodes within the cost gates.
 - Stage 3 cost gates (Windows x64, baseline d7a246f against the stage 3 tree, both built with the same options,
-  `tests/perf/benchmark_strings.py`, 30 interleaved repetitions, paired bootstrap): at -O0 `string_bytes` 1.119
+  `benchmark/workloads/benchmark_strings.py`, 30 interleaved repetitions, paired bootstrap): at -O0 `string_bytes` 1.119
   [1.113, 1.127], concat 0.967, compare 0.997 and `utf8` 1.009, all within 0026's 1.15; at -O2 concat 0.952,
   compare 1.004 [0.995, 1.008], `utf8` 1.002, and `string_bytes` as accepted above. Executable sizes were unchanged
   except `string_utf8`, which grew by 512 bytes at -O0 and -O2. The `hello` front end (`--emit-llvm`, 30 paired runs)

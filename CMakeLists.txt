@@ -377,6 +377,7 @@ if(JOYEER_BUILD_FERN)
     endif()
 endif()
 add_subdirectory(tests)
+add_subdirectory(benchmark)
 
 include(GNUInstallDirs)
 install(TARGETS joyeer JoyeerBackend

@@ -34,7 +34,7 @@ inventory of the code (2026-11-15):
   `joyeer_array_create_owned_abi` directly. The `for-in` loop is a parser rewrite to `count` and `a[i]`, but the
   checker's `for-in` and `not-iterable` tests also name the type kind.
 - **Cost.** `a[i]` and `count` are inline today; `append`, `removeLast` and `consumeEmpty` are calls into the
-  runtime. The builtin baseline for `tests/perf/array_*.joyeer` is `7a1d748`.
+  runtime. The builtin baseline for `benchmark/workloads/array_*.joyeer` is `7a1d748`.
 
 Phase 3 must remove the type kind, the opcodes and the array cases of the backend without changing a program that
 compiles today, its traps, or its allocation sizes, with no performance regression outside measured noise at `-O2`
@@ -220,7 +220,7 @@ carry artificial line-0 `DISubprogram`s, and implicit calls receive unknown-line
 `NoInline` workaround. Helper and source scopes are reset between functions. These changes optimize the existing
 mechanism; they do not amend any gate.
 
-**Method.** `tests/perf/benchmark_addressor.py` builds `array_index_flat` and `array_drop_flat` with the compiler
+**Method.** `benchmark/workloads/benchmark_addressor.py` builds `array_index_flat` and `array_drop_flat` with the compiler
 (the builtin array) and the matching `*_library` programs with `array-addressor-probe` over
 `array_buffer_prelude.joyeer`, a minimal library array that follows Decision 1: storage and header from the
 runtime's create function, the two-check addressor over `slot_address`, and `deinit` destroying the range, clearing
@@ -440,6 +440,6 @@ design, not an implementation.
 
 ## Evidence
 
-The inventory above (2026-11-15), the [benchmark harnesses](../../tests/perf/README.md#comparing-two-builds),
+The inventory above (2026-11-15), the [benchmark harnesses](../../benchmark/README.md#comparing-two-builds),
 and the [collection validation](../impl/runtime.md#collection-validation). Prior art: 0024's role binding of
 syntax, 0025's capabilities, 0023's bundled-prelude separation.
