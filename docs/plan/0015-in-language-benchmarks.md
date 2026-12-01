@@ -1,6 +1,6 @@
 # 0015: In-language benchmarks
 
-- Status: proposed (updated 2026-11-30)
+- Status: proposed (updated 2026-12-01)
 - Decisions: 0040 "In-language benchmarks" (not written yet; the first todo
   item). Builds on [0020](../decisions/0020-function-values.md) (function
   values), [0028](../decisions/0028-ir-opcode-set.md) (IR opcodes) and
@@ -114,9 +114,11 @@ Each item follows the
 [feature workflow](../decisions/README.md#workflow-for-a-user-visible-feature).
 Phases 2 and 3 can proceed in parallel after phase 1.
 
-Benchmarks and their harnesses live under [benchmark/](../../benchmark/README.md).
-The `Benchmark` standard module is the exception: it lives in `lib/Benchmark/`
-with the other standard modules, and its own tests in `tests/lib/Benchmark/`.
+Everything benchmark-related lives under [benchmark/](../../benchmark/README.md),
+including workloads, harnesses, and the `Benchmark` standard module source at
+`benchmark/Benchmark/` (staged by CMake into `<toolchain>/lib/Benchmark`
+alongside the standard modules from `lib/`). Only the `Benchmark` module's own
+pass/fail unit tests live under `tests/benchmark/`.
 
 ### Phase 1: Design
 
@@ -156,9 +158,11 @@ with the other standard modules, and its own tests in `tests/lib/Benchmark/`.
 
 ### Phase 3: Benchmark module
 
-- [ ] Create the `Benchmark` standard module under `lib/Benchmark/`. Register
-  it in the CMake staging that generates the toolchain's `lib/index.toml`
-  and in the root workspace, with a test module under `tests/lib/Benchmark/`.
+- [ ] Create the `Benchmark` standard module under `benchmark/Benchmark/`.
+  Register it in the CMake staging that generates the toolchain's
+  `lib/index.toml` (staged into `<toolchain>/lib/Benchmark` alongside the
+  modules from `lib/`) and in the root workspace, with a pass/fail unit test
+  module under `tests/benchmark/`.
 - [ ] Write failing module tests for the statistics: median, median absolute
   deviation, and the bootstrap interval with a fixed seed, checked against
   values computed by hand.
@@ -261,6 +265,10 @@ Decision 0040 settles each of these.
 
 Newest first, one line per iteration.
 
+- 2026-12-01: Placed the planned `Benchmark` standard module under
+  `benchmark/Benchmark/` (with its unit tests under `tests/benchmark/`)
+  instead of `lib/Benchmark/`, removing the `lib/` exception. Every item
+  is still open.
 - 2026-11-30: Moved `tests/perf/` and the runtime and C-interop benchmark
   harnesses to `benchmark/`, and pointed the plan's paths there. Every item
   is still open.

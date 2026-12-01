@@ -11,3 +11,5 @@ Everything here is written in Joyeer (plus the C each part needs for its native 
   installed in `<toolchain>/lib` alongside the modules.
   `include/joyeer/` holds the C headers that declare its ABI for native libraries,
   included as `joyeer/runtime.h` and `joyeer/native.h`.
+
+Benchmarks and benchmarking libraries live under [benchmark/](../benchmark/README.md), not here.
