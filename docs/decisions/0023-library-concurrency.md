@@ -173,10 +173,10 @@ argument and the construction of eight live ends.
 
 Unchanged tree `c6b5b4d`, Windows x64, LLVM 22.1.8: focused task/channel/concurrency/spawn CTest
 selection passed 98 of 98 in both Debug and Release. Baseline workloads are
-`tests/perf/task_churn.joyeer` (2048 tasks, batches of 64) and
-`tests/perf/channel_throughput.joyeer` (100000 messages, capacity 64).
+`benchmark/workloads/task_churn.joyeer` (2048 tasks, batches of 64) and
+`benchmark/workloads/channel_throughput.joyeer` (100000 messages, capacity 64).
 
-The reproducible runner is `tests/perf/benchmark_concurrency.py`. Fifteen process-wall-time
+The reproducible runner is `benchmark/workloads/benchmark_concurrency.py`. Fifteen process-wall-time
 samples per workload/profile, with output checked on every run:
 
 | Workload/profile | Minimum | Median | Executable |

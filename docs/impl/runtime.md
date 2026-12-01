@@ -41,7 +41,7 @@ On Windows ARM64, equality and ordering for an 8- to 16-byte range
 compare two unaligned words covering the common prefix without reading past
 either input.
 Ordering byte-swaps the first unequal word to compare its bytes in order.
-See the [macOS ARM64 comparison](../../tests/perf/README.md#r0-on-macos-arm64).
+See the [macOS ARM64 comparison](../../benchmark/README.md#r0-on-macos-arm64).
 On Windows ARM64, concatenation interleaves 64-byte copies when both inputs
 are 256 to 4096 bytes; the remaining bytes and other sizes use bulk copy.
 The result still owns one tracked allocation. Other targets use bulk copy
@@ -53,7 +53,7 @@ stride; the Int-key path loads the search key once. Array byte offsets use
 the compiler's checked signed multiply, and eight-byte appends use unaligned
 load/store intrinsics instead of an out-of-line copy. These paths preserve
 the public C ABI and the existing destruction callbacks. See the
-[AArch64 comparison](../../tests/perf/README.md#collection-hot-path-follow-up).
+[AArch64 comparison](../../benchmark/README.md#collection-hot-path-follow-up).
 
 The allocator computes the same small classes with a fixed shift per octave
 instead of dividing by a variable stride. When Linux must move a growing
@@ -118,7 +118,7 @@ platform's linked `System` import checks. The Windows run also covered own
 entry and the ARM64 private memory helpers; Linux covered the AArch64
 startup-import rejection fixtures.
 
-The [R0 performance results](../../tests/perf/README.md#r0-on-windows-x64)
+The [R0 performance results](../../benchmark/README.md#r0-on-windows-x64)
 compare all twelve rows against the frozen C runtime at `-O2`, on the same
 machine for each pair. All five platforms met the 10% limit without a
 performance exception. A benchmark does not replace an unfiltered native
@@ -315,7 +315,7 @@ mutation and copying, lookup, and key and value constraints.
 On 2026-11-22, the maintainer confirmed completing the remaining Windows x64
 and WSL verification and approved retiring the plan after the macOS pass.
 The table records the functional runs, not benchmark timings. The benchmark
-method and revisions are in [Comparing two builds](../../tests/perf/README.md#comparing-two-builds).
+method and revisions are in [Comparing two builds](../../benchmark/README.md#comparing-two-builds).
 
 ### Unit values
 

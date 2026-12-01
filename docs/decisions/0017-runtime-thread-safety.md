@@ -158,7 +158,7 @@ keep their existing ordering.
 ## Gates and measured results
 
 Method: interleaved A/B runs of baseline and changed Release builds (`taskset -c 3` on Linux), the
-minimum and median of N runs each, so machine drift hits both equally (`tests/perf/README.md`).
+minimum and median of N runs each, so machine drift hits both equally (`benchmark/README.md`).
 
 | Measure | Baseline | Final |
 |---|---|---|
@@ -202,4 +202,4 @@ never freed, and the balance stays zero).
 - The audit is `lib/Runtime/core/{allocator,streams,print,panic,entry,locks}.joyeer`.
 - 0016's review measured the ticket lock unfair under oversubscription (8 s at 16 threads on 16
   vCPUs against 0.5 s at 12), which is why this decision does not use one.
-- Baselines and the A/B method: `tests/perf/` and `runtime_benchmark`.
+- Baselines and the A/B method: `benchmark/workloads/` and `runtime_benchmark`.

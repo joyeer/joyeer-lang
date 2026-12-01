@@ -158,18 +158,6 @@ joyeer_discover_tests(RuntimeOptionsTests
         PROPERTIES LABELS "runtime\;optimization\;debug-info"
 )
 
-# Micro-benchmarks for the exported runtime ABI. Deliberately not registered
-# with CTest: timings are not pass/fail. Run in a Release build with
-#   cmake --build <dir> --target runtime-benchmark
-add_executable(RuntimeBenchmarks runtime_benchmark.cpp)
-target_include_directories(RuntimeBenchmarks PRIVATE ${JOYEER_RUNTIME_INCLUDE_DIR})
-target_link_libraries(RuntimeBenchmarks PRIVATE JoyeerRuntime)
-add_custom_target(runtime-benchmark
-    COMMAND RuntimeBenchmarks
-    DEPENDS RuntimeBenchmarks
-    COMMENT "Running the runtime micro-benchmarks"
-    VERBATIM)
-
 # The Joyeer runtime core object may define only the approved exports and call
 # only the approved imports. Update both lists in the same change that adds a
 # function to lib/Runtime/core/ (decision 0009, D3).

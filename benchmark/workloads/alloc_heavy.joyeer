@@ -1,5 +1,5 @@
 // Allocation-heavy baseline for the runtime (decision 0017): arrays that grow, strings that
-// are built and dropped. Not a test; see tests/perf/README.md.
+// are built and dropped. Not a test; see benchmark/README.md.
 func main() {
     var total = 0
     var round = 0

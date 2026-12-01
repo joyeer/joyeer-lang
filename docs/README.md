@@ -74,6 +74,7 @@ iteration, a progress log, and deletion once every item is done. Start from the
 |---|---|
 | [0001](plan/0001-package-manager.md) | Package manager: native and release gates, cache publication and cleanup, remote packages |
 | [0014](plan/0014-systems-language-readiness.md) | Language review follow-up: views, explicit copies, hashing, closures, the `unsafe` tier, backend optimizations, AI tooling |
+| [0015](plan/0015-in-language-benchmarks.md) | In-language benchmarks: `blackBox`, a nanosecond clock, a `Benchmark` module, and `fern bench` |
 
 ## Decisions
 

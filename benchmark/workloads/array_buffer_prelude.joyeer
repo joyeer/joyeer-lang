@@ -1,5 +1,5 @@
 // A minimal library array for the decision 0026 measurement (plan 0011, phase 3). It is appended to the role
-// prelude by tests/perf/array_addressor_probe and is not part of the product. It follows 0026 Decision 1 as far as
+// prelude by benchmark/workloads/array_addressor_probe and is not part of the product. It follows 0026 Decision 1 as far as
 // the current compiler allows: the storage and its header come from the runtime's array functions, the addressor is
 // two checks and a `slot_address`, and `deinit` destroys the range, clears the count and frees the block.
 // Differences: without `place_address` the runtime create function writes into a stack slot that is read back, and

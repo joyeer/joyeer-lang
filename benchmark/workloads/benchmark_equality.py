@@ -4,11 +4,11 @@ Scalar and String equality compile the same program with both compilers. A compi
 array `==` and no derived conformances, so for those two workloads it compiles a hand-written twin
 (`*_loop.joyeer`, `*_fields.joyeer`) that does the same comparisons. Measuring reuses benchmark_concurrency.py:
 
-    python tests/perf/benchmark_equality.py build --variant baseline --compiler <old-joyeer> \
+    python benchmark/workloads/benchmark_equality.py build --variant baseline --compiler <old-joyeer> \
         --output-dir <new-directory>
-    python tests/perf/benchmark_equality.py build --variant candidate --compiler <new-joyeer> \
+    python benchmark/workloads/benchmark_equality.py build --variant candidate --compiler <new-joyeer> \
         --output-dir <new-directory>
-    python tests/perf/benchmark_equality.py measure --baseline-dir <baseline> \
+    python benchmark/workloads/benchmark_equality.py measure --baseline-dir <baseline> \
         --candidate-dir <candidate> --repetitions 30 --report <report.json>
 """
 

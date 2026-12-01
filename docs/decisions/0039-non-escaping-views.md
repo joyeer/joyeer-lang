@@ -447,7 +447,7 @@ or an inner block, so an AI repair loop has the fix in the message.
 - Diagnostic precedence: `f(v: s, t: &s)` reports `overlapping-access`; `view-escapes` yields to
   `linear-type-argument`, `invalid-type-argument` and `spawn-target-*`.
 - Bounds traps for `slice` and `v[i]`, at `-O0` and `-O2`.
-- A `tests/perf` fixture that rewrites the web-server request and markdown paths with views and
+- A `benchmark/workloads` fixture that rewrites the web-server request and markdown paths with views and
   records allocation counts and copied bytes before and after (the cost gate).
 
 ## Decided questions

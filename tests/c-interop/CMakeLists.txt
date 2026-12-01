@@ -243,18 +243,6 @@ foreach(profile IN ITEMS Debug Optimized)
     set_tests_properties("JoyeerCInterop.Callbacks${profile}" PROPERTIES LABELS "c-interop;native" TIMEOUT 60)
 endforeach()
 
-# Measures an indirect call from Joyeer against a C loop; not a test. Run
-#   cmake --build <dir> --target cinterop-indirect-benchmark
-# in a Release tree.
-add_executable(CInteropIndirectBenchmark indirect-benchmark.c)
-target_link_libraries(CInteropIndirectBenchmark PRIVATE CInteropJoyeerOptimized JoyeerRuntime)
-set_target_properties(CInteropIndirectBenchmark PROPERTIES
-    C_STANDARD 11 C_STANDARD_REQUIRED ON MSVC_RUNTIME_LIBRARY MultiThreaded)
-add_custom_target(cinterop-indirect-benchmark
-    COMMAND CInteropIndirectBenchmark
-    DEPENDS CInteropIndirectBenchmark
-    VERBATIM)
-
 # The address of a string literal's NUL-terminated constant data (spec 19.4.6).
 foreach(profile IN ITEMS Debug Optimized)
     if(profile STREQUAL Debug)

@@ -57,6 +57,13 @@ source -> lexer -> parser -> name resolution -> type checking
   in `lib/Runtime/`); same-directory includes use the filename, cross-directory
   includes use paths relative to the repository root for `compiler/...` and
   `lib/...`, and `joyeer/runtime.h` / `joyeer/native.h` for the runtime C ABI.
+- Put all benchmarking code under [benchmark/](benchmark/README.md) — workloads,
+  harnesses, benchmarks of standard modules and the runtime, and any
+  benchmarking library or standard module — never under `tests/` or `lib/`
+  (CMake still stages any benchmarking standard module from `benchmark/` into
+  `<toolchain>/lib/`). Benchmarks are not tests: do not register them with
+  CTest; pass/fail unit tests of benchmarking library logic belong under
+  `tests/`.
 - Report compiler failures through `Diagnostics` with stable IDs and
   `SourceSpan`; do not write ad hoc errors to `std::cerr`.
 - In Joyeer, prefer `let`, use `var` for mutation, and use `struct` for
@@ -139,6 +146,7 @@ source -> lexer -> parser -> name resolution -> type checking
 | Toolchains, bootstrap, packaging, troubleshooting | [Building](docs/building.md) |
 | Compiler layout, backend ABI, debug behavior | [Backend](docs/impl/backend.md), [IR](docs/impl/ir.md), [runtime](docs/impl/runtime.md) |
 | Local project manager | [Fern](docs/impl/fern.md) |
+| Benchmarks and performance baselines | [Benchmarks](benchmark/README.md) |
 | JVM inspection tool | [Moss README](tools/moss/README.md) and [instructions](tools/moss/AGENTS.md) |
 | All documentation | [Index](docs/README.md) |
 
