@@ -750,17 +750,34 @@ failure code. `OutOfRange` uses `EOVERFLOW` or `ERROR_ARITHMETIC_OVERFLOW`.
 
 ```joyeer
 public func monotonicMilliseconds(): Result<Int, HostQueryError>
+public func monotonicNanoseconds(): Result<Int, HostQueryError>
 public func wallClockMilliseconds(): Result<Int, HostQueryError>
 ```
 
-The monotonic clock has an unspecified origin. Nonoverlapping calls in one
-process return nondecreasing readings, which can repeat at host resolution.
-Use differences for elapsed time; the readings are not absolute timestamps.
-Whether time during system suspend is included is unspecified.
+The monotonic clocks have unspecified origins and need not share an origin
+with each other. They are safe to call from concurrent tasks; nonoverlapping
+calls to the same monotonic clock in one process return nondecreasing,
+nonnegative readings, which can repeat at host resolution. Use differences
+between readings of the same clock for elapsed time; readings are not absolute
+timestamps and must not be compared across different clocks. Whether time
+during system suspend is included is unspecified.
+
+`monotonicNanoseconds` reads a high-resolution host monotonic clock in whole
+nanoseconds, rounded down. Calls perform no Joyeer runtime heap allocation.
 
 Wall time is signed milliseconds since the Unix epoch, rounded down, and can
-move backward. Neither clock promises millisecond precision. Native query
-failures and unrepresentable readings are reported rather than wrapped.
+move backward.
+
+No clock promises resolution matching its return unit; host resolution may be
+coarser. Native query failures report `.Err(.QueryFailed(code))` using the
+original platform code (or the platform's invalid-argument code if the host
+reports an unusable clock state with no error code). Readings whose true value
+cannot be represented in signed `Int` report `.Err(.OutOfRange(code))` (§18.7)
+rather than wrapping or failing on intermediate conversion overflow. Clock
+calls do not report `InvalidInput` or `InvalidEncoding`.
+
+*Implementation note:* Current targets back `monotonicNanoseconds` with
+`QueryPerformanceCounter` on Windows and `CLOCK_MONOTONIC` on Linux and macOS.
 
 ### 18.9 Owned sequential files and directories
 

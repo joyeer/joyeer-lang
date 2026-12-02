@@ -1,0 +1,143 @@
+// Equality benchmark suite (plan 0016, migrated from equality_*.joyeer).
+// Preserves the four equality workloads and their independent per-unit checksums.
+import Benchmark
+
+private func buildArray(size: Int, last: Int): [Int] {
+    var values: [Int] = []
+    var index = 0
+    while index < size - 1 {
+        &values.append(element: index * 3)
+        index = index + 1
+    }
+    &values.append(element: last)
+    return values
+}
+
+private struct Point {
+    var x: Int
+    var y: Int
+    var z: Int
+}
+
+extension Point: Equatable {}
+
+private func runEqualityScalars(iterations: Int): Int {
+    var grandTotal = 0
+    var iter = 0
+    while iter < iterations {
+        var total = 0
+        var index = 0
+        var real: Double = 0.0
+        while index < 70000000 {
+            let seven = index % 7
+            let five = index % 5
+            if seven == five {
+                total = total + 1
+            }
+            if seven != 3 {
+                total = total + 2
+            }
+            let even = index % 2 == 0
+            if even == true {
+                total = total + 4
+            }
+            if real == 3.5 {
+                total = total + 8
+            }
+            real = real + 0.5
+            if real == 10.0 {
+                real = 0.0
+            }
+            index = index + 1
+        }
+        grandTotal = grandTotal + total
+        iter = iter + 1
+    }
+    return grandTotal
+}
+
+private func runEqualityStrings(iterations: Int): Int {
+    var grandTotal = 0
+    var iter = 0
+    while iter < iterations {
+        let first = "alpha-beta-gamma"
+        let second = "alpha-beta-gammb"
+        let third = "alpha-beta-gamma"
+        var total = 0
+        var round = 0
+        while round < 10000000 {
+            if first == third {
+                total = total + 1
+            }
+            if first != second {
+                total = total + 2
+            }
+            if second == third {
+                total = total + 4
+            }
+            round = round + 1
+        }
+        grandTotal = grandTotal + total
+        iter = iter + 1
+    }
+    return grandTotal
+}
+
+private func runEqualityArrays(iterations: Int): Int {
+    var grandTotal = 0
+    var iter = 0
+    while iter < iterations {
+        let a = buildArray(size: 64, last: 7)
+        var b = buildArray(size: 64, last: 7)
+        var c = buildArray(size: 64, last: 8)
+        var total = 0
+        var round = 0
+        while round < 1000000 {
+            &b[63] = round % 2 + 7
+            &c[0] = round % 3
+            if a == b {
+                total = total + 1
+            }
+            if a != c {
+                total = total + 2
+            }
+            round = round + 1
+        }
+        grandTotal = grandTotal + total
+        iter = iter + 1
+    }
+    return grandTotal
+}
+
+private func runEqualityDerived(iterations: Int): Int {
+    var grandTotal = 0
+    var iter = 0
+    while iter < iterations {
+        let base = Point(x: 1, y: 2, z: 3)
+        var total = 0
+        var round = 0
+        while round < 50000000 {
+            let other = Point(x: 1, y: 2, z: round % 4)
+            if base == other {
+                total = total + 1
+            }
+            if base != other {
+                total = total + 2
+            }
+            round = round + 1
+        }
+        grandTotal = grandTotal + total
+        iter = iter + 1
+    }
+    return grandTotal
+}
+
+func main(args: [String]): Int {
+    let cases: [BenchmarkCase] = [
+        benchmarkCase(name: "equality_scalars", run: runEqualityScalars, expectedChecksum: .Some(298000000)),
+        benchmarkCase(name: "equality_strings", run: runEqualityStrings, expectedChecksum: .Some(30000000)),
+        benchmarkCase(name: "equality_arrays", run: runEqualityArrays, expectedChecksum: .Some(2500000)),
+        benchmarkCase(name: "equality_derived", run: runEqualityDerived, expectedChecksum: .Some(87500000)),
+    ]
+    return runBenchmarks(cases: cases, args: args)
+}

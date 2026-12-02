@@ -10,7 +10,7 @@ foreach(name IN ITEMS DESTINATION LIBRARY_SOURCE VERSION TARGET CONFIG)
 endforeach()
 
 # Remove stale module sources without touching the runtime archive staged in lib/.
-file(REMOVE_RECURSE "${DESTINATION}/Foundation" "${DESTINATION}/System" "${DESTINATION}/Compression")
+file(REMOVE_RECURSE "${DESTINATION}/Foundation" "${DESTINATION}/System" "${DESTINATION}/Benchmark" "${DESTINATION}/Compression")
 file(MAKE_DIRECTORY "${DESTINATION}")
 
 set(modules "")
@@ -21,6 +21,14 @@ foreach(module IN ITEMS Foundation System)
     endforeach()
     list(APPEND modules "${module}")
 endforeach()
+
+if(DEFINED BENCHMARK_SOURCE AND NOT BENCHMARK_SOURCE STREQUAL "")
+    file(GLOB bench_files RELATIVE "${BENCHMARK_SOURCE}" "${BENCHMARK_SOURCE}/*")
+    foreach(file IN LISTS bench_files)
+        file(COPY "${BENCHMARK_SOURCE}/${file}" DESTINATION "${DESTINATION}/Benchmark")
+    endforeach()
+    list(APPEND modules Benchmark)
+endif()
 
 if(DEFINED COMPRESSION_PACKAGE AND NOT COMPRESSION_PACKAGE STREQUAL "")
     file(COPY "${COMPRESSION_PACKAGE}/" DESTINATION "${DESTINATION}/Compression")

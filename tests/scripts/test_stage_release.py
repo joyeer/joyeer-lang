@@ -16,7 +16,8 @@ class StageReleaseTests(unittest.TestCase):
     components = {
         "JoyeerRuntime": ("joyeer", "libjoyeer-backend.so", "lib/libJoyeerRuntime.a", "licenses/LICENSE"),
         "StandardLibrary": ("lib/index.toml", "lib/System/project.toml", "lib/System/main.joyeer",
-                            "lib/Foundation/project.toml", "lib/Foundation/main.joyeer"),
+                            "lib/Foundation/project.toml", "lib/Foundation/main.joyeer",
+                            "lib/Benchmark/project.toml", "lib/Benchmark/main.joyeer"),
         "PRODUCT": ("fern", "fern-package-transport"),
     }
 
@@ -34,6 +35,9 @@ class StageReleaseTests(unittest.TestCase):
             directory = self.source / "lib" / module
             directory.mkdir(parents=True)
             (directory / "main.joyeer").write_bytes(b"func sample() {}\n")
+        bench_dir = self.source / "benchmark" / "Benchmark"
+        bench_dir.mkdir(parents=True)
+        (bench_dir / "main.joyeer").write_bytes(b"func sample() {}\n")
         self.write_cache()
         for name in ("LLVM", "LLD", "Clang", "Platform"):
             (self.notices / f"{name}.txt").write_bytes(f"Test notice: {name}\n".encode())

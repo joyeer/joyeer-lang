@@ -1,0 +1,97 @@
+// String benchmark suite (plan 0016, migrated from string_*.joyeer).
+// Preserves the four string workloads and their independent per-unit checksums.
+import Benchmark
+
+private func runStringBytes(iterations: Int): Int {
+    var grandTotal = 0
+    var iter = 0
+    while iter < iterations {
+        var text = ""
+        var index = 0
+        while index < 64 {
+            text = text + "abcdefghijklmnop"
+            index = index + 1
+        }
+        var total = 0
+        var round = 0
+        while round < 200000 {
+            index = 0
+            while index < text.count {
+                total = total + byteToInt(value: text[index])
+                index = index + 1
+            }
+            round = round + 1
+        }
+        grandTotal = grandTotal + total
+        iter = iter + 1
+    }
+    return grandTotal
+}
+
+private func runStringConcat(iterations: Int): Int {
+    var grandTotal = 0
+    var iter = 0
+    while iter < iterations {
+        var total = 0
+        var round = 0
+        while round < 1000000 {
+            let joined = "joy" + "ful"
+            let longer = joined + joined + joined
+            total = total + longer.count
+            round = round + 1
+        }
+        grandTotal = grandTotal + total
+        iter = iter + 1
+    }
+    return grandTotal
+}
+
+private func runStringCompare(iterations: Int): Int {
+    var grandTotal = 0
+    var iter = 0
+    while iter < iterations {
+        let first = "alpha-beta-gamma"
+        let second = "alpha-beta-gammb"
+        let third = "alpha-beta-gamma"
+        var total = 0
+        var round = 0
+        while round < 5000000 {
+            if first == third { total = total + 1 }
+            if first != second { total = total + 2 }
+            if first < second { total = total + 4 }
+            if second >= third { total = total + 8 }
+            round = round + 1
+        }
+        grandTotal = grandTotal + total
+        iter = iter + 1
+    }
+    return grandTotal
+}
+
+private func runStringUtf8(iterations: Int): Int {
+    var grandTotal = 0
+    var iter = 0
+    while iter < iterations {
+        let text = "the quick brown fox jumps over"
+        var total = 0
+        var round = 0
+        while round < 1000000 {
+            let bytes = text.utf8()
+            total = total + bytes.count + byteToInt(value: bytes[3])
+            round = round + 1
+        }
+        grandTotal = grandTotal + total
+        iter = iter + 1
+    }
+    return grandTotal
+}
+
+func main(args: [String]): Int {
+    let cases: [BenchmarkCase] = [
+        benchmarkCase(name: "string_bytes", run: runStringBytes, expectedChecksum: .Some(21401600000)),
+        benchmarkCase(name: "string_concat", run: runStringConcat, expectedChecksum: .Some(18000000)),
+        benchmarkCase(name: "string_compare", run: runStringCompare, expectedChecksum: .Some(75000000)),
+        benchmarkCase(name: "string_utf8", run: runStringUtf8, expectedChecksum: .Some(62000000)),
+    ]
+    return runBenchmarks(cases: cases, args: args)
+}

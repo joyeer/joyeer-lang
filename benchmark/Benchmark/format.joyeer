@@ -1,0 +1,109 @@
+import Foundation
+
+// Escapes a string for JSON string-literal output.
+public func escapeJsonString(text: String): String {
+    var out = ""
+    var i = 0
+    while i < text.count {
+        let b = text[i]
+        if b == b'"' {
+            out = out + "\\\""
+        } else if b == b'\\' {
+            out = out + "\\\\"
+        } else if b == 10 {
+            out = out + "\\n"
+        } else if b == 13 {
+            out = out + "\\r"
+        } else if b == 9 {
+            out = out + "\\t"
+        } else {
+            out = out + byteToString(value: b)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// Formats a comma-separated JSON integer array without spaces.
+private func formatIntArrayJson(values: [Int]): String {
+    var out = "["
+    var i = 0
+    while i < values.count {
+        if i > 0 { out = out + "," }
+        out = out + decimalString(value: values[i])
+        i = i + 1
+    }
+    return out + "]"
+}
+
+// Emits one JSONL benchmark record for stdout consumption by benchmark/driver.py.
+public func formatJsonLine(
+    name: String,
+    iterations: Int,
+    samplesNs: [Int],
+    stats: SampleStats,
+    checksum: Int
+): String {
+    var out = "{\"schema\":1,\"name\":\"" + escapeJsonString(text: name) + "\""
+    out = out + ",\"iterations\":" + decimalString(value: iterations)
+    out = out + ",\"samples_ns\":" + formatIntArrayJson(values: samplesNs)
+    out = out + ",\"min_ns\":" + decimalString(value: stats.minNs)
+    out = out + ",\"p25_ns\":" + decimalString(value: stats.p25Ns)
+    out = out + ",\"median_ns\":" + decimalString(value: stats.medianNs)
+    out = out + ",\"p75_ns\":" + decimalString(value: stats.p75Ns)
+    out = out + ",\"p90_ns\":" + decimalString(value: stats.p90Ns)
+    out = out + ",\"p99_ns\":" + decimalString(value: stats.p99Ns)
+    out = out + ",\"max_ns\":" + decimalString(value: stats.maxNs)
+    out = out + ",\"checksum\":" + decimalString(value: checksum)
+    return out + "}"
+}
+
+public func formatCsvHeader(): String {
+    return "name,iterations,samples,min_ns,p25_ns,median_ns,p75_ns,p90_ns,p99_ns,max_ns,checksum"
+}
+
+private func escapeCsvField(text: String): String {
+    var needsQuotes = false
+    var i = 0
+    while i < text.count {
+        let b = text[i]
+        if b == b',' || b == b'"' || b == 10 || b == 13 {
+            needsQuotes = true
+            break
+        }
+        i = i + 1
+    }
+    if !needsQuotes { return text }
+    var out = "\""
+    i = 0
+    while i < text.count {
+        let b = text[i]
+        if b == b'"' {
+            out = out + "\"\""
+        } else {
+            out = out + byteToString(value: b)
+        }
+        i = i + 1
+    }
+    return out + "\""
+}
+
+public func formatCsvLine(
+    name: String,
+    iterations: Int,
+    stats: SampleStats,
+    checksum: Int
+): String {
+    var out = escapeCsvField(text: name)
+    out = out + "," + decimalString(value: iterations)
+    out = out + "," + decimalString(value: stats.count)
+    out = out + "," + decimalString(value: stats.minNs)
+    out = out + "," + decimalString(value: stats.p25Ns)
+    out = out + "," + decimalString(value: stats.medianNs)
+    out = out + "," + decimalString(value: stats.p75Ns)
+    out = out + "," + decimalString(value: stats.p90Ns)
+    out = out + "," + decimalString(value: stats.p99Ns)
+    out = out + "," + decimalString(value: stats.maxNs)
+    out = out + "," + decimalString(value: checksum)
+    return out
+}

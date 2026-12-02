@@ -27,6 +27,18 @@ private func getTickCount64(): UInt64
 private func getFileTime(stamp: inout [UInt8]): Void
 
 @platform(windows)
+@c_extern(symbol: "QueryPerformanceCounter")
+private func queryPerformanceCounter(counter: Int): Int32
+
+@platform(windows)
+@c_extern(symbol: "QueryPerformanceFrequency")
+private func queryPerformanceFrequency(frequency: Int): Int32
+
+@platform(windows)
+@c_extern(symbol: "joyeer_intrinsic_load_u64")
+private func loadQueryWord(address: Int): UInt64
+
+@platform(windows)
 private func decodedText(buffer: [UInt8], length: Int): Result<String, HostQueryError> {
     var bytes: [UInt8] = []
     if !decodeName(data: buffer, start: 0, units: length + 1, into: &bytes) {
@@ -98,4 +110,24 @@ func nativeClockMillis(monotonic: Bool): Result<Int, HostQueryError> {
     // FILETIME is an unsigned count of 100 ns units since 1601.
     let millis = hostWord(bytes: stamp, offset: 0) / 10000
     return .Ok((millis as Int) - 11644473600000)
+}
+
+@platform(windows)
+func nativeClockNanos(): Result<Int, HostQueryError> {
+    let counterSlot = joyeer_intrinsic_stack_slot<Int>()
+    if queryPerformanceCounter(counter: counterSlot) == 0 {
+        let code = getLastErrorW() as Int
+        if code != 0 { return .Err(.QueryFailed(code)) }
+        return .Err(.QueryFailed(invalidInputCode()))
+    }
+    let frequencySlot = joyeer_intrinsic_stack_slot<Int>()
+    if queryPerformanceFrequency(frequency: frequencySlot) == 0 {
+        let code = getLastErrorW() as Int
+        if code != 0 { return .Err(.QueryFailed(code)) }
+        return .Err(.QueryFailed(invalidInputCode()))
+    }
+    let ticks = loadQueryWord(address: counterSlot) &as Int
+    let frequency = loadQueryWord(address: frequencySlot) &as Int
+    return nanosFromTicks(ticks: ticks, frequency: frequency, overflowCode: 534,
+        invalidCode: invalidInputCode())
 }

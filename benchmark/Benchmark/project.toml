@@ -1,0 +1,7 @@
+schema-version = 1
+
+[module]
+name = "Benchmark"
+kind = "source"
+sources = ["stats.joyeer", "format.joyeer", "benchmark.joyeer"]
+dependencies = ["Foundation", "System"]

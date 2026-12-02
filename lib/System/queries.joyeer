@@ -36,8 +36,75 @@ public func monotonicMilliseconds(): Result<Int, HostQueryError> {
     return nativeClockMillis(monotonic: true)
 }
 
+public func monotonicNanoseconds(): Result<Int, HostQueryError> {
+    return nativeClockNanos()
+}
+
 public func wallClockMilliseconds(): Result<Int, HostQueryError> {
     return nativeClockMillis(monotonic: false)
+}
+
+struct RawTimespec {
+    var seconds: Int
+    var nanos: Int
+}
+
+// Exact floor(rem * 1_000_000_000 / freq) for 0 <= rem < freq <= Int.max without overflow.
+private func mulDivNanosFloor(rem: Int, freq: Int): Int {
+    let nanosPerSecond = 1000000000
+    // Fast path for all frequencies up to 9.22 GHz (rem <= 9_223_372_036).
+    if rem <= 9223372036 {
+        return (rem * nanosPerSecond) / freq
+    }
+    let remU = rem as UInt64
+    let freqU = freq as UInt64
+    let scaleU: UInt64 = 1000000000
+    var q: UInt64 = 0
+    var r: UInt64 = 0
+    var bit: UInt64 = 29
+    while true {
+        q = q << 1
+        r = r << 1
+        if r >= freqU {
+            r = r - freqU
+            q = q + 1
+        }
+        if ((scaleU >> bit) & 1) != 0 {
+            r = r + remU
+            if r >= freqU {
+                r = r - freqU
+                q = q + 1
+            }
+        }
+        if bit == 0 { break }
+        bit = bit - 1
+    }
+    return q as Int
+}
+
+func nanosFromTicks(ticks: Int, frequency: Int, overflowCode: Int, invalidCode: Int): Result<Int, HostQueryError> {
+    if frequency <= 0 { return .Err(.QueryFailed(invalidCode)) }
+    if ticks < 0 { return .Err(.OutOfRange(overflowCode)) }
+    let maxSeconds = 9223372036
+    let maxRemainderNanos = 854775807
+    let wholeSeconds = ticks / frequency
+    if wholeSeconds > maxSeconds { return .Err(.OutOfRange(overflowCode)) }
+    let fracNanos = mulDivNanosFloor(rem: ticks % frequency, freq: frequency)
+    if wholeSeconds == maxSeconds && fracNanos > maxRemainderNanos {
+        return .Err(.OutOfRange(overflowCode))
+    }
+    return .Ok(wholeSeconds * 1000000000 + fracNanos)
+}
+
+func nanosFromTimespec(seconds: Int, nanos: Int, overflowCode: Int, invalidCode: Int): Result<Int, HostQueryError> {
+    if nanos < 0 || nanos >= 1000000000 { return .Err(.QueryFailed(invalidCode)) }
+    if seconds < 0 { return .Err(.OutOfRange(overflowCode)) }
+    let maxSeconds = 9223372036
+    let maxRemainderNanos = 854775807
+    if seconds > maxSeconds || (seconds == maxSeconds && nanos > maxRemainderNanos) {
+        return .Err(.OutOfRange(overflowCode))
+    }
+    return .Ok(seconds * 1000000000 + nanos)
 }
 
 func hostWord(bytes: [UInt8], offset: Int): UInt64 {
