@@ -1824,6 +1824,17 @@ abcdabcd
                         -P ${JOYEER_SOURCE_DIR}/scripts/cmake/verifySystemQueries.cmake)
         set_tests_properties(E2ESystemQueriesO${level} PROPERTIES LABELS "e2e;runtime;system" TIMEOUT 60)
     endforeach()
+    file(GLOB joyeer_system_sources "${JOYEER_SOURCE_DIR}/lib/System/*.joyeer")
+    add_test(NAME E2ESystemClockMath
+            COMMAND ${CMAKE_COMMAND}
+                    -DJOYEER_EXECUTABLE=$<TARGET_FILE:joyeer>
+                    "-DINPUT_FILES=${joyeer_system_sources};${JOYEER_TESTS_DIR}/e2e/stdlib/system_clock_math.joyeer"
+                    -DMODULE_NAME=System
+                    -DOUTPUT_FILE=${CMAKE_CURRENT_BINARY_DIR}/system-clock-math${CMAKE_EXECUTABLE_SUFFIX}
+                    "-DCOMPILER_ARGS=--runtime-module;System;-O2;-g0"
+                    "-DEXPECTED_OUTPUT=clock math passed\n"
+                    -P ${JOYEER_SOURCE_DIR}/scripts/cmake/verifyNativeExecutable.cmake)
+    set_tests_properties(E2ESystemClockMath PROPERTIES LABELS "e2e;runtime;system" TIMEOUT 60)
     add_joyeer_native_checked_trap(
             E2EArrayConsumeEmptyTrap array_consume_empty_trap "array not empty")
     # The index operand is evaluated, then the access traps before the later argument: 7 is printed, 20 is not.

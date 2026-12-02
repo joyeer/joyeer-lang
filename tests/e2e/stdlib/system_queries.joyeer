@@ -28,6 +28,25 @@ private func environmentEquals(name: String, expected: String): Bool {
     }
 }
 
+private func clockTask(rounds: consuming Int): Int {
+    var prev = match monotonicNanoseconds() {
+        .Ok(value) => value,
+        .Err(_) => -1,
+    }
+    if prev < 0 { return 1 }
+    var i = 0
+    while i < rounds {
+        let now = match monotonicNanoseconds() {
+            .Ok(value) => value,
+            .Err(_) => -1,
+        }
+        if now < prev { return 2 }
+        prev = now
+        i = i + 1
+    }
+    return 0
+}
+
 private func exercise(): Result<Int, HostQueryError> {
     assert(condition: prepareEmpty(), message: "set up an empty environment value")
     assert(condition: environmentEquals(name: "JOYEER_QUERY_TEST_EMPTY", expected: ""), message: "present empty")
@@ -62,6 +81,26 @@ private func exercise(): Result<Int, HostQueryError> {
     let wall = wallClockMilliseconds()?
     let later = monotonicMilliseconds()?
     assert(condition: later >= earlier, message: "nondecreasing monotonic readings")
+
+    let nsStart = monotonicNanoseconds()?
+    assert(condition: nsStart >= 0, message: "nonnegative monotonic nanoseconds")
+    var prevNs = nsStart
+    var spin = 0
+    var acc = 0
+    while spin < 5000 {
+        let nowNs = monotonicNanoseconds()?
+        assert(condition: nowNs >= prevNs, message: "nondecreasing monotonic nanoseconds")
+        prevNs = nowNs
+        acc = acc + spin
+        spin = spin + 1
+    }
+    assert(condition: prevNs >= nsStart && acc > 0, message: "monotonic nanoseconds span")
+    let t1 = spawn(function: clockTask, input: consume 2000)
+    let t2 = spawn(function: clockTask, input: consume 2000)
+    let r1 = consume t1.join()
+    let r2 = consume t2.join()
+    assert(condition: r1 == 0, message: "concurrent clock task 1")
+    assert(condition: r2 == 0, message: "concurrent clock task 2")
     print(value: wall)
     return .Ok(0)
 }

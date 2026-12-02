@@ -52,6 +52,7 @@ endif()
 
 if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
     add_subdirectory(c-interop)
+    add_subdirectory(benchmark)
     if(JOYEER_BUILD_FERN)
         add_subdirectory(fern)
     endif()

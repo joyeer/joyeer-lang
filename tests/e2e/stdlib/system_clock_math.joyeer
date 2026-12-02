@@ -1,0 +1,74 @@
+// Tests the internal clock conversion helpers of `System` (`nanosFromTicks` and `nanosFromTimespec`).
+// Compiled as part of module `System` alongside `lib/System/*.joyeer`.
+
+private func isOk(outcome: Result<Int, HostQueryError>, expected: Int): Bool {
+    return match outcome {
+        .Ok(value) => value == expected,
+        .Err(_) => false,
+    }
+}
+
+private func isOutOfRange(outcome: Result<Int, HostQueryError>, code: Int): Bool {
+    return match outcome {
+        .Err(.OutOfRange(actual)) => actual == code,
+        _ => false,
+    }
+}
+
+private func isQueryFailed(outcome: Result<Int, HostQueryError>, code: Int): Bool {
+    return match outcome {
+        .Err(.QueryFailed(actual)) => actual == code,
+        _ => false,
+    }
+}
+
+func main() {
+    let overflow = 534
+    let invalid = 87
+
+    // Basic ticks conversions.
+    assert(condition: isOk(outcome: nanosFromTicks(ticks: 0, frequency: 10000000, overflowCode: overflow, invalidCode: invalid), expected: 0), message: "0 ticks")
+    assert(condition: isOk(outcome: nanosFromTicks(ticks: 1, frequency: 10000000, overflowCode: overflow, invalidCode: invalid), expected: 100), message: "1 tick at 10MHz")
+
+    // Fractional frequencies (floor rounding and monotonicity).
+    // 1 tick at 24 MHz = 41.666... ns -> 41 ns; 2 ticks = 83.333... -> 83 ns; 3 ticks = 125 ns.
+    assert(condition: isOk(outcome: nanosFromTicks(ticks: 1, frequency: 24000000, overflowCode: overflow, invalidCode: invalid), expected: 41), message: "1 tick at 24MHz")
+    assert(condition: isOk(outcome: nanosFromTicks(ticks: 2, frequency: 24000000, overflowCode: overflow, invalidCode: invalid), expected: 83), message: "2 ticks at 24MHz")
+    assert(condition: isOk(outcome: nanosFromTicks(ticks: 3, frequency: 24000000, overflowCode: overflow, invalidCode: invalid), expected: 125), message: "3 ticks at 24MHz")
+    // 1 tick at 3,579,545 Hz = 279.365... ns -> 279 ns.
+    assert(condition: isOk(outcome: nanosFromTicks(ticks: 1, frequency: 3579545, overflowCode: overflow, invalidCode: invalid), expected: 279), message: "1 tick at 3.579545MHz")
+
+    // Large uptime where naive `ticks * 1_000_000_000` overflows Int64, but true ns fits.
+    // 10_000_000_000 ticks at 10 MHz = 1000 seconds = 1_000_000_000_000 ns.
+    assert(condition: isOk(outcome: nanosFromTicks(ticks: 10000000000, frequency: 10000000, overflowCode: overflow, invalidCode: invalid), expected: 1000000000000), message: "large uptime no intermediate overflow")
+
+    // Ultra-high frequency (> 9_223_372_036 Hz) exercising the slow-path binary mulDiv without overflow.
+    // 19_999_999_999 ticks at 10_000_000_000 Hz = 1.9999999999 s -> floor = 1_999_999_999 ns.
+    assert(condition: isOk(outcome: nanosFromTicks(ticks: 19999999999, frequency: 10000000000, overflowCode: overflow, invalidCode: invalid), expected: 1999999999), message: "high freq slow path")
+    // Frequency near Int.max: ticks = Int.max - 1, freq = Int.max -> floor((Int.max-1)*1e9/Int.max) = 999_999_999.
+    let maxInt = 9223372036854775807
+    assert(condition: isOk(outcome: nanosFromTicks(ticks: maxInt - 1, frequency: maxInt, overflowCode: overflow, invalidCode: invalid), expected: 999999999), message: "freq near Int.max")
+
+    // Exact Int.max boundary and +1 overflow.
+    assert(condition: isOk(outcome: nanosFromTicks(ticks: maxInt, frequency: 1000000000, overflowCode: overflow, invalidCode: invalid), expected: maxInt), message: "exact Int.max ticks")
+    assert(condition: isOutOfRange(outcome: nanosFromTicks(ticks: 9223372037, frequency: 1, overflowCode: overflow, invalidCode: invalid), code: overflow), message: "ticks overflow whole seconds")
+    // 9223372036.854775808 s at 125 MHz (8 ns/tick) = 1152921504606846976 ticks -> Int.max + 1 ns.
+    assert(condition: isOutOfRange(outcome: nanosFromTicks(ticks: 1152921504606846976, frequency: 125000000, overflowCode: overflow, invalidCode: invalid), code: overflow), message: "ticks overflow remainder boundary")
+
+    // Invalid frequency and negative ticks.
+    assert(condition: isQueryFailed(outcome: nanosFromTicks(ticks: 10, frequency: 0, overflowCode: overflow, invalidCode: invalid), code: invalid), message: "zero frequency")
+    assert(condition: isQueryFailed(outcome: nanosFromTicks(ticks: 10, frequency: -5, overflowCode: overflow, invalidCode: invalid), code: invalid), message: "negative frequency")
+    assert(condition: isOutOfRange(outcome: nanosFromTicks(ticks: -1, frequency: 10000000, overflowCode: overflow, invalidCode: invalid), code: overflow), message: "negative ticks")
+
+    // Timespec conversions.
+    assert(condition: isOk(outcome: nanosFromTimespec(seconds: 0, nanos: 0, overflowCode: 75, invalidCode: 22), expected: 0), message: "timespec zero")
+    assert(condition: isOk(outcome: nanosFromTimespec(seconds: 1, nanos: 500, overflowCode: 75, invalidCode: 22), expected: 1000000500), message: "timespec 1s 500ns")
+    assert(condition: isOk(outcome: nanosFromTimespec(seconds: 9223372036, nanos: 854775807, overflowCode: 75, invalidCode: 22), expected: maxInt), message: "timespec Int.max")
+    assert(condition: isOutOfRange(outcome: nanosFromTimespec(seconds: 9223372036, nanos: 854775808, overflowCode: 75, invalidCode: 22), code: 75), message: "timespec Int.max + 1")
+    assert(condition: isOutOfRange(outcome: nanosFromTimespec(seconds: 9223372037, nanos: 0, overflowCode: 75, invalidCode: 22), code: 75), message: "timespec seconds overflow")
+    assert(condition: isOutOfRange(outcome: nanosFromTimespec(seconds: -1, nanos: 0, overflowCode: 75, invalidCode: 22), code: 75), message: "timespec negative seconds")
+    assert(condition: isQueryFailed(outcome: nanosFromTimespec(seconds: 0, nanos: -1, overflowCode: 75, invalidCode: 22), code: 22), message: "timespec negative nanos")
+    assert(condition: isQueryFailed(outcome: nanosFromTimespec(seconds: 0, nanos: 1000000000, overflowCode: 75, invalidCode: 22), code: 22), message: "timespec nanos >= 1e9")
+
+    print(value: "clock math passed")
+}

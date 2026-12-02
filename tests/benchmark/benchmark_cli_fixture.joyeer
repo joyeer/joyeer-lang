@@ -1,0 +1,28 @@
+// CLI test fixture exercising Benchmark.runBenchmarks (not a timing benchmark).
+import Benchmark
+
+private func sumWork(iterations: Int): Int {
+    var total = 0
+    var it = 0
+    while it < iterations {
+        var i = 0
+        while i < 100 {
+            total = total + i
+            i = i + 1
+        }
+        it = it + 1
+    }
+    return total
+}
+
+private func badChecksumWork(iterations: Int): Int {
+    return iterations * 7
+}
+
+func main(args: [String]): Int {
+    let cases: [BenchmarkCase] = [
+        benchmarkCase(name: "sum_100", run: sumWork, expectedChecksum: .Some(4950)),
+        benchmarkCase(name: "bad_checksum", run: badChecksumWork, expectedChecksum: .Some(999)),
+    ]
+    return runBenchmarks(cases: cases, args: args)
+}

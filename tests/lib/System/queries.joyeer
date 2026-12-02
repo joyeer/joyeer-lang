@@ -1,0 +1,40 @@
+import System
+
+func testQueries(): Int {
+    var failures = 0
+    let startNs = match monotonicNanoseconds() {
+        .Ok(value) => value,
+        .Err(_) => -1,
+    }
+    failures = failures + check(name: "monotonicNanoseconds nonnegative", ok: startNs >= 0)
+
+    let startMs = match monotonicMilliseconds() {
+        .Ok(value) => value,
+        .Err(_) => -1,
+    }
+    var prevNs = startNs
+    var monoOk = true
+    var nowMs = startMs
+    var iterations = 0
+    // Spin until monotonicMilliseconds advances by at least 20 ms (bounded to avoid hangs).
+    while nowMs - startMs < 20 && iterations < 50000000 {
+        let sample = match monotonicNanoseconds() {
+            .Ok(value) => value,
+            .Err(_) => -1,
+        }
+        if sample < prevNs { monoOk = false }
+        prevNs = sample
+        if iterations % 256 == 0 {
+            nowMs = match monotonicMilliseconds() {
+                .Ok(value) => value,
+                .Err(_) => startMs + 20,
+            }
+        }
+        iterations = iterations + 1
+    }
+    let elapsedNs = prevNs - startNs
+    failures = failures + check(name: "monotonicNanoseconds nondecreasing", ok: monoOk)
+    failures = failures + check(name: "monotonicNanoseconds advances over ~20ms wait",
+        ok: elapsedNs >= 5000000 && elapsedNs < 5000000000)
+    return failures
+}

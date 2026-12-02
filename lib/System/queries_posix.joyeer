@@ -13,8 +13,8 @@ private func loadWord(address: Int): UInt64
 private func getcwdP(buffer: inout [UInt8], size: Int): Int
 
 @platform(macos)
-@c_extern(symbol: "clock_gettime", pointer: "stamp")
-private func clockGettimeP(clock: UInt32, stamp: inout [UInt8]): Int32
+@c_extern(symbol: "clock_gettime")
+private func clockGettimeP(clock: UInt32, stamp: Int): Int32
 
 @platform(macos)
 @c_extern(symbol: "getpid")
@@ -118,27 +118,40 @@ private func queryOverflowCode(): Int { return 75 }
 private func queryOverflowCode(): Int { return 84 }
 
 @platform(linux)
-private func sampleClock(monotonic: Bool, stamp: inout [UInt8]): Int {
+private func sampleClock(monotonic: Bool, slot: Int): Int {
     let clock = if monotonic { 1 } else { 0 }
-    let outcome = linuxCall(x86: 228, arm: 113, first: clock, second: addressOfBytes(bytes: &stamp),
+    let outcome = linuxCall(x86: 228, arm: 113, first: clock, second: slot,
         third: 0, fourth: 0, fifth: 0, sixth: 0)
     return 0 - outcome
 }
 
 @platform(macos)
-private func sampleClock(monotonic: Bool, stamp: inout [UInt8]): Int {
+private func sampleClock(monotonic: Bool, slot: Int): Int {
     let clock: UInt32 = if monotonic { 6 } else { 0 }
-    if clockGettimeP(clock: clock, stamp: &stamp) != 0 { return cErrno() as Int }
+    if clockGettimeP(clock: clock, stamp: slot) != 0 { return cErrno() as Int }
     return 0
 }
 
 @platform(posix)
 func nativeClockMillis(monotonic: Bool): Result<Int, HostQueryError> {
-    var stamp = zeroBuffer(count: 16)
-    let code = sampleClock(monotonic: monotonic, stamp: &stamp)
+    let slot = joyeer_intrinsic_stack_slot<RawTimespec>()
+    let code = sampleClock(monotonic: monotonic, slot: slot)
     if code != 0 { return .Err(.QueryFailed(code)) }
-    return millisFromTimespec(seconds: hostWord(bytes: stamp, offset: 0) &as Int,
-        nanos: hostWord(bytes: stamp, offset: 8) as Int)
+    let seconds = loadWord(address: slot) &as Int
+    let nanos = loadWord(address: slot + 8) &as Int
+    if monotonic && seconds < 0 { return .Err(.OutOfRange(queryOverflowCode())) }
+    return millisFromTimespec(seconds: seconds, nanos: nanos)
+}
+
+@platform(posix)
+func nativeClockNanos(): Result<Int, HostQueryError> {
+    let slot = joyeer_intrinsic_stack_slot<RawTimespec>()
+    let code = sampleClock(monotonic: true, slot: slot)
+    if code != 0 { return .Err(.QueryFailed(code)) }
+    let seconds = loadWord(address: slot) &as Int
+    let nanos = loadWord(address: slot + 8) &as Int
+    return nanosFromTimespec(seconds: seconds, nanos: nanos, overflowCode: queryOverflowCode(),
+        invalidCode: invalidInputCode())
 }
 
 @platform(posix)

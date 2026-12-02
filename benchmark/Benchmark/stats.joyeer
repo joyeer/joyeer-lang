@@ -1,0 +1,86 @@
+// Summary statistics and iteration calibration for in-process Joyeer benchmarks.
+
+public struct SampleStats {
+    public let count: Int
+    public let minNs: Int
+    public let p25Ns: Int
+    public let medianNs: Int
+    public let p75Ns: Int
+    public let p90Ns: Int
+    public let p99Ns: Int
+    public let maxNs: Int
+}
+
+// Deterministic in-place insertion sort for small sample arrays.
+public func sortInts(values: inout [Int]): Void {
+    var i = 1
+    while i < values.count {
+        let key = values[i]
+        var j = i - 1
+        while j >= 0 && values[j] > key {
+            &values[j + 1] = values[j]
+            j = j - 1
+        }
+        &values[j + 1] = key
+        i = i + 1
+    }
+}
+
+// Nearest-rank ceiling percentile on a non-empty sorted array:
+// index = clamp(ceil(count * numerator / denominator) - 1, 0, count - 1).
+public func percentileNearestRank(sorted: [Int], numerator: Int, denominator: Int): Int {
+    assert(condition: sorted.count > 0, message: "percentile requires at least one sample")
+    assert(condition: denominator > 0, message: "percentile denominator must be positive")
+    let n = sorted.count
+    var rank = (n * numerator + denominator - 1) / denominator
+    if rank < 1 { rank = 1 }
+    if rank > n { rank = n }
+    return sorted[rank - 1]
+}
+
+// Median of a non-empty sorted array (average of the two middle values for even counts).
+public func medianSorted(sorted: [Int]): Int {
+    assert(condition: sorted.count > 0, message: "median requires at least one sample")
+    let n = sorted.count
+    let mid = n / 2
+    if n % 2 == 1 {
+        return sorted[mid]
+    }
+    let low = sorted[mid - 1]
+    let high = sorted[mid]
+    return low + (high - low) / 2
+}
+
+public func computeStats(samples: [Int]): SampleStats {
+    assert(condition: samples.count > 0, message: "computeStats requires at least one sample")
+    var sorted = samples
+    sortInts(values: &sorted)
+    let n = sorted.count
+    return SampleStats(
+        count: n,
+        minNs: sorted[0],
+        p25Ns: percentileNearestRank(sorted: sorted, numerator: 25, denominator: 100),
+        medianNs: medianSorted(sorted: sorted),
+        p75Ns: percentileNearestRank(sorted: sorted, numerator: 75, denominator: 100),
+        p90Ns: percentileNearestRank(sorted: sorted, numerator: 90, denominator: 100),
+        p99Ns: percentileNearestRank(sorted: sorted, numerator: 99, denominator: 100),
+        maxNs: sorted[n - 1]
+    )
+}
+
+// Next iteration count for calibration: doubles until one sample reaches targetNs or maxIterations.
+public func nextCalibratedIterations(
+    elapsedNs: Int,
+    currentIterations: Int,
+    targetNs: Int,
+    maxIterations: Int
+): Int {
+    if currentIterations <= 0 { return 1 }
+    if elapsedNs >= targetNs || currentIterations >= maxIterations {
+        return currentIterations
+    }
+    if currentIterations > maxIterations / 2 {
+        return maxIterations
+    }
+    return currentIterations * 2
+}

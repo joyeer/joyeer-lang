@@ -6,61 +6,77 @@ be compared against a baseline on the same machine and configuration.
 
 | Directory | Contents |
 |---|---|
+| [Benchmark/](Benchmark/) | Pure-Joyeer `Benchmark` standard module (staged by CMake into `<toolchain>/lib/Benchmark`): case registration, warmup, calibration, in-process nanosecond timing, percentiles, and JSONL/CSV stdout output |
+| [driver.py](driver.py) | Unified Python 3.9+ driver (`build`, `run`, `compare`, `report`) for isolated/interleaved A/B runs, paired Bootstrap 95% CI, and Swift-style grouped Markdown reports |
 | [runtime/](runtime/) | `runtime_benchmark.cpp`: the runtime measured through its C ABI |
 | [c-interop/](c-interop/) | `indirect-benchmark.c`: an indirect call from Joyeer against the same loop in C |
-| [workloads/](workloads/) | Joyeer programs that print one checksum, the Python scripts that build and compare them, and the `array-addressor-probe` tool |
+| [workloads/](workloads/) | Joyeer benchmark suites (`suite_*.joyeer`), standalone stress workloads (`alloc_heavy.joyeer`, `print_heavy.joyeer`), and the `array-addressor-probe` / `benchmark_addressor.py` tool |
 
 The CMake targets are defined in [CMakeLists.txt](CMakeLists.txt). Plain names of `.joyeer`
 programs and `.py` scripts below are in `workloads/`.
 
+### Unified Swift-style benchmark workflow (`Benchmark` + `driver.py`)
+
+Workload suites (`arrays`, `dicts`, `strings`, `concurrency`, `equality`) import the pure-Joyeer
+`Benchmark` standard module, time only the hot loop in-process via `System.monotonicNanoseconds()`,
+verify per-unit checksums, and print one structured JSONL (default) or CSV record per case to
+`stdout`:
+
+```json
+{"schema":1,"name":"array_append_growth","iterations":1,"samples_ns":[186145000],"min_ns":186145000,"p25_ns":186145000,"median_ns":186145000,"p75_ns":186145000,"p90_ns":186145000,"p99_ns":186145000,"max_ns":186145000,"checksum":8224000}
+```
+
+Use [driver.py](driver.py) to build, run, compare, and render reports:
+
+```text
+# 1. Build selected suites (-O0 and -O2) into a fresh directory and smoke-verify checksums
+python benchmark/driver.py build --suite all \
+    --compiler <release-joyeer> --debug-compiler <debug-joyeer> \
+    --output-dir <baseline-dir>
+
+# 2. Run baseline alone (or interleaved A/B with --candidate-dir) and emit JSON + Markdown
+python benchmark/driver.py run --baseline-dir <baseline-dir> \
+    [--candidate-dir <candidate-dir>] --profile O2 --repetitions 15 \
+    --format markdown --report <report.json> [--markdown <report.md>]
+
+# 3. Compare two saved JSON reports or re-render one report as text/markdown/json
+python benchmark/driver.py compare --baseline <base.json> --candidate <cand.json> \
+    --format markdown [--fail-on-regression]
+python benchmark/driver.py report --input <report.json> --format markdown
+```
+
+Each benchmark executable also accepts `--list`, `--filter <name>`, `--warmup <n>`, `--samples <n>`,
+`--min-sample-ms <ms>`, `--iterations <n>`, `--smoke`, and `--format jsonl|csv` directly.
+
+### Other benchmark harnesses
+
 - `runtime_benchmark` (`cmake --build <dir> --target runtime-benchmark`, a Release build): strings,
   arrays, dictionaries and the raw allocator, in nanoseconds per operation.
+- `cinterop-indirect-benchmark` (`cmake --build <dir> --target cinterop-indirect-benchmark`, a
+  Release build): indirect call loop in C vs. Joyeer intrinsic.
 - `alloc_heavy.joyeer` and `print_heavy.joyeer`: compile with `joyeer -O2 -o <exe> <file>` and time
   the executable, redirecting `print_heavy`'s output to a file or the null device.
 - The size of the compiled `tests/e2e/hello.joyeer` executable at `-O2`.
-- `task_churn.joyeer` (2048 tasks, batches of 64) and `channel_throughput.joyeer`
-  (100000 messages, capacity 64): section 21 migration baselines. Build both profiles with
-  `python benchmark/workloads/benchmark_concurrency.py build --debug-compiler <debug-joyeer>
-  --release-compiler <release-joyeer> --output-dir <new-directory>`. The directory must not
-  already exist, so the baseline executables cannot be overwritten accidentally.
-
-- `array_*.joyeer` and `benchmark_arrays.py` ([decision 0026](../docs/decisions/0026-library-array.md)): growth by appending, `a[i]` reads and
-  writes including a nested array, `removeLast` drains, nested destruction (`[[String]]` build, copy, drop) and
-  the linear drain of `[JoinHandle<Int>]`. The script reuses `benchmark_concurrency.py` (same `build` and
-  `measure` commands, same interleaved paired comparison and bootstrap) with its own workloads. Each program
-  prints one checksum, computed independently in Python, and a run with another output is rejected.
-
 - `array_index_flat`/`array_index_library` and `array_drop_flat`/`array_drop_library` with
-  `benchmark_addressor.py` (decision 0026): the builtin array against a minimal library array
-  (`array_buffer_prelude.joyeer`), built by the `array-addressor-probe` tool
-  (`cmake --build <dir> --target array-addressor-probe`, defined when `JOYEER_BUILD_UNITTESTS` is on), which supplies
-  the library through the collections-prelude test seam. To compare the actual product switch instead,
-  pass `--compiler <builtin-joyeer> --candidate-compiler <library-joyeer>` instead of `--probe`.
-  The same flat program is then compiled by each compiler. `--workload index|drop`, `--debug none|lines|full`. The report treats the builtin
-  array as the baseline, so a ratio above 1 is a cost of the library array. The results and the gate numbers are in
-  decision 0026, Section 4.
+  `benchmark_addressor.py` ([decision 0026](../docs/decisions/0026-library-array.md)): the builtin
+  array against a minimal library array (`array_buffer_prelude.joyeer`), built by
+  `array-addressor-probe` (`cmake --build <dir> --target array-addressor-probe`, defined when
+  `JOYEER_BUILD_UNITTESTS` is on). Pass `--compiler <builtin-joyeer> --candidate-compiler
+  <library-joyeer>` instead of `--probe` to compare two compilers.
 
-- `dict_*.joyeer` and `benchmark_dicts.py` ([decision 0027](../docs/decisions/0027-library-dict.md)): Int-key lookup at sizes 1, 4, 16 and
-  64 (strict reads, `get` hits and misses), String-key lookup at sizes 4 and 16, insertion with growth to 16 and
-  replacement, a four-entry literal with a duplicate key, and nested destruction of `[String: [Int]]`. The same
-  `build` and `measure` commands as `benchmark_arrays.py`; each program prints one checksum computed independently in
-  Python. Each program runs for 0.2 s or more at `-O2` on a desktop x64 machine, so process startup (about 90 ms on
-  Windows) does not dilute the ratios. The `prototype` command (0027, stage 3) builds each program except the literal against its `*_table` twin,
-  written over the role-less `Table<K, V>` of `dict_table_prelude.joyeer` with explicit method calls, through
-  `array-addressor-probe` with the prelude appended to `lib/Runtime/collections.joyeer`, and measures the pair. Its
-  result is a go or no-go verdict only; the gates of 0027 bind at the switch.
+### Workload suites
 
-- `string_*.joyeer` and `benchmark_strings.py` (decision 0028, stage 3): a `text.count`/`text[i]` byte loop,
-  concatenation, equality and ordering, and `utf8()`. The same `build` and `measure` commands as
-  `benchmark_arrays.py`; each program prints one checksum computed independently in Python. The baseline is a
-  compiler from before stage 3, whose String operations were IR opcodes.
-
-- `equality_*.joyeer` and `benchmark_equality.py` (decision 0031, plan 0012 phase 4): scalar and `String` `==`/`!=`
-  (the same program for both compilers), array `==` through `arrayEqual`, and derived struct `==`. A compiler from
-  before `Equatable` cannot express the last two, so `build --variant baseline` compiles their hand-written twins
-  (`equality_arrays_loop.joyeer`, `equality_derived_fields.joyeer`); `build --variant candidate` compiles the
-  originals. `measure` is the shared interleaved paired comparison. Each program prints one checksum computed
-  independently in Python.
+- `suite_concurrency.joyeer`: `task_churn` (2048 tasks, batches of 64) and `channel_throughput`
+  (100000 messages, capacity 64).
+- `suite_arrays.joyeer` ([decision 0026](../docs/decisions/0026-library-array.md)):
+  `array_append_growth`, `array_index`, `array_remove_last`, `array_nested_destroy`, and
+  `array_linear_drain`.
+- `suite_dicts.joyeer` ([decision 0027](../docs/decisions/0027-library-dict.md)): `dict_lookup`,
+  `dict_lookup_string`, `dict_insert_growth`, `dict_literal`, and `dict_nested_destroy`.
+- `suite_strings.joyeer` ([decision 0028](../docs/decisions/0028-ir-opcode-set.md)): `string_bytes`,
+  `string_concat`, `string_compare`, and `string_utf8`.
+- `suite_equality.joyeer` ([decision 0031](../docs/decisions/0031-equatable.md)): `equality_scalars`,
+  `equality_strings`, `equality_arrays`, and `equality_derived`.
 
 Record the numbers in the decision or the pull request that changes the runtime, with the machine,
 the operating system and the build configuration.

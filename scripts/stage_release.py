@@ -289,12 +289,17 @@ def stage_release(build: Path, destination: Path, notices: Path, source: Path, s
     }[system]
     archive = "JoyeerRuntime.lib" if system == "Windows" else "libJoyeerRuntime.a"
     required = {f"joyeer{suffix}", backend, f"lib/{archive}", "licenses/LICENSE",
-                "lib/index.toml", "lib/Foundation/project.toml", "lib/System/project.toml"}
+                "lib/index.toml", "lib/Foundation/project.toml", "lib/System/project.toml",
+                "lib/Benchmark/project.toml"}
     for module in ("Foundation", "System"):
         source_files = list((source / "lib" / module).glob("*.joyeer"))
         if not source_files:
             raise InstallError(f"No {module} sources in the Joyeer checkout.")
         required.update(path.relative_to(source).as_posix() for path in source_files)
+    benchmark_files = list((source / "benchmark" / "Benchmark").glob("*.joyeer"))
+    if not benchmark_files:
+        raise InstallError("No Benchmark sources in the Joyeer checkout.")
+    required.update(f"lib/Benchmark/{path.name}" for path in benchmark_files)
     compression = enabled(cache, "JOYEER_BUILD_COMPRESSION")
     moss = enabled(cache, "JOYEER_BUILD_MOSS")
     if compression:

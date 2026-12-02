@@ -1,0 +1,177 @@
+// Dictionary benchmark suite (plan 0016, migrated from dict_*.joyeer).
+// Preserves the five dictionary workloads and their independent per-unit checksums.
+import Benchmark
+
+private func intLookups(size: Int, rounds: Int): Int {
+    var table: [Int: Int] = [:]
+    var key = 0
+    while key < size {
+        &table[key] = key * 3
+        key = key + 1
+    }
+    var total = 0
+    var round = 0
+    while round < rounds {
+        key = 0
+        while key < size {
+            total = total + table[key]
+            key = key + 1
+        }
+        key = 0
+        while key < size * 2 {
+            total = total + match table.get(key: key) {
+                .Some(value) => value,
+                .None => 1,
+            }
+            key = key + 1
+        }
+        round = round + 1
+    }
+    return total
+}
+
+private func runDictLookup(iterations: Int): Int {
+    var grandTotal = 0
+    var iter = 0
+    while iter < iterations {
+        grandTotal = grandTotal + intLookups(size: 1, rounds: 500000) +
+            intLookups(size: 4, rounds: 125000) +
+            intLookups(size: 16, rounds: 32000) +
+            intLookups(size: 64, rounds: 8000)
+        iter = iter + 1
+    }
+    return grandTotal
+}
+
+private func stringLookups(size: Int, rounds: Int): Int {
+    var keys: [String] = []
+    var text = "k"
+    var index = 0
+    while index < size * 2 {
+        &keys.append(element: text)
+        text = text + "x"
+        index = index + 1
+    }
+    var table: [String: Int] = [:]
+    index = 0
+    while index < size {
+        &table[keys[index]] = index + 7
+        index = index + 1
+    }
+    var total = 0
+    var round = 0
+    while round < rounds {
+        index = 0
+        while index < size {
+            total = total + table[keys[index]]
+            index = index + 1
+        }
+        index = 0
+        while index < size * 2 {
+            total = total + match table.get(key: keys[index]) {
+                .Some(value) => value,
+                .None => 2,
+            }
+            index = index + 1
+        }
+        round = round + 1
+    }
+    return total
+}
+
+private func runDictLookupString(iterations: Int): Int {
+    var grandTotal = 0
+    var iter = 0
+    while iter < iterations {
+        grandTotal = grandTotal + stringLookups(size: 4, rounds: 500000) +
+            stringLookups(size: 16, rounds: 70000)
+        iter = iter + 1
+    }
+    return grandTotal
+}
+
+private func runDictInsertGrowth(iterations: Int): Int {
+    var grandTotal = 0
+    var iter = 0
+    while iter < iterations {
+        var total = 0
+        var round = 0
+        while round < 350000 {
+            var table: [Int: Int] = [:]
+            var key = 0
+            while key < 16 {
+                &table[key] = key + round
+                key = key + 1
+            }
+            key = 0
+            while key < 16 {
+                &table[key] = key * 2
+                key = key + 1
+            }
+            total = total + table.count + table[15]
+            round = round + 1
+        }
+        grandTotal = grandTotal + total
+        iter = iter + 1
+    }
+    return grandTotal
+}
+
+private func runDictLiteral(iterations: Int): Int {
+    var grandTotal = 0
+    var iter = 0
+    while iter < iterations {
+        var total = 0
+        var round = 0
+        while round < 5000000 {
+            let table: [Int: Int] = [1: round, 2: round + 1, 1: round + 2, 3: 4]
+            total = total + table[1] + table.count
+            round = round + 1
+        }
+        grandTotal = grandTotal + total
+        iter = iter + 1
+    }
+    return grandTotal
+}
+
+private func runDictNestedDestroy(iterations: Int): Int {
+    var grandTotal = 0
+    var iter = 0
+    while iter < iterations {
+        var keys: [String] = []
+        var text = "n"
+        var index = 0
+        while index < 16 {
+            &keys.append(element: text)
+            text = text + "y"
+            index = index + 1
+        }
+        var total = 0
+        var round = 0
+        while round < 100000 {
+            var table: [String: [Int]] = [:]
+            index = 0
+            while index < 16 {
+                &table[keys[index]] = [index, round, 1, 2, 3, 4, 5, 6]
+                index = index + 1
+            }
+            let copy = table
+            total = total + copy[keys[3]][0] + copy[keys[15]][1] + copy.count
+            round = round + 1
+        }
+        grandTotal = grandTotal + total
+        iter = iter + 1
+    }
+    return grandTotal
+}
+
+func main(args: [String]): Int {
+    let cases: [BenchmarkCase] = [
+        benchmarkCase(name: "dict_lookup", run: runDictLookup, expectedChecksum: .Some(126332000)),
+        benchmarkCase(name: "dict_lookup_string", run: runDictLookupString, expectedChecksum: .Some(72720000)),
+        benchmarkCase(name: "dict_insert_growth", run: runDictInsertGrowth, expectedChecksum: .Some(16100000)),
+        benchmarkCase(name: "dict_literal", run: runDictLiteral, expectedChecksum: .Some(12500022500000)),
+        benchmarkCase(name: "dict_nested_destroy", run: runDictNestedDestroy, expectedChecksum: .Some(5001850000)),
+    ]
+    return runBenchmarks(cases: cases, args: args)
+}

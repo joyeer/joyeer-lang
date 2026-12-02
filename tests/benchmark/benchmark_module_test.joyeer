@@ -1,0 +1,116 @@
+// Pass/fail unit tests for the Benchmark standard module (stats, calibration, CLI parsing, formatting, checksums).
+import Benchmark
+
+private func testStats(): Void {
+    var nums: [Int] = [50, 10, 40, 20, 30]
+    sortInts(values: &nums)
+    assert(condition: nums[0] == 10 && nums[1] == 20 && nums[2] == 30 && nums[3] == 40 && nums[4] == 50,
+        message: "sortInts odd")
+
+    let single = computeStats(samples: [42])
+    assert(condition: single.count == 1 && single.minNs == 42 && single.medianNs == 42 && single.maxNs == 42 &&
+        single.p25Ns == 42 && single.p75Ns == 42 && single.p90Ns == 42 && single.p99Ns == 42,
+        message: "computeStats single")
+
+    let even = computeStats(samples: [400, 100, 300, 200])
+    assert(condition: even.count == 4 && even.minNs == 100 && even.p25Ns == 100 && even.medianNs == 250 &&
+        even.p75Ns == 300 && even.p90Ns == 400 && even.p99Ns == 400 && even.maxNs == 400,
+        message: "computeStats even")
+
+    // 10 samples: 10..100 step 10 -> p25=30 (ceil(2.5)=3), median=55, p75=80, p90=90, p99=100.
+    let ten = computeStats(samples: [100, 20, 80, 40, 60, 10, 90, 30, 70, 50])
+    assert(condition: ten.minNs == 10 && ten.p25Ns == 30 && ten.medianNs == 55 &&
+        ten.p75Ns == 80 && ten.p90Ns == 90 && ten.p99Ns == 100 && ten.maxNs == 100,
+        message: "computeStats 10 samples")
+}
+
+private func testCalibration(): Void {
+    // Below target: doubles.
+    assert(condition: nextCalibratedIterations(elapsedNs: 1000, currentIterations: 1, targetNs: 50000000, maxIterations: 1000000) == 2,
+        message: "calibration doubles from 1")
+    assert(condition: nextCalibratedIterations(elapsedNs: 0, currentIterations: 8, targetNs: 50000000, maxIterations: 1000000) == 16,
+        message: "calibration doubles on 0 ns")
+    // Meets target: stops.
+    assert(condition: nextCalibratedIterations(elapsedNs: 50000000, currentIterations: 16, targetNs: 50000000, maxIterations: 1000000) == 16,
+        message: "calibration stops at target")
+    // Clamps to maxIterations without overflow.
+    assert(condition: nextCalibratedIterations(elapsedNs: 100, currentIterations: 600, targetNs: 50000000, maxIterations: 1000) == 1000,
+        message: "calibration clamps to max")
+    assert(condition: nextCalibratedIterations(elapsedNs: 100, currentIterations: 1000, targetNs: 50000000, maxIterations: 1000) == 1000,
+        message: "calibration stays at max")
+}
+
+private func testParseArgs(): Void {
+    let defaults = match parseArgs(args: []) {
+        .Ok(opt) => !opt.listOnly && !opt.smoke && opt.warmup == 1 && opt.samples == 7 &&
+            opt.minSampleMs == 50 && match opt.filter { .None => true, .Some(_) => false, },
+        .Err(_) => false,
+    }
+    assert(condition: defaults, message: "parseArgs defaults")
+
+    let full = match parseArgs(args: [
+        "--filter", "array_index", "--warmup", "0", "--samples", "15",
+        "--min-sample-ms", "25", "--iterations", "4", "--format", "csv", "--smoke"
+    ]) {
+        .Ok(opt) => {
+            let filterOk = match opt.filter { .Some(v) => v == "array_index", .None => false, }
+            let iterOk = match opt.fixedIterations { .Some(v) => v == 4, .None => false, }
+            let fmtOk = match opt.format { .Csv => true, .Jsonl => false, }
+            filterOk && iterOk && fmtOk && opt.warmup == 0 && opt.samples == 15 &&
+                opt.minSampleMs == 25 && opt.smoke
+        },
+        .Err(_) => false,
+    }
+    assert(condition: full, message: "parseArgs full flags")
+
+    let badFlag = match parseArgs(args: ["--bogus"]) {
+        .Err(.UnknownFlag(name)) => name == "--bogus",
+        _ => false,
+    }
+    assert(condition: badFlag, message: "parseArgs unknown flag")
+
+    let missingVal = match parseArgs(args: ["--filter"]) {
+        .Err(.MissingValue(name)) => name == "--filter",
+        _ => false,
+    }
+    assert(condition: missingVal, message: "parseArgs missing value")
+
+    let zeroSamples = match parseArgs(args: ["--samples", "0"]) {
+        .Err(.InvalidNumber(text)) => text == "0",
+        _ => false,
+    }
+    assert(condition: zeroSamples, message: "parseArgs zero samples rejected")
+
+    let badFormat = match parseArgs(args: ["--format", "xml"]) {
+        .Err(.InvalidFormat(text)) => text == "xml",
+        _ => false,
+    }
+    assert(condition: badFormat, message: "parseArgs invalid format rejected")
+}
+
+private func testChecksumsAndFormatting(): Void {
+    assert(condition: checksumMatches(actual: 123, expected: nil, iterations: 10), message: "no expected checksum")
+    assert(condition: checksumMatches(actual: 300, expected: .Some(100), iterations: 3), message: "matching checksum")
+    assert(condition: !checksumMatches(actual: 301, expected: .Some(100), iterations: 3), message: "mismatching checksum")
+    assert(condition: checksumMatches(actual: 0, expected: .Some(0), iterations: 100), message: "zero checksum")
+
+    assert(condition: escapeJsonString(text: "a\"b\\c\nd") == "a\\\"b\\\\c\\nd", message: "escapeJsonString")
+
+    let stats = computeStats(samples: [100, 200, 300])
+    let jsonLine = formatJsonLine(name: "demo", iterations: 2, samplesNs: [100, 200, 300], stats: stats, checksum: 42)
+    let expectedJson = "{\"schema\":1,\"name\":\"demo\",\"iterations\":2,\"samples_ns\":[100,200,300],\"min_ns\":100,\"p25_ns\":100,\"median_ns\":200,\"p75_ns\":300,\"p90_ns\":300,\"p99_ns\":300,\"max_ns\":300,\"checksum\":42}"
+    assert(condition: jsonLine == expectedJson, message: "formatJsonLine exact")
+
+    let csvLine = formatCsvLine(name: "demo,1", iterations: 2, stats: stats, checksum: 42)
+    assert(condition: csvLine == "\"demo,1\",2,3,100,100,200,300,300,300,300,42", message: "formatCsvLine exact")
+    assert(condition: formatCsvHeader() == "name,iterations,samples,min_ns,p25_ns,median_ns,p75_ns,p90_ns,p99_ns,max_ns,checksum",
+        message: "formatCsvHeader exact")
+}
+
+func main() {
+    testStats()
+    testCalibration()
+    testParseArgs()
+    testChecksumsAndFormatting()
+    print(value: "Benchmark module tests passed")
+}

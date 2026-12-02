@@ -48,6 +48,7 @@ func main(args: [String]): Int {
     failures = failures + testOwnedResources()
     failures = failures + testStdio()
     failures = failures + testNetwork()
+    failures = failures + testQueries()
 
     if failures == 0 { print(value: "System tests passed") }
     return failures

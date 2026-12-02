@@ -666,6 +666,7 @@ TEST_F(ModuleServiceTest, TheSystemLibraryChecksForEveryTargetPlatform) {
          "    System.executablePath()\n"
          "    System.isExecutableFile(path: \"tool\")\n"
          "    System.monotonicMilliseconds()\n"
+         "    System.monotonicNanoseconds()\n"
          "    System.wallClockMilliseconds()\n"
          "    System.tcpPoll(connections: [], listeners: [], timeoutMillis: 0)\n"
          "    System.tcpConnectWithin(address: \"127.0.0.1\", port: 8080, timeoutMillis: 0)\n"
@@ -712,6 +713,82 @@ TEST_F(ModuleServiceTest, TheSystemLibraryChecksForEveryTargetPlatform) {
                 EXPECT_EQ(ir.find(symbol), std::string::npos) << symbol;
             }
         }
+    }
+}
+
+TEST_F(ModuleServiceTest, MonotonicNanosecondsDoesNotAllocateOnAnyPlatform) {
+    const auto library = std::filesystem::path(JOYEER_LIBRARY_SOURCES);
+    root("main.joyeer",
+         "import System\n"
+         "func main() {\n"
+         "    match System.monotonicNanoseconds() {\n"
+         "        .Ok(value) => print(value: value),\n"
+         "        .Err(_) => print(value: 0),\n"
+         "    }\n"
+         "}\n");
+    options.modules.push_back({"Foundation",
+            {library / "Foundation" / "text.joyeer", library / "Foundation" / "checksum.joyeer",
+             library / "Foundation" / "sha256.joyeer"}});
+    options.modules.push_back({"System", {
+            library / "System" / "path.joyeer", library / "System" / "messages.joyeer", library / "System" / "owned_files.joyeer",
+            library / "System" / "filesystem.joyeer", library / "System" / "filesystem_windows.joyeer",
+            library / "System" / "filesystem_posix.joyeer", library / "System" / "filesystem_linux.joyeer",
+            library / "System" / "transactions.joyeer", library / "System" / "transactions_linux.joyeer",
+            library / "System" / "transactions_macos.joyeer", library / "System" / "transactions_windows.joyeer",
+            library / "System" / "legacy_file.joyeer",
+            library / "System" / "process.joyeer", library / "System" / "process_windows.joyeer",
+            library / "System" / "process_posix.joyeer", library / "System" / "process_linux.joyeer",
+            library / "System" / "stdio.joyeer",
+            library / "System" / "network.joyeer", library / "System" / "network_windows.joyeer", library / "System" / "network_linux.joyeer",
+            library / "System" / "network_posix.joyeer",
+            library / "System" / "cruntime.joyeer",
+            library / "System" / "queries.joyeer", library / "System" / "queries_posix.joyeer",
+            library / "System" / "queries_windows.joyeer"}});
+    options.runtimeModules = {"System"};
+    for (const auto target : {joyeer::semantic::TargetPlatform::windows, joyeer::semantic::TargetPlatform::linux,
+                              joyeer::semantic::TargetPlatform::macos}) {
+        diagnostics = Diagnostics();
+        options.targetPlatform = target;
+        CompilerService compiler(&diagnostics, options);
+        compiler.compile();
+        ASSERT_FALSE(diagnostics.hasFailure())
+                << joyeer::semantic::platformName(target) << ":\n" << errors();
+        const auto& irModule = compiler.getLastCompiledSourceFile()->joyeerIR;
+        ASSERT_NE(irModule, nullptr);
+        std::optional<joyeer::ir::FunctionId> entryId;
+        for (const auto& fn : irModule->functions) {
+            if (fn.name == "monotonicNanoseconds") {
+                entryId = fn.id;
+                break;
+            }
+        }
+        ASSERT_TRUE(entryId.has_value())
+                << joyeer::semantic::platformName(target) << " missing monotonicNanoseconds";
+        std::vector<joyeer::ir::FunctionId> stack { *entryId };
+        std::unordered_set<joyeer::ir::FunctionId> visited;
+        while (!stack.empty()) {
+            const auto current = stack.back();
+            stack.pop_back();
+            if (!visited.insert(current).second) continue;
+            ASSERT_LT(current, irModule->functions.size());
+            const auto& fn = irModule->functions[current];
+            if (fn.nativeBinding.has_value()) {
+                const auto& sym = fn.nativeBinding->symbol;
+                EXPECT_EQ(sym.find("joyeer_alloc"), std::string::npos)
+                        << joyeer::semantic::platformName(target) << " reaches " << sym;
+                EXPECT_EQ(sym.find("joyeer_realloc"), std::string::npos)
+                        << joyeer::semantic::platformName(target) << " reaches " << sym;
+                EXPECT_EQ(sym.find("joyeer_array_create"), std::string::npos)
+                        << joyeer::semantic::platformName(target) << " reaches " << sym;
+            }
+            for (const auto& block : fn.blocks) {
+                for (const auto& inst : block.instructions) {
+                    if (inst.callee.has_value()) stack.push_back(*inst.callee);
+                }
+            }
+        }
+        EXPECT_GT(visited.size(), 1u)
+                << joyeer::semantic::platformName(target) << " expected callees under monotonicNanoseconds";
     }
 }
 
