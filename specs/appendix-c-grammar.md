@@ -125,7 +125,8 @@ break_stmt        ::= 'break'
 continue_stmt     ::= 'continue'
 
 expression        ::= return_expr
-                   |  prefix_expr ( binary_op prefix_expr )*
+                   |  cast_expr ( binary_op cast_expr )*
+cast_expr         ::= prefix_expr ( ( 'as' | 'as?' | '&as' ) identifier )*
 return_expr       ::= 'return' [ expression ]             // diverging expr, type Never (§2.9)
 prefix_expr       ::= ( '!' | '-' | '~' ) prefix_expr
                    |  ( '&' | 'consume' ) postfix_expr   // ownership markers (§4.3);

@@ -1,0 +1,8 @@
+func main(args: [String]): Int {
+    // Select dynamically from an array so -O2/-O3 cannot constant-fold away the runtime guard.
+    let samples: [Float] = [2147483648.0, 1.0]
+    let index = if args.count == 0 { 0 } else { 1 }
+    let value = samples[index] as Int32
+    print(value: value)
+    return 0
+}

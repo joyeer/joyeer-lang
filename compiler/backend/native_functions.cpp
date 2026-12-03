@@ -3,6 +3,7 @@
 #include "llvm/IR/Intrinsics.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 
@@ -187,11 +188,15 @@ bool Builder::emitInstruction(const ir::Instruction& instruction) {
         case Opcode::shiftRight: result = shift(instruction); break;
         case Opcode::convert: result = convert(instruction); break;
         case Opcode::integerFits: {
-            llvm::Value* converted = nullptr;
-            auto* outOfRange = conversionOutOfRange(argument(0),
-                    type(values.at(instruction.operands[0]).type).kind,
-                    static_cast<ir::TypeId>(instruction.integerValue), converted);
-            result = builder.CreateNot(outOfRange, temporary());
+            const auto sourceKind = type(values.at(instruction.operands[0]).type).kind;
+            const auto targetId = static_cast<ir::TypeId>(instruction.integerValue);
+            if (typing::isFloating(sourceKind)) {
+                result = floatInRange(argument(0), sourceKind, type(targetId).kind);
+            } else {
+                llvm::Value* converted = nullptr;
+                auto* outOfRange = conversionOutOfRange(argument(0), sourceKind, targetId, converted);
+                result = builder.CreateNot(outOfRange, temporary());
+            }
             break;
         }
         case Opcode::call: result = emitCall(instruction); break;
@@ -484,11 +489,56 @@ llvm::Value* Builder::conversionOutOfRange(llvm::Value* value, typing::TypeKind 
     return outOfRange;
 }
 
+// Ordered IEEE 754 range test matching decision 0041 (NaN and +/-Inf yield false).
+llvm::Value* Builder::floatInRange(llvm::Value* value, typing::TypeKind sourceKind,
+        typing::TypeKind targetKind) {
+    const auto targetWidth = typing::scalarBitWidth(targetKind);
+    const bool targetSigned = typing::isSignedInteger(targetKind);
+    const unsigned precision = sourceKind == typing::TypeKind::float32 ? 24u : 53u;
+    auto* fpType = value->getType();
+    const double upper = std::ldexp(1.0, targetSigned ? static_cast<int>(targetWidth - 1)
+                                                      : static_cast<int>(targetWidth));
+    llvm::Value* inLower = nullptr;
+    if (!targetSigned) {
+        inLower = builder.CreateFCmpOGT(value, llvm::ConstantFP::get(fpType, -1.0), temporary());
+    } else if (targetWidth - 1 < precision) {
+        inLower = builder.CreateFCmpOGT(value, llvm::ConstantFP::get(fpType, -upper - 1.0), temporary());
+    } else {
+        inLower = builder.CreateFCmpOGE(value, llvm::ConstantFP::get(fpType, -upper), temporary());
+    }
+    auto* inUpper = builder.CreateFCmpOLT(value, llvm::ConstantFP::get(fpType, upper), temporary());
+    return builder.CreateAnd(inLower, inUpper, temporary());
+}
+
 llvm::Value* Builder::convert(const ir::Instruction& instruction) {
     auto* value = operand(instruction.operands[0]);
+    const auto sourceKind = type(values.at(instruction.operands[0]).type).kind;
+    const auto targetId = instruction.result->type;
+    const auto targetKind = type(targetId).kind;
+    auto* targetType = llvmType(targetId);
+
+    if (typing::isInteger(sourceKind) && typing::isFloating(targetKind)) {
+        return typing::isSignedInteger(sourceKind)
+                ? builder.CreateSIToFP(value, targetType, temporary())
+                : builder.CreateUIToFP(value, targetType, temporary());
+    }
+    if (typing::isFloating(sourceKind) && typing::isFloating(targetKind)) {
+        if (sourceKind == targetKind) return value;
+        return sourceKind == typing::TypeKind::float32
+                ? builder.CreateFPExt(value, targetType, temporary())
+                : builder.CreateFPTrunc(value, targetType, temporary());
+    }
+    if (typing::isFloating(sourceKind) && typing::isInteger(targetKind)) {
+        // Guard before fptosi/fptoui so NaN, infinity, and out-of-range values never produce LLVM poison.
+        trap(builder.CreateNot(floatInRange(value, sourceKind, targetKind), temporary()),
+                "float conversion out of range");
+        return typing::isSignedInteger(targetKind)
+                ? builder.CreateFPToSI(value, targetType, temporary())
+                : builder.CreateFPToUI(value, targetType, temporary());
+    }
+
     llvm::Value* converted = nullptr;
-    auto* outOfRange = conversionOutOfRange(value,
-            type(values.at(instruction.operands[0]).type).kind, instruction.result->type, converted);
+    auto* outOfRange = conversionOutOfRange(value, sourceKind, targetId, converted);
     if (ir::conversionMode(instruction) == ir::ConversionMode::wrapping) return converted;
     trap(outOfRange, "integer conversion out of range");
     return converted;

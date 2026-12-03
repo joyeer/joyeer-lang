@@ -404,6 +404,18 @@ std::optional<ir::Value> Builder::lowerTryConversion(
         return std::nullopt;
     }
 
+    const auto sourceKind = model->types().type(operand.type)->kind;
+    const auto targetKind = model->types().type(target)->kind;
+    // Total conversions (identity, integer -> float/double, float/double -> float/double) never
+    // fail, so lower directly to `.Ok` without a redundant `fits` check or error branch.
+    if (operand.type == target || typing::isFloating(targetKind)) {
+        const auto converted = operand.type == target
+                ? operand
+                : emitValue(ir::ConversionMode::checked, target, ir::ValueCategory::value,
+                        { operand.id }, expression->span);
+        return emitEnumConstruction(resultType, *okCase, { converted }, expression->span);
+    }
+
     auto test = makeInstruction(ir::Opcode::integerFits, expression->span);
     test.result = makeValue(model->types().boolType(), ir::ValueCategory::value);
     test.operands = { operand.id };
@@ -421,8 +433,10 @@ std::optional<ir::Value> Builder::lowerTryConversion(
     emitConditionalBranch(fits, okBlock, errBlock, expression->span);
 
     switchToBlock(okBlock);
+    // Keep `wrapping` integer-only; float-to-integer uses `checked` so IR never admits unguarded fptosi/fptoui.
     const auto converted = emitValue(
-            ir::ConversionMode::wrapping, target, ir::ValueCategory::value,
+            typing::isFloating(sourceKind) ? ir::ConversionMode::checked : ir::ConversionMode::wrapping,
+            target, ir::ValueCategory::value,
             { operand.id }, expression->span);
     const auto ok = emitEnumConstruction(resultType, *okCase, { converted }, expression->span);
     if (!ok.has_value()) return std::nullopt;

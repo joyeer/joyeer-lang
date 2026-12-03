@@ -916,14 +916,163 @@ TEST_F(TypeCheckingTest, AcceptsIntegerConversions) {
 }
 
 TEST_F(TypeCheckingTest, RejectsInvalidConversions) {
-    for (const auto* expression : { "1.5 as Int", "true as Int", "a as Bool", "a as String",
-                                    "300 as UInt8", "-1 as UInt", "f as Int" }) {
+    for (const auto* expression : { "true as Int", "a as Bool", "a as String",
+                                    "300 as UInt8", "-1 as UInt", "1e40 as Float",
+                                    "1e-50 as Float", "a &as Float",
+                                    "f &as Int", "f &as Float", "f &as Double",
+                                    "1 &as Float", "1e40 &as Float" }) {
         SCOPED_TRACE(expression);
         ASSERT_NO_FATAL_FAILURE(check(
                 "func run(a: Int, f: Double) { let value = " +
                 std::string(expression) + "\n}\n"));
         EXPECT_FALSE(checking.succeeded());
     }
+}
+
+TEST_F(TypeCheckingTest, AcceptsNumericFloatConversions) {
+    check(R"JOYEER(func run(
+    i: Int, i8: Int8, i16: Int16, i32: Int32, i64: Int64,
+    u: UInt, u8: UInt8, u16: UInt16, u32: UInt32, u64: UInt64,
+    f: Float, d: Double
+) {
+    let a1: Float = i as Float
+    let a2: Double = i as Double
+    let a3: Float = i8 as Float
+    let a4: Float = i16 as Float
+    let a5: Float = i32 as Float
+    let a6: Float = i64 as Float
+    let a7: Double = u as Double
+    let a8: Float = u8 as Float
+    let a9: Float = u16 as Float
+    let a10: Float = u32 as Float
+    let a11: Double = u64 as Double
+    let b1: Double = f as Double
+    let b2: Float = d as Float
+    let b3: Float = f as Float
+    let b4: Double = d as Double
+    let c1: Int = f as Int
+    let c2: Int8 = d as Int8
+    let c3: Int32 = f as Int32
+    let c4: UInt8 = d as UInt8
+    let c5: UInt64 = f as UInt64
+    let l1: Float = 1 as Float
+    let l2: Float = -1 as Float
+    let l3: Float = 0x10 as Float
+    let l4: Double = 1_000 as Double
+    let l5: Float = 18446744073709551615 as Float
+    let l6: Float = 1.5 as Float
+    let l7: Float = -1.5 as Float
+    let l8: Int = 1.9 as Int
+    let l9: UInt8 = -0.9 as UInt8
+    let l10: UInt8 = 300.0 as UInt8
+    let l11: Float = ~1 as Float
+    let t1: Result<Int, ConversionError> = 1.5 as? Int
+    let t2: Result<UInt8, ConversionError> = 300.0 as? UInt8
+    let t3: Result<Float, ConversionError> = 1e40 as? Float
+    let t4: Result<Float, ConversionError> = i as? Float
+    let t5: Result<Float, ConversionError> = f as? Float
+    let t6: Result<Double, ConversionError> = f as? Double
+    let t7: Result<Int, ConversionError> = d as? Int
+    let t8: Result<Double, ConversionError> = i as? Double
+    let t9: Result<Float, ConversionError> = d as? Float
+    let t10: Result<Double, ConversionError> = d as? Double
+    let c6: Float = (1 as Int) as Float
+    let c7: Int = -(1.5 as Double) as Int
+    let c8: Float = (1e40 as Double) as Float
+    let c9: UInt8 = (-1.0) as UInt8
+    let c10: Float = -(-1) as Float
+    let c11: Float = -18446744073709551615 as Float
+    let c12: Float = -0.0 as Float
+    let c13: UInt8 = -0.0 as UInt8
+}
+)JOYEER");
+    EXPECT_TRUE(checking.succeeded()) << joyeer::typing::dump(checking.diagnostics);
+}
+
+TEST_F(TypeCheckingTest, RejectsWrappingCastOnFloatsWithTargetedHelp) {
+    using Id = joyeer::typing::TypeCheckingDiagnosticId;
+    for (const auto* expression : { "a &as Float", "a &as Double", "f &as Int",
+                                    "d &as UInt8", "f &as Double", "d &as Float",
+                                    "f &as Float", "d &as Double", "1 &as Float",
+                                    "1e40 &as Float", "1.5 &as Int", "-1.5 &as UInt8",
+                                    "18446744073709551615 &as Float" }) {
+        SCOPED_TRACE(expression);
+        ASSERT_NO_FATAL_FAILURE(check(
+                "func run(a: Int, f: Float, d: Double) { let value = " +
+                std::string(expression) + "\n}\n"));
+        ASSERT_FALSE(checking.succeeded());
+        EXPECT_EQ(checking.diagnostics[0].id, Id::invalidOperatorOperands)
+                << joyeer::typing::dump(checking.diagnostics);
+        EXPECT_TRUE(checking.diagnostics[0].help.has_value() &&
+                    checking.diagnostics[0].help->find("as") != std::string::npos)
+                << joyeer::typing::dump(checking.diagnostics);
+    }
+    // Non-numeric `&as` with a float target must report both types and not suggest switching to `as`.
+    check("func run(a: Int) { let value = a &as Float }\n");
+    ASSERT_FALSE(checking.succeeded());
+    EXPECT_EQ(checking.diagnostics[0].id, Id::invalidOperatorOperands);
+    EXPECT_NE(checking.diagnostics[0].message.find("'Int', 'Float'"), std::string::npos)
+            << joyeer::typing::dump(checking.diagnostics);
+
+    check("func run() { let value = true &as Float }\n");
+    ASSERT_FALSE(checking.succeeded());
+    EXPECT_EQ(checking.diagnostics[0].id, Id::invalidOperatorOperands)
+            << joyeer::typing::dump(checking.diagnostics);
+    EXPECT_NE(checking.diagnostics[0].message.find("'Bool', 'Float'"), std::string::npos)
+            << joyeer::typing::dump(checking.diagnostics);
+    EXPECT_FALSE(checking.diagnostics[0].help.has_value())
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // An already-errored operand does not cascade a float `&as` diagnostic.
+    check("func run() { let value = nil &as Float }\n");
+    ASSERT_EQ(checking.diagnostics.size(), 1u) << joyeer::typing::dump(checking.diagnostics);
+    EXPECT_EQ(checking.diagnostics[0].id, Id::missingContextualType)
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // Deferred references inside operands of rejected casts must still be consumed (no unresolved-reference).
+    for (const auto* expression : { "xs[0].x &as Float", "xs[0].x as Bool", "xs[0].x as Optional", ".None &as Float" }) {
+        SCOPED_TRACE(expression);
+        check("struct Point { let x: Int }\nfunc run(xs: [Point]) { let v = " +
+              std::string(expression) + "\n}\n");
+        ASSERT_FALSE(checking.succeeded());
+        for (const auto& diagnostic : checking.diagnostics) {
+            EXPECT_NE(diagnostic.id, Id::unresolvedReference)
+                    << joyeer::typing::dump(checking.diagnostics);
+        }
+    }
+
+    // `~` preserves optional-wrapped integer contextual typing, but does not receive floating contextual types.
+    check("func run() { let x: UInt8? = ~1 }\n");
+    EXPECT_TRUE(checking.succeeded()) << joyeer::typing::dump(checking.diagnostics);
+
+    check("func run() { let x: Float? = ~1 }\n");
+    ASSERT_FALSE(checking.succeeded());
+    EXPECT_EQ(checking.diagnostics[0].id, Id::typeMismatch)
+            << joyeer::typing::dump(checking.diagnostics);
+
+    check("func run(f: Float) { let v = f + ~1 }\n");
+    ASSERT_FALSE(checking.succeeded());
+    EXPECT_EQ(checking.diagnostics[0].id, Id::invalidOperatorOperands);
+    EXPECT_NE(checking.diagnostics[0].message.find("'+'"), std::string::npos)
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // Non-numeric and type-parameter float casts are rejected.
+    for (const auto* body : {
+            "func run() { let v = true as Float }\n",
+            "func run() { let v = \"x\" as Float }\n",
+            "func run(f: Float) { let v = f as Void }\n",
+            "func run<T>(x: T) { let v = x as Float }\n",
+            "func run<T>(f: Float) { let v = f as T }\n",
+    }) {
+        SCOPED_TRACE(body);
+        check(body);
+        EXPECT_FALSE(checking.succeeded());
+    }
+
+    check("func run() { let value = 18446744073709551615 as? Float }\n");
+    ASSERT_FALSE(checking.succeeded());
+    EXPECT_EQ(checking.diagnostics[0].id, Id::invalidNumericLiteral)
+            << joyeer::typing::dump(checking.diagnostics);
 }
 
 TEST_F(TypeCheckingTest, AcceptsCompoundAssignments) {
@@ -988,8 +1137,8 @@ func run(small: Int8, big: UInt64) {
 }
 
 TEST_F(TypeCheckingTest, RejectsInvalidTryConversions) {
-    for (const auto* expression : { "1.5 as? Int", "true as? Int", "a as? Bool", "a as? String",
-                                    "a as? UInt8 + 1", "f as? Int" }) {
+    for (const auto* expression : { "true as? Int", "a as? Bool", "a as? String",
+                                    "a as? UInt8 + 1", "f as? Bool", "f as? String" }) {
         SCOPED_TRACE(expression);
         ASSERT_NO_FATAL_FAILURE(check(
                 "func run(a: Int, f: Double) { let value = " + std::string(expression) + "\n}\n"));
@@ -5196,10 +5345,10 @@ TEST_F(TypeCheckingTest, EquatableConstraintHelpNeverSuggestsAnImpossibleExtensi
     }
 }
 
-// `as` converts between integer types only (`1 as Float` is rejected, before and after `Equatable`). A cast has a type
-// of its own, so a literal on either side takes it; the compiler before `Equatable` rejected `1 == (1 as UInt8)`.
+// `as` converts between numeric types (§5.2.1). A cast has a type of its own, so a literal on either side takes it;
+// the compiler before `Equatable` rejected `1 == (1 as UInt8)`.
 TEST_F(TypeCheckingTest, ACastIsAnOperandWithATypeOfItsOwn) {
-    check("func f(): Bool { return (1 as UInt8) == 1 && 1 == (1 as UInt8) && (300 as Int16) != 2 }\n");
+    check("func f(): Bool { return (1 as UInt8) == 1 && 1 == (1 as UInt8) && (300 as Int16) != 2 && (1 as Float) == 1.0 }\n");
     EXPECT_TRUE(checking.succeeded()) << joyeer::typing::dump(checking.diagnostics);
 }
 

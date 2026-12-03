@@ -1,0 +1,202 @@
+// Numeric conversions between integer and floating-point types (spec 5.2.1, decision 0041).
+
+let constIntToFloat: Float = 42 as Float
+let constFloatToDouble: Double = constIntToFloat as Double
+let constTruncPos: Int = 1.9 as Int
+let constTruncNegZero: UInt8 = -0.9 as UInt8
+let constFloatMinInt32: Int32 = (-2147483648.0 as Float) as Int32
+let constHexToFloat: Float = 0x10 as Float
+let constUnderscoreToDouble: Double = 1_000 as Double
+let constSingleRoundU64: Float = (9223372586610589697 as UInt64) as Float
+let constSingleRoundI64: Float = (4611686293305294849 as Int64) as Float
+
+func okI8(v: Result<Int8, ConversionError>): Bool { return match v { .Ok(_) => true, .Err(_) => false } }
+func okI16(v: Result<Int16, ConversionError>): Bool { return match v { .Ok(_) => true, .Err(_) => false } }
+func okI32(v: Result<Int32, ConversionError>): Bool { return match v { .Ok(_) => true, .Err(_) => false } }
+func okI64(v: Result<Int64, ConversionError>): Bool { return match v { .Ok(_) => true, .Err(_) => false } }
+func okInt(v: Result<Int, ConversionError>): Bool { return match v { .Ok(_) => true, .Err(_) => false } }
+func okU8(v: Result<UInt8, ConversionError>): Bool { return match v { .Ok(_) => true, .Err(_) => false } }
+func okU16(v: Result<UInt16, ConversionError>): Bool { return match v { .Ok(_) => true, .Err(_) => false } }
+func okU32(v: Result<UInt32, ConversionError>): Bool { return match v { .Ok(_) => true, .Err(_) => false } }
+func okU64(v: Result<UInt64, ConversionError>): Bool { return match v { .Ok(_) => true, .Err(_) => false } }
+func okUInt(v: Result<UInt, ConversionError>): Bool { return match v { .Ok(_) => true, .Err(_) => false } }
+
+func main() {
+    // 1. Top-level constants.
+    assert(condition: constIntToFloat == 42.0, message: "constIntToFloat")
+    assert(condition: constFloatToDouble == 42.0, message: "constFloatToDouble")
+    assert(condition: constTruncPos == 1, message: "constTruncPos")
+    assert(condition: constTruncNegZero == 0, message: "constTruncNegZero")
+    assert(condition: constFloatMinInt32 == -2147483648, message: "constFloatMinInt32")
+    assert(condition: constHexToFloat == 16.0, message: "constHexToFloat")
+    assert(condition: constUnderscoreToDouble == 1000.0, message: "constUnderscoreToDouble")
+    assert(condition: constSingleRoundU64 == 9223373136366403584.0, message: "const single-round UInt64->Float")
+    assert(condition: constSingleRoundI64 == 4611686568183201792.0, message: "const single-round Int64->Float")
+    let rtSingleRoundU64: UInt64 = 9223372586610589697
+    let rtSingleRoundI64: Int64 = 4611686293305294849
+    assert(condition: (rtSingleRoundU64 as Float) == 9223373136366403584.0, message: "runtime single-round UInt64->Float")
+    assert(condition: (rtSingleRoundI64 as Float) == 4611686568183201792.0, message: "runtime single-round Int64->Float")
+
+    // 2. Integer -> Float / Double (all 10 integer types, extremes, ties-to-even).
+    let i8: Int8 = -128
+    let i16: Int16 = -32768
+    let i32: Int32 = -2147483648
+    let i64Min: Int64 = -9223372036854775808
+    let i64Max: Int64 = 9223372036854775807
+    let iVal: Int = -123456
+    let u8: UInt8 = 255
+    let u16: UInt16 = 65535
+    let u32: UInt32 = 4294967295
+    let u64Max: UInt64 = 18446744073709551615
+    let uVal: UInt = 9223372036854775808
+    assert(condition: i8 as Float == -128.0 && i8 as Double == -128.0, message: "i8->fp")
+    assert(condition: i16 as Float == -32768.0 && i16 as Double == -32768.0, message: "i16->fp")
+    assert(condition: i32 as Float == -2147483648.0 && i32 as Double == -2147483648.0, message: "i32->fp")
+    assert(condition: i64Min as Float == -9223372036854775808.0 && i64Min as Double == -9223372036854775808.0, message: "i64Min->fp")
+    assert(condition: i64Max as Float == 9223372036854775808.0 && i64Max as Double == 9223372036854775808.0, message: "i64Max->fp")
+    assert(condition: iVal as Float == -123456.0 && iVal as Double == -123456.0, message: "iVal->fp")
+    assert(condition: u8 as Float == 255.0 && u8 as Double == 255.0, message: "u8->fp")
+    assert(condition: u16 as Float == 65535.0 && u16 as Double == 65535.0, message: "u16->fp")
+    assert(condition: u32 as Float == 4294967296.0 && u32 as Double == 4294967295.0, message: "u32->fp")
+    assert(condition: u64Max as Float == 18446744073709551616.0 && u64Max as Double == 18446744073709551616.0, message: "u64Max->fp")
+    assert(condition: uVal as Float == 9223372036854775808.0 && uVal as Double == 9223372036854775808.0, message: "uVal->fp")
+
+    // IEEE 754 round-to-nearest ties-to-even.
+    let fTieLow: Int = 16777217
+    let fTieHigh: Int = 16777219
+    assert(condition: fTieLow as Float == 16777216.0, message: "float ties-to-even low")
+    assert(condition: fTieHigh as Float == 16777220.0, message: "float ties-to-even high")
+    let dTieLow: Int = 9007199254740993
+    let dTieHigh: Int = 9007199254740995
+    assert(condition: dTieLow as Double == 9007199254740992.0, message: "double ties-to-even low")
+    assert(condition: dTieHigh as Double == 9007199254740996.0, message: "double ties-to-even high")
+
+    // 3. Float <-> Double and identity casts preserving -0.0, +/-Inf, NaN.
+    let zeroD: Double = 0.0
+    let zeroF: Float = 0.0
+    let posInfD: Double = 1.0 / zeroD
+    let negInfD: Double = -1.0 / zeroD
+    let nanD: Double = zeroD / zeroD
+    let posInfF: Float = 1.0 / zeroF
+    let negInfF: Float = -1.0 / zeroF
+    let nanF: Float = zeroF / zeroF
+
+    let negZeroD: Double = -0.0
+    let negZeroF: Float = -0.0
+    assert(condition: 1.0 / (negZeroD as Double) < 0.0, message: "Double identity -0.0")
+    assert(condition: 1.0 / (negZeroF as Float) < 0.0, message: "Float identity -0.0")
+    assert(condition: 1.0 / (negZeroF as Double) < 0.0, message: "Float->Double -0.0")
+    assert(condition: 1.0 / (negZeroD as Float) < 0.0, message: "Double->Float -0.0")
+    assert(condition: (nanD as Double) != (nanD as Double), message: "Double identity NaN")
+    assert(condition: (nanF as Float) != (nanF as Float), message: "Float identity NaN")
+    assert(condition: (nanF as Double) != (nanF as Double), message: "Float->Double NaN")
+    assert(condition: (nanD as Float) != (nanD as Float), message: "Double->Float NaN")
+
+    let hugeD: Double = 1e40
+    let hugeNegD: Double = -1e40
+    assert(condition: (hugeD as Float) == posInfF, message: "Double->Float +Inf")
+    assert(condition: (hugeNegD as Float) == negInfF, message: "Double->Float -Inf")
+    let tryHuge: Result<Float, ConversionError> = 1e40 as? Float
+    assert(condition: match tryHuge { .Ok(v) => v == posInfF, .Err(_) => false }, message: "1e40 as? Float")
+    let tryIntToFloat: Result<Float, ConversionError> = iVal as? Float
+    assert(condition: match tryIntToFloat { .Ok(v) => v == -123456.0, .Err(_) => false }, message: "Int as? Float")
+
+    // 4. Float/Double -> Integer boundaries: 0.0, -0.0, -0.9, -1.0.
+    let negPointNineD: Double = -0.9
+    let negPointNineF: Float = -0.9
+    let negOneD: Double = -1.0
+    let negOneF: Float = -1.0
+    assert(condition: (negPointNineD as UInt8) == 0 && (negPointNineF as UInt8) == 0, message: "-0.9->UInt8")
+    assert(condition: (negPointNineD as UInt64) == 0 && (negPointNineF as UInt64) == 0, message: "-0.9->UInt64")
+    assert(condition: (negZeroD as UInt8) == 0 && (negZeroF as UInt8) == 0, message: "-0.0->UInt8")
+    assert(condition: !okU8(v: negOneD as? UInt8) && !okU8(v: negOneF as? UInt8), message: "-1.0->UInt8 err")
+    assert(condition: !okU16(v: negOneD as? UInt16) && !okU16(v: negOneF as? UInt16), message: "-1.0->UInt16 err")
+    assert(condition: !okU32(v: negOneD as? UInt32) && !okU32(v: negOneF as? UInt32), message: "-1.0->UInt32 err")
+    assert(condition: !okU64(v: negOneD as? UInt64) && !okU64(v: negOneF as? UInt64), message: "-1.0->UInt64 err")
+    assert(condition: !okUInt(v: negOneD as? UInt) && !okUInt(v: negOneF as? UInt), message: "-1.0->UInt err")
+    assert(condition: (negOneD as Int8) == -1 && (negOneF as Int8) == -1, message: "-1.0->Int8")
+
+    // 5. Int8 / Int16 / UInt8 / UInt16 exact boundaries (N - 1 < p).
+    let dI8LowOk: Double = -128.9
+    let dI8LowErr: Double = -129.0
+    let dI8HighOk: Double = 127.9
+    let dI8HighErr: Double = 128.0
+    let fI8LowOk: Float = -128.9
+    let fI8LowErr: Float = -129.0
+    assert(condition: (dI8LowOk as Int8) == -128 && (fI8LowOk as Int8) == -128, message: "-128.9->Int8")
+    assert(condition: (dI8HighOk as Int8) == 127, message: "127.9->Int8")
+    assert(condition: !okI8(v: dI8LowErr as? Int8) && !okI8(v: fI8LowErr as? Int8), message: "-129->Int8 err")
+    assert(condition: !okI8(v: dI8HighErr as? Int8), message: "128->Int8 err")
+
+    let dI16LowOk: Double = -32768.9
+    let dI16LowErr: Double = -32769.0
+    let dI16HighOk: Double = 32767.9
+    let dI16HighErr: Double = 32768.0
+    assert(condition: (dI16LowOk as Int16) == -32768 && (dI16HighOk as Int16) == 32767, message: "Int16 ok")
+    assert(condition: !okI16(v: dI16LowErr as? Int16) && !okI16(v: dI16HighErr as? Int16), message: "Int16 err")
+
+    let dU8HighOk: Double = 255.9
+    let dU8HighErr: Double = 256.0
+    assert(condition: (dU8HighOk as UInt8) == 255 && !okU8(v: dU8HighErr as? UInt8), message: "UInt8 bounds")
+    let dU16HighOk: Double = 65535.9
+    let dU16HighErr: Double = 65536.0
+    assert(condition: (dU16HighOk as UInt16) == 65535 && !okU16(v: dU16HighErr as? UInt16), message: "UInt16 bounds")
+
+    // 6. CRITICAL REGRESSION: Float -> Int32 (p = 24, N - 1 = 31 >= p) vs Double -> Int32 (N - 1 = 31 < 53).
+    let fI32Min: Float = -2147483648.0
+    let fI32BelowMin: Float = -2147483904.0
+    let fI32MaxRep: Float = 2147483520.0
+    let fI32Over: Float = 2147483648.0
+    assert(condition: (fI32Min as Int32) == -2147483648, message: "Float -2^31 -> Int32.min")
+    assert(condition: okI32(v: fI32Min as? Int32), message: "Float -2^31 as? Int32")
+    assert(condition: !okI32(v: fI32BelowMin as? Int32), message: "Float -2^31-256 as? Int32 err")
+    assert(condition: (fI32MaxRep as Int32) == 2147483520, message: "Float 2^31-128 -> Int32")
+    assert(condition: !okI32(v: fI32Over as? Int32), message: "Float 2^31 as? Int32 err")
+
+    let dI32LowOk: Double = -2147483648.9
+    let dI32LowErr: Double = -2147483649.0
+    let dI32HighOk: Double = 2147483647.9
+    let dI32HighErr: Double = 2147483648.0
+    assert(condition: (dI32LowOk as Int32) == -2147483648 && (dI32HighOk as Int32) == 2147483647, message: "Double->Int32 ok")
+    assert(condition: !okI32(v: dI32LowErr as? Int32) && !okI32(v: dI32HighErr as? Int32), message: "Double->Int32 err")
+
+    // 7. Float & Double -> Int64 / Int / UInt32 / UInt64 / UInt.
+    let fI64Min: Float = -9223372036854775808.0
+    let fI64MaxRep: Float = 9223371487098961920.0
+    let fI64Over: Float = 9223372036854775808.0
+    let dI64Min: Double = -9223372036854775808.0
+    let dI64MaxRep: Double = 9223372036854774784.0
+    let dI64Over: Double = 9223372036854775808.0
+    assert(condition: (fI64Min as Int64) == -9223372036854775808 && (dI64Min as Int) == -9223372036854775808, message: "Int64.min")
+    assert(condition: (fI64MaxRep as Int64) == 9223371487098961920 && (dI64MaxRep as Int) == 9223372036854774784, message: "Int64 max rep")
+    assert(condition: !okI64(v: fI64Over as? Int64) && !okInt(v: dI64Over as? Int), message: "2^63 -> Int64 err")
+
+    let fU32MaxRep: Float = 4294967040.0
+    let fU32Over: Float = 4294967296.0
+    assert(condition: (fU32MaxRep as UInt32) == 4294967040 && !okU32(v: fU32Over as? UInt32), message: "Float->UInt32")
+
+    let fU64MaxRep: Float = 18446742974197923840.0
+    let dU64MaxRep: Double = 18446744073709549568.0
+    let dU64Over: Double = 18446744073709551616.0
+    let fU64Over: Float = 18446744073709551616.0
+    assert(condition: (dI64Over as UInt64) == 9223372036854775808, message: "2^63 -> UInt64 ok")
+    assert(condition: (fU64MaxRep as UInt64) == 18446742974197923840, message: "Float max -> UInt64")
+    assert(condition: (dU64MaxRep as UInt) == 18446744073709549568, message: "Double max -> UInt")
+    assert(condition: !okU64(v: fU64Over as? UInt64) && !okUInt(v: dU64Over as? UInt), message: "2^64 -> UInt64 err")
+
+    // 8. NaN, +Inf, -Inf rejected by as? for signed and unsigned targets.
+    assert(condition: !okInt(v: nanD as? Int) && !okInt(v: posInfD as? Int) && !okInt(v: negInfD as? Int), message: "Double non-finite -> Int")
+    assert(condition: !okUInt(v: nanD as? UInt) && !okUInt(v: posInfD as? UInt) && !okUInt(v: negInfD as? UInt), message: "Double non-finite -> UInt")
+    assert(condition: !okI32(v: nanF as? Int32) && !okI32(v: posInfF as? Int32) && !okI32(v: negInfF as? Int32), message: "Float non-finite -> Int32")
+    assert(condition: !okU8(v: nanF as? UInt8) && !okU8(v: posInfF as? UInt8) && !okU8(v: negInfF as? UInt8), message: "Float non-finite -> UInt8")
+
+    // 9. Literal edge cases.
+    assert(condition: (1.9 as Int) == 1 && (-1.9 as Int) == -1 && (-0.9 as UInt8) == 0, message: "float literal -> int")
+    assert(condition: (~1 as Float) == -2.0, message: "~1 as Float stays Int inside ~")
+    assert(condition: match 1.5 as? Int { .Ok(v) => v == 1, .Err(_) => false }, message: "1.5 as? Int")
+    assert(condition: !okU8(v: 300.0 as? UInt8) && !okU8(v: -1.0 as? UInt8), message: "out-of-range float literal as?")
+
+    print(value: constIntToFloat)
+    print(value: constFloatMinInt32)
+    print(value: "ok")
+}

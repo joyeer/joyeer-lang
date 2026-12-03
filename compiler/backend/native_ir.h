@@ -143,6 +143,8 @@ private:
     llvm::Value* convert(const ir::Instruction& instruction);
     llvm::Value* conversionOutOfRange(llvm::Value* value, typing::TypeKind sourceKind,
             ir::TypeId targetId, llvm::Value*& converted);
+    llvm::Value* floatInRange(llvm::Value* value, typing::TypeKind sourceKind,
+            typing::TypeKind targetKind);
     llvm::Value* comparison(ir::ComparePredicate predicate, llvm::Value* left, llvm::Value* right,
             typing::TypeKind kind = typing::TypeKind::integer);
     // A String literal pattern's test: the runtime's equality on the two `{ data, count }` halves.

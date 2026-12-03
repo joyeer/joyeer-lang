@@ -9,19 +9,20 @@ precedence; associativity is shown.
 |-------|-----------|---------------|
 | 1 | `.`  `(...)`  `[...]`  postfix `?`  postfix `!` | left |
 | 2 | prefix `!`  prefix `-`  prefix `~` | right |
-| 3 | `*`  `/`  `%` | left |
-| 4 | `+`  `-` | left |
-| 5 | `<<`  `>>` | left |
-| 6 | `&` (bitwise) | left |
-| 7 | `^` | left |
-| 8 | `\|` | left |
-| 9 | `..<`  `...` | none |
-| 10 | `<`  `<=`  `>`  `>=` | none |
-| 11 | `==`  `!=` | none |
-| 12 | `&&` | left |
-| 13 | `\|\|` | left |
-| 14 | `??` (nil / `.Err` coalescing) | right |
-| 15 | assignment (`=`  `+=` …) | right |
+| 3 | `as`  `as?`  `&as` (numeric conversion, §5.2.1) | left |
+| 4 | `*`  `/`  `%` | left |
+| 5 | `+`  `-` | left |
+| 6 | `<<`  `>>` | left |
+| 7 | `&` (bitwise) | left |
+| 8 | `^` | left |
+| 9 | `\|` | left |
+| 10 | `..<`  `...` | none |
+| 11 | `<`  `<=`  `>`  `>=` | none |
+| 12 | `==`  `!=` | none |
+| 13 | `&&` | left |
+| 14 | `\|\|` | left |
+| 15 | `??` (nil / `.Err` coalescing) | right |
+| 16 | assignment (`=`  `+=` …) | right |
 
 (Postfix `?` propagates `Result`/`Optional` failure; postfix `!` forces an
 unwrap. Optional chaining is the separate `?.` form; see §5.4 and §8.3.)
@@ -71,23 +72,58 @@ only when the left is `false`. Its result is `true` when the left is `true`;
 the same skipped-side-effect and cleanup rules apply. `&&` binds more tightly
 than `||`. Prefix negation is not postfix force unwrap, which remains deferred.
 
-### 5.2.1 Integer conversion
+### 5.2.1 Numeric conversion
 
-`x as T` converts an integer expression to integer type `T`. The conversion
-traps with "integer conversion out of range" in every build when the value is
-not representable in `T`. `x &as T` instead keeps the low bits: it truncates
-when narrowing and extends by the source type's signedness when widening, so
-it never traps. `x as? T` returns `Result<T, ConversionError>`: `.Ok` with the
-converted value, or `.Err(.OutOfRange)` when the value is not representable in
-`T`, never trapping. `ConversionError` is a prelude enum with the single case
-`OutOfRange`; use postfix `?` to propagate it, or `match` to handle it. With `as?`
-a literal operand stays an `Int` (so `300 as? UInt8` is `.Err(.OutOfRange)`, not a
-compile-time error). `T` is a plain type name. With `as` and `&as`, a numeric
-literal operand takes type `T`, so an out-of-range literal is a compile-time error. Only integer-to-integer
-conversion is defined; floating-point and non-numeric conversions are rejected.
-A cast binds tighter than binary operators and looser than prefix operators:
-`a + b as UInt32 << 8` is `(a + (b as UInt32)) << 8`, and `-x as T` is
-`(-x) as T`.
+The numeric types are the integer types (`Int`, `UInt`, `Int8`..`Int64`,
+`UInt8`..`UInt64`) and the floating-point types (`Float`, `Double`).
+Non-numeric types (`Bool`, `Char`, `String`, structs, enums, function types,
+type parameters, `Void`, and `Never`) are rejected on either side of a cast.
+
+- **`x as T`** converts a numeric expression `x` to numeric type `T`:
+  - *Integer to integer*: traps with `"integer conversion out of range"` in
+    every build when the value is not representable in `T`.
+  - *Integer to `Float`/`Double`*: converts using IEEE 754 round-to-nearest,
+    ties-to-even, and never traps. Large 64-bit integers may lose low
+    significand bits.
+  - *`Float`/`Double` to `Float`/`Double`*: identity casts preserve the exact
+    IEEE 754 value (including `-0.0` and `NaN`); `Float` to `Double` is exact;
+    `Double` to `Float` uses IEEE 754 round-to-nearest, ties-to-even (values
+    exceeding `Float`'s finite range produce signed infinity; `NaN` remains
+    `NaN`). Never traps.
+  - *`Float`/`Double` to integer*: truncates toward zero (dropping any
+    fractional part) and traps with `"float conversion out of range"` in every
+    build when `x` is `NaN`, infinite, or its truncated integer value is
+    outside `[T.min, T.max]`. (Thus `-0.9 as UInt8` is `0`, `-128.9 as Int8` is
+    `-128`, `-1.0 as UInt8` traps, and `-129.0 as Int8` traps.)
+- **`x &as T`** converts between integer types only: it keeps the low bits when
+  narrowing and extends by the source type's signedness when widening, never
+  trapping. Using `&as` with `Float` or `Double` on either side (even as an
+  identity cast) is a compile-time error.
+- **`x as? T`** returns `Result<T, ConversionError>`: `.Ok` with the same value
+  `x as T` would produce, or `.Err(.OutOfRange)` whenever `x as T` would trap,
+  never trapping. `ConversionError` is a prelude enum with the single case
+  `OutOfRange`; use postfix `?` to propagate it, or `match` to handle it.
+  `as?` checks only target integer range (and `NaN`/infinity for
+  float-to-integer): fractional parts are truncated (`1.5 as? Int` is
+  `.Ok(1)`), and total conversions (widening/identity integers, integer to
+  floating-point, and floating-point to floating-point, including `Double` to
+  `Float` overflow to infinity) always return `.Ok`.
+
+`T` is a plain type name. A cast binds tighter than binary operators and looser
+than prefix operators: `a + b as UInt32 << 8` is `(a + (b as UInt32)) << 8`,
+and `-x as T` is `(-x) as T`.
+
+**Literal operands.** With `as` (for any numeric `T`) and `&as` (for integer
+`T`), an integer literal (optionally negated or parenthesized) takes target
+type `T`. With `as`, a floating-point literal (optionally negated or
+parenthesized) takes target type `T` when `T` is `Float` or `Double`; an
+out-of-range or unrepresentable literal (such as `300 as UInt8` or
+`1e40 as Float`) is a compile-time error. A floating-point literal cast to an
+integer type (`1.9 as Int`, `-0.9 as UInt8`, `300.0 as UInt8`) stays `Double`
+and converts via truncation and range checking. With `as?`, integer literals
+stay `Int` and floating-point literals stay `Double`, so out-of-range literals
+evaluate to `.Err(.OutOfRange)` (`300 as? UInt8`, `300.0 as? UInt8`,
+`-1.0 as? UInt8`).
 
 ### 5.3 Assignment
 

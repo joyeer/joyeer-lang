@@ -3083,4 +3083,55 @@ func main() {
     }
     EXPECT_EQ(arrayInstances, 2u);
 }
+
+TEST_F(IRLoweringTest, EvaluatesNumericFloatConstantConversions) {
+    ASSERT_NO_FATAL_FAILURE(lower(R"JOYEER(let a: Float = 42 as Float
+let b: Double = a as Double
+let c: Int = 1.9 as Int
+let d: UInt8 = -0.9 as UInt8
+let e: Int32 = (-2147483648.0 as Float) as Int32
+let f: Float = 0x10 as Float
+let g: Double = 1_000 as Double
+let h: Float = b as Float
+let i: Double = b as Double
+func run(): Int { return c + (d as Int) + (e as Int) + (f as Int) + (g as Int) + (h as Int) + (i as Int) }
+)JOYEER"));
+    ASSERT_TRUE(result.succeeded()) << joyeer::lowering::dump(result.diagnostics);
+    const auto verification = joyeer::ir::Verifier().verify(*result.module);
+    EXPECT_TRUE(verification.succeeded()) << joyeer::ir::dump(verification);
+}
+
+TEST_F(IRLoweringTest, RejectsInvalidFloatConstantConversions) {
+    const std::vector<std::pair<std::string, std::string>> cases {
+        { "let x: UInt8 = 300.0 as UInt8\n", "conversion out of range" },
+        { "let x: UInt8 = -1.0 as UInt8\n", "conversion out of range" },
+        { "let x: Int64 = 9223372036854775808.0 as Int64\n", "conversion out of range" },
+        { "let x: Int32 = (-2147483904.0 as Float) as Int32\n", "conversion out of range" },
+        { "let big: Double = 1e40\nlet x: Float = big as Float\n", "not finite" },
+    };
+    for (const auto& [text, expected] : cases) {
+        SCOPED_TRACE(text);
+        ASSERT_NO_FATAL_FAILURE(lower(text));
+        ASSERT_FALSE(result.succeeded());
+        const auto dumped = joyeer::lowering::dump(result.diagnostics);
+        EXPECT_NE(dumped.find("ir-lowering.invalid-constant"), std::string::npos) << dumped;
+        EXPECT_NE(dumped.find(expected), std::string::npos) << dumped;
+    }
+}
+
+TEST_F(IRLoweringTest, LowersTotalTryConversionsWithoutFitsCheck) {
+    ASSERT_NO_FATAL_FAILURE(lower(R"JOYEER(func intToFloat(x: Int): Result<Float, ConversionError> { return x as? Float }
+func floatToDouble(x: Float): Result<Double, ConversionError> { return x as? Double }
+func identityFloat(x: Float): Result<Float, ConversionError> { return x as? Float }
+func floatToInt(x: Double): Result<Int, ConversionError> { return x as? Int }
+)JOYEER"));
+    ASSERT_TRUE(result.succeeded()) << joyeer::lowering::dump(result.diagnostics);
+    const auto verification = joyeer::ir::Verifier().verify(*result.module);
+    ASSERT_TRUE(verification.succeeded()) << joyeer::ir::dump(verification);
+    EXPECT_EQ(opcodeCount(function("intToFloat"), joyeer::ir::Opcode::integerFits), 0u);
+    EXPECT_EQ(opcodeCount(function("floatToDouble"), joyeer::ir::Opcode::integerFits), 0u);
+    EXPECT_EQ(opcodeCount(function("identityFloat"), joyeer::ir::Opcode::integerFits), 0u);
+    EXPECT_EQ(opcodeCount(function("identityFloat"), joyeer::ir::Opcode::convert), 0u);
+    EXPECT_EQ(opcodeCount(function("floatToInt"), joyeer::ir::Opcode::integerFits), 1u);
+}
 } // namespace

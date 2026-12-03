@@ -1,0 +1,4 @@
+func main() {
+    let value = -1.0 as UInt8
+    print(value: value)
+}

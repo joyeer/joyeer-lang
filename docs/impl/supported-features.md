@@ -114,10 +114,17 @@ in any integer literal and in the integer part of a floating literal, but may
 not lead, trail, or repeat. Radix literals use the same range checks as decimal
 and take the sign from a preceding unary `-`. Values of different numeric types are not implicitly converted;
 `Int`/`Int64` and `UInt`/`UInt64` remain distinct source types despite matching
-C representations. `x as T` converts between integer types and traps when the
-value does not fit; `x &as T` truncates or extends without trapping; `x as? T` returns `Result<T, ConversionError>` (`.Err(.OutOfRange)` instead of a trap). Literal
-operands take the target type. Floating-point and non-numeric conversions
-remain outside this implementation.
+C representations. `x as T` converts between numeric types (integer types,
+`Float`, and `Double`): integer-to-integer and float-to-integer conversions
+trap when the value (truncated toward zero for floats, or `NaN`/infinite) does
+not fit, while integer-to-float and float-to-float conversions use IEEE 754
+round-to-nearest-even without trapping; `x &as T` is integer-only and truncates
+or extends without trapping; `x as? T` returns `Result<T, ConversionError>`
+(`.Err(.OutOfRange)` whenever `x as T` would trap). With `as` and `&as`,
+integer literals take numeric target `T` (integer-only for `&as`), and floating
+literals take floating target `T` under `as` while staying `Double` when cast
+to an integer; with `as?`, literals stay `Int`/`Double`. Non-numeric
+conversions remain outside this implementation ([0041](../decisions/0041-numeric-float-integer-conversions.md)).
 
 Signed integer arithmetic traps on overflow at every optimization level.
 Unsigned addition/subtraction/multiplication wrap modulo their width.
@@ -274,7 +281,6 @@ syntax for unresolved designs such as general native addresses.
   `type-checking.invalid-access-marker`. Calls, access parameters, and mutable
   field/subscript projections have their own marker requirements; see
   [ownership and access](../../skills/joyeer/references/language-guide.md#ownership-and-access).
-- Integer-to-floating-point conversions such as `Int` to `Double` are not implemented. Do not infer APIs from familiar names.
 
 ## Semantic and runtime limits
 
