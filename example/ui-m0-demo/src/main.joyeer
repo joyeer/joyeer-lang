@@ -1,0 +1,287 @@
+import UI
+
+// Phase 0 (M0) interactive Windows GPU demo:
+// - Per-Monitor V2 DPI-aware Win32 window + sokol_gfx (D3D11) swapchain
+// - Rounded anti-aliased Quads with per-side borders & ContentMask clipping
+// - Analytical Gaussian drop Shadows
+// - Mouse hover/click highlight + background `spawn` wake-up on Space key
+// - 0%-CPU idle waiting via `waitEvents(timeoutMs: -1)` and clean close
+
+func delayedWakeWorker(handle: consuming UI.WakeHandle): Bool {
+    return match handle.wakeUp() {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+func buildScene(
+    metrics: UI.WindowMetrics,
+    mouseX: Float, mouseY: Float,
+    selectedCard: Int,
+    wakeCount: Int): UI.Scene {
+    var scene = UI.newScene()
+    let dpi = metrics.dpiScale
+    let w = metrics.logicalWidth as Float
+    let h = metrics.logicalHeight as Float
+
+    // Top header banner
+    let headerRect = UI.Rect(x: 24.0, y: 20.0, width: w - 48.0, height: 64.0)
+    &scene.pushLogicalShadow(
+        shadow: UI.Shadow(
+            bounds: headerRect,
+            clip: UI.unclippedRect(),
+            color: UI.colorRgba(r: 0.0, g: 0.0, b: 0.0, a: 0.35),
+            cornerRadius: 14.0,
+            blurRadius: 18.0,
+            offsetX: 0.0,
+            offsetY: 6.0),
+        dpiScale: dpi)
+    &scene.pushLogicalQuad(
+        quad: UI.Quad(
+            bounds: headerRect,
+            clip: UI.unclippedRect(),
+            background: UI.colorRgb8(r: 28, g: 34, b: 48),
+            borderColor: UI.colorRgba8(r: 120, g: 155, b: 255, a: 90),
+            cornerRadii: UI.uniformCorners(radius: 14.0),
+            borderWidths: UI.uniformEdges(width: 1.5)),
+        dpiScale: dpi)
+
+    // Three interactive rounded cards
+    var index = 0
+    while index < 3 {
+        let cardW = (w - 96.0) / 3.0
+        let cardH = h - 180.0
+        let cardX = 24.0 + (index as Float) * (cardW + 24.0)
+        let cardY: Float = 108.0
+        let cardRect = UI.Rect(x: cardX, y: cardY, width: cardW, height: cardH)
+        let hovered = cardRect.contains(px: mouseX, py: mouseY)
+        let selected = index == selectedCard
+
+        let shadowBlur: Float = if hovered { 28.0 } else { 18.0 }
+        let shadowOffsetY: Float = if hovered { 10.0 } else { 6.0 }
+        let shadowAlpha: Float = if hovered { 0.45 } else { 0.28 }
+
+        &scene.pushLogicalShadow(
+            shadow: UI.Shadow(
+                bounds: cardRect,
+                clip: UI.unclippedRect(),
+                color: UI.colorRgba(r: 0.0, g: 0.0, b: 0.0, a: shadowAlpha),
+                cornerRadius: 16.0,
+                blurRadius: shadowBlur,
+                offsetX: 0.0,
+                offsetY: shadowOffsetY),
+            dpiScale: dpi)
+
+        let bg = if selected {
+            UI.colorRgb8(r: 42, g: 82, b: 152)
+        } else if hovered {
+            UI.colorRgb8(r: 36, g: 45, b: 64)
+        } else {
+            UI.colorRgb8(r: 26, g: 31, b: 44)
+        }
+
+        let border = if selected {
+            UI.colorRgb8(r: 110, g: 175, b: 255)
+        } else if hovered {
+            UI.colorRgba8(r: 160, g: 195, b: 255, a: 160)
+        } else {
+            UI.colorRgba8(r: 255, g: 255, b: 255, a: 35)
+        }
+
+        &scene.pushLogicalQuad(
+            quad: UI.Quad(
+                bounds: cardRect,
+                clip: UI.unclippedRect(),
+                background: bg,
+                borderColor: border,
+                cornerRadii: UI.uniformCorners(radius: 16.0),
+                borderWidths: UI.uniformEdges(width: if selected { 2.5 } else { 1.5 })),
+            dpiScale: dpi)
+
+        // Nested clipped accent pill exercising per-primitive ContentMask clipping.
+        let innerClip = UI.Rect(
+            x: cardX + 16.0,
+            y: cardY + 16.0,
+            width: cardW - 32.0,
+            height: 44.0)
+        let accentColor = match index {
+            0 => UI.colorRgb8(r: 86, g: 182, b: 194),
+            1 => UI.colorRgb8(r: 198, g: 120, b: 221),
+            _ => UI.colorRgb8(r: 152, g: 195, b: 121),
+        }
+        &scene.pushLogicalQuad(
+            quad: UI.Quad(
+                bounds: UI.Rect(
+                    x: cardX + 4.0,
+                    y: cardY + 16.0,
+                    width: cardW,
+                    height: 44.0),
+                clip: innerClip,
+                background: accentColor,
+                borderColor: UI.colorTransparent(),
+                cornerRadii: UI.Corners(topLeft: 10.0, topRight: 22.0, bottomRight: 10.0, bottomLeft: 22.0),
+                borderWidths: UI.zeroEdges()),
+            dpiScale: dpi)
+
+        index += 1
+    }
+
+    // Bottom status bar showing wake pulse count via indicator dots
+    let footerRect = UI.Rect(x: 24.0, y: h - 52.0, width: w - 48.0, height: 32.0)
+    &scene.pushLogicalQuad(
+        quad: UI.Quad(
+            bounds: footerRect,
+            clip: UI.unclippedRect(),
+            background: UI.colorRgb8(r: 22, g: 26, b: 36),
+            borderColor: UI.colorRgba8(r: 255, g: 255, b: 255, a: 24),
+            cornerRadii: UI.uniformCorners(radius: 8.0),
+            borderWidths: UI.uniformEdges(width: 1.0)),
+        dpiScale: dpi)
+
+    var dot = 0
+    let visibleDots = if wakeCount > 12 { 12 } else { wakeCount }
+    while dot < visibleDots {
+        &scene.pushLogicalQuad(
+            quad: UI.Quad(
+                bounds: UI.Rect(
+                    x: 36.0 + (dot as Float) * 18.0,
+                    y: h - 42.0,
+                    width: 12.0,
+                    height: 12.0),
+                clip: footerRect,
+                background: UI.colorRgb8(r: 97, g: 175, b: 239),
+                borderColor: UI.colorTransparent(),
+                cornerRadii: UI.uniformCorners(radius: 6.0),
+                borderWidths: UI.zeroEdges()),
+            dpiScale: dpi)
+        dot += 1
+    }
+
+    return scene
+}
+
+func cardAt(metrics: UI.WindowMetrics, x: Float, y: Float): Int {
+    let w = metrics.logicalWidth as Float
+    let h = metrics.logicalHeight as Float
+    let cardW = (w - 96.0) / 3.0
+    let cardH = h - 180.0
+    var index = 0
+    while index < 3 {
+        let cardX = 24.0 + (index as Float) * (cardW + 24.0)
+        let cardRect = UI.Rect(x: cardX, y: 108.0, width: cardW, height: cardH)
+        if cardRect.contains(px: x, py: y) {
+            return index
+        }
+        index += 1
+    }
+    return -1
+}
+
+func main(args: [String]): Int {
+    if args.count < 0 { return 1 }
+    let opened = UI.openWindow(options: UI.defaultWindowOptions(
+        title: "Joyeer UI - M0 GPU Demo (Hover/Click cards, Space to wake, Esc to close)",
+        width: 960,
+        height: 600))
+    var window: UI.Window
+    match consume opened {
+        .Ok(w) => { window = consume w },
+        .Err(_) => {
+            print(value: "Failed to create UI window")
+            return 1
+        },
+    }
+
+    var mouseX: Float = -1.0
+    var mouseY: Float = -1.0
+    var selectedCard: Int = 0
+    var wakeCount: Int = 1
+    var running = true
+    var needsRedraw = true
+    let clearColor = UI.colorRgb8(r: 15, g: 18, b: 26)
+
+    while running {
+        if needsRedraw {
+            match window.metrics() {
+                .Ok(metrics) => {
+                    let scene = buildScene(
+                        metrics: metrics,
+                        mouseX: mouseX, mouseY: mouseY,
+                        selectedCard: selectedCard,
+                        wakeCount: wakeCount)
+                    match scene.submit(window: window, clearColor: clearColor) {
+                        .Ok(()) => {},
+                        .Err(_) => { running = false },
+                    }
+                },
+                .Err(_) => { running = false },
+            }
+            needsRedraw = false
+        }
+
+        if !running { break }
+
+        // Block with 0% CPU until an OS input event or background wake-up arrives.
+        match window.waitEvents(timeoutMs: -1) {
+            .Ok(_) => {},
+            .Err(_) => { running = false },
+        }
+
+        var draining = true
+        while draining && running {
+            match window.pollEvent() {
+                .Ok(.Some(event)) => {
+                    match event {
+                        .CloseRequested(timestampNs: _) => {
+                            running = false
+                        },
+                        .Resized(physicalWidth: _, physicalHeight: _, timestampNs: _) => {
+                            needsRedraw = true
+                        },
+                        .DpiChanged(dpiScale: _, physicalWidth: _, physicalHeight: _, timestampNs: _) => {
+                            needsRedraw = true
+                        },
+                        .MouseMove(x: x, y: y, modifiers: _, timestampNs: _) => {
+                            mouseX = x
+                            mouseY = y
+                            needsRedraw = true
+                        },
+                        .MouseDown(x: x, y: y, button: .Left, modifiers: _, timestampNs: _) => {
+                            mouseX = x
+                            mouseY = y
+                            match window.metrics() {
+                                .Ok(metrics) => {
+                                    let hit = cardAt(metrics: metrics, x: x, y: y)
+                                    if hit >= 0 {
+                                        selectedCard = hit
+                                    }
+                                },
+                                .Err(_) => {},
+                            }
+                            needsRedraw = true
+                        },
+                        .KeyDown(keyCode: key, isRepeat: false, modifiers: _, timestampNs: _) => {
+                            if key == 27 { // VK_ESCAPE
+                                running = false
+                            } else if key == 32 { // VK_SPACE: test background spawn wake-up
+                                let wake = window.wakeHandle()
+                                let task = spawn(function: delayedWakeWorker, input: consume wake)
+                                consume task.join()
+                            }
+                        },
+                        .WakeUp(timestampNs: _) => {
+                            wakeCount += 1
+                            needsRedraw = true
+                        },
+                        _ => {},
+                    }
+                },
+                .Ok(.None) => { draining = false },
+                .Err(_) => { running = false },
+            }
+        }
+    }
+
+    consume window.close()
+    return 0
+}

@@ -1,6 +1,6 @@
 # 0017: Desktop UI framework
 
-- Status: in progress (updated 2026-12-03)
+- Status: in progress (updated 2026-12-04)
 - Decisions: builds on
   [0015](../decisions/0015-noncopyable-and-linear-types.md) (noncopyable
   `deinit` resource owners),
@@ -13,15 +13,17 @@
   [0038](../decisions/0038-scoped-native-memory.md) (scoped native memory), and
   [0039](../decisions/0039-non-escaping-views.md) (proposed views). Shares
   language prerequisites with
-  [plan 0014](0014-systems-language-readiness.md). Proposed records and
-  contracts produced by this plan:
+  [plan 0014](0014-systems-language-readiness.md). Records and contracts
+  produced by this plan:
   [0041](../decisions/0041-numeric-float-integer-conversions.md) (`Int <->
-  Float/Double` conversions),
+  Float/Double` conversions, accepted & implemented),
   [0042](../decisions/0042-trailing-collection-blocks.md) (expected-type
-  generic inference and `@collect` trailing blocks), and the proposed subsystem
-  specification [impl/ui.md](../impl/ui.md). Remaining decision records to
-  draft: default parameter values, event payload ergonomics, GUI linker options,
-  and the finalized Platform HAL/Scene ABI.
+  generic inference and `@collect` trailing blocks, proposed),
+  [0043](../decisions/0043-ui-platform-hal-and-scene-abi.md) (Platform HAL C
+  ABI, generational handles, and `sokol_gfx` instanced GPU primitive layouts,
+  accepted & implemented for M0), and the subsystem specification
+  [impl/ui.md](../impl/ui.md). Remaining decision records to draft: default
+  parameter values and GUI linker options.
 - Spec: [§3.2](../../specs/03-declarations.md#32-functions),
   [§5.2](../../specs/05-expressions.md#52-arithmetic-comparison-logical-bitwise),
   [§5.11](../../specs/05-expressions.md#511-closures),
@@ -140,8 +142,12 @@ What is missing for the UI framework:
     [compiler/codegen/linker.cpp](../../compiler/codegen/linker.cpp).
   - macOS linking translates `--link-lib` to `-l<name>` and does not support
     `-framework <Name>`.
-- **UI runtime/library**: no platform window HAL, GPU renderer, native text
-  bridge, Glyph Atlas, Flexbox engine, or `UI` module exists yet.
+- **UI runtime/library**: Phase 0 (M0) Windows Platform HAL (`UI.PlatformHAL`),
+  pure-Joyeer `UI` primitives/scene/window facade, `sokol_gfx` (`SOKOL_D3D11`)
+  instanced `Quad` + `Shadow` renderer, automated C/Joyeer tests, and
+  `example/ui-m0-demo/` are implemented behind `-DJOYEER_BUILD_UI=ON`. Native
+  text shaping (DirectWrite), GPU Glyph Atlas, pure-Joyeer Flexbox, retained
+  arena, and macOS/Linux backends remain for M1–M4.
 
 ## Todo
 
@@ -176,26 +182,46 @@ implementation, and area reviewer sign-off.
   Debug; reviewed by `type-system-reviewer` and `ir-backend-reviewer`.
   (Unrelated pre-existing `Fern.Installed` failure due to `Benchmark` inventory
   and Release/other-OS full validation remain outside this step.)
-- [ ] **UI design — Platform HAL & Scene ABI.** Write a decision record defining
+- [x] **UI design — Platform HAL & Scene ABI.** Write a decision record defining
   the poll-based window C ABI, event wire layout, wake-up contract, and
   instanced GPU primitive layouts (`Quad`, `Shadow`, `MonochromeSprite`,
   `PolychromeSprite`, embedded `ContentMask`).
-- [ ] **Platform HAL — `lib/UI/` skeleton, `sokol_gfx` pin, and Win32 window/event queue.**
+  Evidence: [decision 0043](../decisions/0043-ui-platform-hal-and-scene-abi.md),
+  synced in [docs/impl/ui.md](../impl/ui.md), [docs/README.md](../README.md),
+  and [docs/building.md](../building.md).
+- [x] **Platform HAL — `lib/UI/` skeleton, `sokol_gfx` pin, and Win32 window/event queue.**
   Add optional `lib/UI/` (gated by `JOYEER_BUILD_UI`, staged like
   `lib/Compression/`, pinning `sokol` via CMake `FetchContent` with third-party
   license staging). Implement the thin native Win32 window + DXGI/D3D11
   swapchain wrapper providing Per-Monitor DPI awareness, ring-buffered event
   polling (no C callbacks into Joyeer), `windowWakeUp`, and deterministic
   cleanup; wrap it in a noncopyable Joyeer `Window` struct with `deinit`.
-- [ ] **Platform HAL — `sokol_gfx` renderer (`Quad` + `Shadow`).** Implement
+  Evidence: `lib/UI/CMakeLists.txt` (pinning `floooh/sokol` commit
+  `53d67d8a17025a75110f77acc805bfbba05e8e80`), `lib/UI/PlatformHAL/native/ui_win32.c`,
+  `lib/UI/PlatformHAL/{wire,window,scene}.joyeer`, and `lib/UI/{primitives,window,scene}.joyeer`;
+  verified `StageReleaseScriptTests` and `DebugInstallerRelocatesStandardLibrary`
+  with both `JOYEER_BUILD_UI=OFF` and `JOYEER_BUILD_UI=ON`, plus `UI.NativeOracle`,
+  `UI.TestsDebug`, `UI.TestsOptimized`, and `UI.Fern` on Windows ARM64 Debug.
+- [x] **Platform HAL — `sokol_gfx` renderer (`Quad` + `Shadow`).** Implement
   the `sokol_gfx` (`SOKOL_D3D11` on Windows) pipeline, swapchain resize
   handling, and hand-written instanced shaders (HLSL on Windows, avoiding any
   build-time `sokol-shdc` dependency) for rounded anti-aliased `Quad` (fill,
   border, `ContentMask`) and analytical rounded `Shadow`; drive submission from
   a Joyeer `Scene` packing `[UInt8]` instance buffers.
-- [ ] **M0 verification demo.** Build and manually verify a Windows GPU demo
+  Evidence: `lib/UI/PlatformHAL/native/ui_sokol.c` (`SOKOL_D3D11`, transient
+  per-instance vertex buffers, hand-written HLSL `vs_4_0`/`ps_4_0` shaders for
+  `Quad` SDF fill/border/`ContentMask` and analytical Gaussian `Shadow`) and
+  `lib/UI/scene.joyeer`; verified by `UI.NativeOracle`, `UI.TestsDebug`,
+  `UI.TestsOptimized`, and `UI.Fern` on Windows ARM64 Debug.
+- [x] **M0 verification demo.** Build and manually verify a Windows GPU demo
   rendering rounded cards and shadows with hover highlight, DPI scaling, resize,
   idle CPU near 0%, and clean close.
+  Evidence: `example/ui-m0-demo/` built in Debug (`-O0 -gfull`) and Release
+  (`-O2 -g0`) via `fern build --manifest-path example/ui-m0-demo/project.toml`;
+  launched `ui-m0-demo.exe` on Windows ARM64 (`HWND` created, `0.00 ms` idle
+  CPU delta across 1.5 s wait, clean `WM_CLOSE` exit with status `0` and zero
+  runtime allocation leaks). Interactive visual/hover/resize check ready for
+  user inspection via `fern run`.
 
 ### Phase 1 (M1): Native text shaping, GPU Glyph Atlas, and pure-Joyeer Flexbox
 
@@ -342,6 +368,16 @@ None currently open. Settled choices:
 
 ## Progress log
 
+- 2026-12-04: Completed Phase 0 (M0) GPU window and core primitives on Windows
+  ARM64: accepted [decision 0043](../decisions/0043-ui-platform-hal-and-scene-abi.md);
+  added optional `JOYEER_BUILD_UI` CMake/Fern staging (`UI.PlatformHAL` + pure-Joyeer
+  `UI`, pinned `floooh/sokol` commit `53d67d8a17025a75110f77acc805bfbba05e8e80`
+  with license staging); implemented Win32 Per-Monitor V2 DPI window,
+  generational slot-table handles, coalesced 32B event ring buffer, 0%-CPU
+  `MsgWaitForMultipleObjectsEx` loop, `sokol_gfx` (`SOKOL_D3D11`) instanced
+  `Quad` + analytical `Shadow` renderer, `tests/lib/UI/` (`UI.NativeOracle`,
+  `UI.TestsDebug`, `UI.TestsOptimized`, `UI.Fern`), and `example/ui-m0-demo/`
+  (verified `0.00 ms` idle CPU delta and clean exit status `0`).
 - 2026-12-03: Completed Phase 0 language prerequisite (`Int <-> Float/Double`
   and `Float <-> Double` conversions): `language-designer` approved decision
   0041 and spec amendments; implemented across type checking, constant

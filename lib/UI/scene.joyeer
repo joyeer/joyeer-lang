@@ -1,0 +1,110 @@
+import UI.PlatformHAL
+
+// Flat byte-packed scene batch submitted to the GPU renderer.
+public struct Scene {
+    var quadData: [UInt8]
+    var quadTotal: Int
+    var shadowData: [UInt8]
+    var shadowTotal: Int
+
+    public mutating func clear(): Void {
+        &self.quadData = []
+        &self.quadTotal = 0
+        &self.shadowData = []
+        &self.shadowTotal = 0
+    }
+
+    public func quadCount(): Int {
+        return self.quadTotal
+    }
+
+    public func shadowCount(): Int {
+        return self.shadowTotal
+    }
+
+    public func quadBytes(): [UInt8] {
+        return self.quadData
+    }
+
+    public func shadowBytes(): [UInt8] {
+        return self.shadowData
+    }
+
+    public mutating func pushQuad(quad: Quad): Void {
+        UI.PlatformHAL.packQuadBytes(
+            buffer: &self.quadData,
+            x: quad.bounds.x, y: quad.bounds.y,
+            width: quad.bounds.width, height: quad.bounds.height,
+            clipX: quad.clip.x, clipY: quad.clip.y,
+            clipWidth: quad.clip.width, clipHeight: quad.clip.height,
+            bgR: quad.background.r, bgG: quad.background.g,
+            bgB: quad.background.b, bgA: quad.background.a,
+            borderR: quad.borderColor.r, borderG: quad.borderColor.g,
+            borderB: quad.borderColor.b, borderA: quad.borderColor.a,
+            radiusTopLeft: quad.cornerRadii.topLeft,
+            radiusTopRight: quad.cornerRadii.topRight,
+            radiusBottomRight: quad.cornerRadii.bottomRight,
+            radiusBottomLeft: quad.cornerRadii.bottomLeft,
+            borderTop: quad.borderWidths.top,
+            borderRight: quad.borderWidths.right,
+            borderBottom: quad.borderWidths.bottom,
+            borderLeft: quad.borderWidths.left)
+        &self.quadTotal += 1
+    }
+
+    // Convenience helper scaling logical coordinates to physical pixels.
+    public mutating func pushLogicalQuad(quad: Quad, dpiScale: Float): Void {
+        let physical = Quad(
+            bounds: quad.bounds.scaled(scale: dpiScale),
+            clip: quad.clip.scaled(scale: dpiScale),
+            background: quad.background,
+            borderColor: quad.borderColor,
+            cornerRadii: quad.cornerRadii.scaled(scale: dpiScale),
+            borderWidths: quad.borderWidths.scaled(scale: dpiScale))
+        &self.pushQuad(quad: physical)
+    }
+
+    public mutating func pushShadow(shadow: Shadow): Void {
+        UI.PlatformHAL.packShadowBytes(
+            buffer: &self.shadowData,
+            x: shadow.bounds.x, y: shadow.bounds.y,
+            width: shadow.bounds.width, height: shadow.bounds.height,
+            clipX: shadow.clip.x, clipY: shadow.clip.y,
+            clipWidth: shadow.clip.width, clipHeight: shadow.clip.height,
+            r: shadow.color.r, g: shadow.color.g,
+            b: shadow.color.b, a: shadow.color.a,
+            cornerRadius: shadow.cornerRadius,
+            blurRadius: shadow.blurRadius,
+            offsetX: shadow.offsetX,
+            offsetY: shadow.offsetY)
+        &self.shadowTotal += 1
+    }
+
+    public mutating func pushLogicalShadow(shadow: Shadow, dpiScale: Float): Void {
+        let physical = Shadow(
+            bounds: shadow.bounds.scaled(scale: dpiScale),
+            clip: shadow.clip.scaled(scale: dpiScale),
+            color: shadow.color,
+            cornerRadius: shadow.cornerRadius * dpiScale,
+            blurRadius: shadow.blurRadius * dpiScale,
+            offsetX: shadow.offsetX * dpiScale,
+            offsetY: shadow.offsetY * dpiScale)
+        &self.pushShadow(shadow: physical)
+    }
+
+    public func submit(window: borrowing Window, clearColor: Color): Result<Void, WindowError> {
+        return match UI.PlatformHAL.submitHalFrame(
+            window: window.native,
+            clearR: clearColor.r, clearG: clearColor.g,
+            clearB: clearColor.b, clearA: clearColor.a,
+            quads: self.quadData, quadCount: self.quadTotal,
+            shadows: self.shadowData, shadowCount: self.shadowTotal) {
+            .Ok(()) => .Ok(()),
+            .Err(err) => .Err(mapHalError(error: err)),
+        }
+    }
+}
+
+public func newScene(): Scene {
+    return Scene(quadData: [], quadTotal: 0, shadowData: [], shadowTotal: 0)
+}

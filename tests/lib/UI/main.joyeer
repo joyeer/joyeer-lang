@@ -1,0 +1,203 @@
+import UI
+import UI.PlatformHAL
+
+func wakeWorker(handle: consuming UI.WakeHandle): Bool {
+    return match handle.wakeUp() {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+func checkFloatAt(bytes: [UInt8], offset: Int, expected: Float, label: String): Result<Void, String> {
+    let actual = UI.PlatformHAL.readF32LE(buffer: bytes, offset: offset)
+    let diff = actual - expected
+    if diff < -0.0001 || diff > 0.0001 {
+        return .Err("float mismatch at " + label)
+    }
+    return .Ok(())
+}
+
+func testWireLayouts(): Result<Void, String> {
+    var scene = UI.newScene()
+    let shadow = UI.Shadow(
+        bounds: UI.Rect(x: 10.0, y: 20.0, width: 200.0, height: 100.0),
+        clip: UI.Rect(x: 0.0, y: 0.0, width: 800.0, height: 600.0),
+        color: UI.Color(r: 0.0, g: 0.0, b: 0.0, a: 0.25),
+        cornerRadius: 12.0,
+        blurRadius: 18.0,
+        offsetX: 2.0,
+        offsetY: 6.0)
+    &scene.pushShadow(shadow: shadow)
+
+    let quad = UI.Quad(
+        bounds: UI.Rect(x: 10.0, y: 20.0, width: 200.0, height: 100.0),
+        clip: UI.Rect(x: 0.0, y: 0.0, width: 800.0, height: 600.0),
+        background: UI.colorRgb(r: 0.25, g: 0.5, b: 0.75),
+        borderColor: UI.colorRgb(r: 1.0, g: 0.5, b: 0.0),
+        cornerRadii: UI.Corners(topLeft: 4.0, topRight: 8.0, bottomRight: 12.0, bottomLeft: 16.0),
+        borderWidths: UI.Edges(top: 1.0, right: 2.0, bottom: 3.0, left: 4.0))
+    &scene.pushQuad(quad: quad)
+
+    if scene.shadowCount() != 1 || scene.shadowBytes().count != 64 {
+        return .Err("expected 1 shadow (64 bytes)")
+    }
+    if scene.quadCount() != 1 || scene.quadBytes().count != 96 {
+        return .Err("expected 1 quad (96 bytes)")
+    }
+
+    let sb = scene.shadowBytes()
+    checkFloatAt(bytes: sb, offset: 0, expected: 10.0, label: "shadow.x")?
+    checkFloatAt(bytes: sb, offset: 12, expected: 100.0, label: "shadow.h")?
+    checkFloatAt(bytes: sb, offset: 44, expected: 0.25, label: "shadow.a")?
+    checkFloatAt(bytes: sb, offset: 48, expected: 12.0, label: "shadow.corner")?
+    checkFloatAt(bytes: sb, offset: 52, expected: 18.0, label: "shadow.blur")?
+    checkFloatAt(bytes: sb, offset: 56, expected: 2.0, label: "shadow.ox")?
+    checkFloatAt(bytes: sb, offset: 60, expected: 6.0, label: "shadow.oy")?
+
+    let qb = scene.quadBytes()
+    checkFloatAt(bytes: qb, offset: 0, expected: 10.0, label: "quad.x")?
+    checkFloatAt(bytes: qb, offset: 24, expected: 800.0, label: "quad.clip_w")?
+    checkFloatAt(bytes: qb, offset: 32, expected: 0.25, label: "quad.bg_r")?
+    checkFloatAt(bytes: qb, offset: 48, expected: 1.0, label: "quad.border_r")?
+    checkFloatAt(bytes: qb, offset: 64, expected: 4.0, label: "quad.r_tl")?
+    checkFloatAt(bytes: qb, offset: 76, expected: 16.0, label: "quad.r_bl")?
+    checkFloatAt(bytes: qb, offset: 80, expected: 1.0, label: "quad.bw_top")?
+    checkFloatAt(bytes: qb, offset: 92, expected: 4.0, label: "quad.bw_left")?
+
+    &scene.clear()
+    if scene.quadCount() != 0 || scene.shadowCount() != 0 {
+        return .Err("scene.clear did not reset counts")
+    }
+    return .Ok(())
+}
+
+func testWindowAndGpuSubmit(): Result<Void, String> {
+    let invalid = UI.openWindow(options: UI.WindowOptions(
+        title: "Invalid",
+        logicalWidth: 0,
+        logicalHeight: 100,
+        resizable: false,
+        hidden: true,
+        softwareAdapter: true))
+    match consume invalid {
+        .Ok(w) => {
+            consume w.close()
+            return .Err("zero-width window should fail")
+        },
+        .Err(.InvalidArgument) => {},
+        .Err(_) => { return .Err("expected InvalidArgument for zero width") },
+    }
+
+    let opened = UI.openWindow(options: UI.WindowOptions(
+        title: "Joyeer UI M0 Test",
+        logicalWidth: 320,
+        logicalHeight: 240,
+        resizable: true,
+        hidden: true,
+        softwareAdapter: true))
+    var window: UI.Window
+    match consume opened {
+        .Ok(w) => { window = consume w },
+        .Err(_) => { return .Err("failed to open hidden WARP window") },
+    }
+
+    let metrics = match window.metrics() {
+        .Ok(m) => m,
+        .Err(_) => { return .Err("failed to read window metrics") },
+    }
+    if metrics.logicalWidth == 0 || metrics.physicalWidth == 0 || metrics.dpiScale <= 0.0 {
+        return .Err("window metrics were non-positive")
+    }
+
+    var scene = UI.newScene()
+    &scene.pushLogicalShadow(
+        shadow: UI.Shadow(
+            bounds: UI.Rect(x: 32.0, y: 32.0, width: 160.0, height: 96.0),
+            clip: UI.unclippedRect(),
+            color: UI.colorRgba(r: 0.0, g: 0.0, b: 0.0, a: 0.3),
+            cornerRadius: 12.0,
+            blurRadius: 16.0,
+            offsetX: 0.0,
+            offsetY: 6.0),
+        dpiScale: metrics.dpiScale)
+    &scene.pushLogicalQuad(
+        quad: UI.Quad(
+            bounds: UI.Rect(x: 32.0, y: 32.0, width: 160.0, height: 96.0),
+            clip: UI.unclippedRect(),
+            background: UI.colorRgb8(r: 45, g: 112, b: 224),
+            borderColor: UI.colorRgba8(r: 255, g: 255, b: 255, a: 180),
+            cornerRadii: UI.uniformCorners(radius: 12.0),
+            borderWidths: UI.uniformEdges(width: 2.0)),
+        dpiScale: metrics.dpiScale)
+
+    match scene.submit(window: window, clearColor: UI.colorRgb8(r: 20, g: 24, b: 32)) {
+        .Ok(()) => {},
+        .Err(_) => { return .Err("GPU frame submit failed") },
+    }
+
+    // Drain any queued events, then wake the UI thread from a spawned background task.
+    var draining = true
+    while draining {
+        match window.pollEvent() {
+            .Ok(.Some(_)) => {},
+            .Ok(.None) => { draining = false },
+            .Err(_) => { return .Err("pollEvent failed while draining") },
+        }
+    }
+
+    let wake = window.wakeHandle()
+    let task = spawn(function: wakeWorker, input: consume wake)
+    let waitResult = window.waitEvents(timeoutMs: 2000)
+    let woke = consume task.join()
+    let ready = match waitResult {
+        .Ok(flag) => flag,
+        .Err(_) => { return .Err("waitEvents failed") },
+    }
+    if !woke || !ready {
+        return .Err("background wake_up did not wake waitEvents")
+    }
+
+    var sawWake = false
+    var polling = true
+    while polling {
+        match window.pollEvent() {
+            .Ok(.Some(.WakeUp(timestampNs: _))) => { sawWake = true },
+            .Ok(.Some(_)) => {},
+            .Ok(.None) => { polling = false },
+            .Err(_) => { return .Err("pollEvent failed after wake") },
+        }
+    }
+    if !sawWake {
+        return .Err("WakeUp event missing after spawn wake")
+    }
+
+    // Explicit close invalidates the generational handle for subsequent wake-ups.
+    let staleWake = window.wakeHandle()
+    consume window.close()
+    match staleWake.wakeUp() {
+        .Ok(()) => { return .Err("wakeUp on closed window should fail") },
+        .Err(.InvalidHandle) => {},
+        .Err(_) => { return .Err("expected InvalidHandle on closed window wakeUp") },
+    }
+    return .Ok(())
+}
+
+func runAll(): Result<Void, String> {
+    testWireLayouts()?
+    testWindowAndGpuSubmit()?
+    return .Ok(())
+}
+
+func main(args: [String]): Int {
+    if args.count < 0 { return 1 }
+    return match runAll() {
+        .Ok(()) => {
+            print(value: "UI M0 tests passed")
+            0
+        },
+        .Err(message) => {
+            print(value: "FAIL: " + message)
+            1
+        },
+    }
+}

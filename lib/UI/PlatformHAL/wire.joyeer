@@ -1,0 +1,54 @@
+// Little-endian wire encoding/decoding for PlatformHAL buffers (Decision 0043).
+
+@c_extern(symbol: "joyeer_intrinsic_float_bits")
+private func nativeFloatBits(value: Float): UInt32
+
+@c_extern(symbol: "joyeer_ui_bits_to_f32")
+private func nativeBitsToF32(bits: UInt32): Float
+
+public func floatToBits(value: Float): UInt32 {
+    return nativeFloatBits(value: value)
+}
+
+public func bitsToFloat(bits: UInt32): Float {
+    return nativeBitsToF32(bits: bits)
+}
+
+public func appendU32LE(buffer: inout [UInt8], value: UInt32): Void {
+    &buffer.append(element: (value & 255) as UInt8)
+    &buffer.append(element: ((value >> 8) & 255) as UInt8)
+    &buffer.append(element: ((value >> 16) & 255) as UInt8)
+    &buffer.append(element: ((value >> 24) & 255) as UInt8)
+}
+
+public func appendF32LE(buffer: inout [UInt8], value: Float): Void {
+    appendU32LE(buffer: &buffer, value: nativeFloatBits(value: value))
+}
+
+public func readU32LE(buffer: [UInt8], offset: Int): UInt32 {
+    let b0 = buffer[offset] as UInt32
+    let b1 = (buffer[offset + 1] as UInt32) << 8
+    let b2 = (buffer[offset + 2] as UInt32) << 16
+    let b3 = (buffer[offset + 3] as UInt32) << 24
+    return b0 | b1 | b2 | b3
+}
+
+public func readU64LE(buffer: [UInt8], offset: Int): UInt64 {
+    let lo = readU32LE(buffer: buffer, offset: offset) as UInt64
+    let hi = (readU32LE(buffer: buffer, offset: offset + 4) as UInt64) << 32
+    return lo | hi
+}
+
+public func readF32LE(buffer: [UInt8], offset: Int): Float {
+    return nativeBitsToF32(bits: readU32LE(buffer: buffer, offset: offset))
+}
+
+public func zeroBuffer(length: Int): [UInt8] {
+    var bytes: [UInt8] = []
+    var index = 0
+    while index < length {
+        &bytes.append(element: 0)
+        index += 1
+    }
+    return bytes
+}

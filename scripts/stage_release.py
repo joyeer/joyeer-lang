@@ -307,6 +307,21 @@ def stage_release(build: Path, destination: Path, notices: Path, source: Path, s
         required.update({"lib/Compression/project.toml", "lib/Compression/compression.joyeer",
                          "lib/Compression/licenses/Joyeer-LICENSE", "lib/Compression/licenses/miniz-LICENSE",
                          f"lib/Compression/native/{compression_archive}"})
+    if enabled(cache, "JOYEER_BUILD_UI"):
+        ui_archive = "JoyeerUI.lib" if system == "Windows" else "libJoyeerUI.a"
+        required.update({
+            "lib/UI.PlatformHAL/project.toml",
+            "lib/UI.PlatformHAL/wire.joyeer",
+            "lib/UI.PlatformHAL/window.joyeer",
+            "lib/UI.PlatformHAL/scene.joyeer",
+            "lib/UI.PlatformHAL/licenses/Joyeer-LICENSE",
+            "lib/UI.PlatformHAL/licenses/sokol-LICENSE",
+            f"lib/UI.PlatformHAL/native/{ui_archive}",
+            "lib/UI/project.toml",
+            "lib/UI/primitives.joyeer",
+            "lib/UI/scene.joyeer",
+            "lib/UI/window.joyeer",
+        })
     if enabled(cache, "JOYEER_BUILD_FERN"):
         components.append("PRODUCT")
         required.update({f"fern{suffix}", f"fern-package-transport{suffix}"})

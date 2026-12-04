@@ -1,6 +1,8 @@
 # Desktop UI Framework Specification
 
-> **Status:** proposed design contract (not yet implemented). Tracks
+> **Status:** in progress — Phase 0 (M0) Platform HAL & Scene ABI accepted in
+> [decision 0043](../decisions/0043-ui-platform-hal-and-scene-abi.md); M1–M4
+> layers remain proposed design contracts. Tracks
 > [plan 0017](../plan/0017-desktop-ui-framework.md). Language extensions
 > referenced by later milestones (such as `Int <-> Float/Double` casts and
 > `@collect` trailing blocks) are governed by their own decision records and
@@ -77,6 +79,17 @@ Opaque handles are `Int` (`0` = invalid/failed).
 
 ### 2.1 Window and event loop
 
+Window handles use a 64-slot generational table (`((generation << 16) | (slot + 1))`,
+`0` = invalid) guarded by an OS lock so `joyeer_ui_window_wake_up` is
+thread-safe even if called concurrently with `joyeer_ui_window_destroy`
+([decision 0043](../decisions/0043-ui-platform-hal-and-scene-abi.md)).
+
+Status codes: `0` = OK, `-1` = invalid argument, `-2` = invalid/closed handle,
+`-3` = platform/GPU failure, `-4` = unsupported.
+Window creation `flags`: `1` = `RESIZABLE`, `2` = `HIDDEN`,
+`4` = `SOFTWARE_ADAPTER` (request WARP directly; default tries hardware first
+and falls back to WARP).
+
 ```c
 // Create a Per-Monitor DPI-aware window + attached GPU swapchain/renderer.
 // Returns an opaque non-zero handle on success, or 0 on failure.
@@ -107,6 +120,9 @@ int32_t joyeer_ui_window_poll_event(int64_t window, uint8_t* out_event_32b);
 
 // Thread-safe wake-up callable from background Joyeer tasks (e.g., PostMessageW).
 int32_t joyeer_ui_window_wake_up(int64_t window);
+
+// Reinterpret IEEE 754 binary32 bits as Float for little-endian wire decoding.
+float joyeer_ui_bits_to_f32(uint32_t bits);
 ```
 
 #### Event wire layout (32 bytes, little-endian)
@@ -254,6 +270,17 @@ Draws one glyph (or monochrome icon) sampled from the `R8_UNORM` Glyph Atlas.
 | `16` | `Float[4]` | `clip` (`x, y, width, height`) |
 | `32` | `Float[4]` | `uv_bounds` (`u0, v0, u1, v1` normalized atlas UVs) |
 | `48` | `Float[4]` | `color` (`r, g, b, a`) |
+
+### 3.4 `PolychromeSprite` (64 bytes)
+
+Draws an RGBA image or color emoji tile sampled from a `BGRA8_UNORM` atlas.
+
+| Offset | Type | Field |
+|---|---|---|
+| `0` | `Float[4]` | `bounds` (`x, y, width, height` in physical px) |
+| `16` | `Float[4]` | `clip` (`x, y, width, height`) |
+| `32` | `Float[4]` | `uv_bounds` (`u0, v0, u1, v1` normalized atlas UVs) |
+| `48` | `Float[4]` | `tint` (`r, g, b, a`, default `1, 1, 1, 1`) |
 
 ---
 

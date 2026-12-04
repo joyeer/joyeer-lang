@@ -1,0 +1,109 @@
+// Authorized C ABI wrapper for GPU scene primitive packing and frame submission.
+
+@c_extern(symbol: "joyeer_ui_frame_submit",
+    pointer: "quads", pointer: "shadows",
+    pointer: "monoSprites", pointer: "polySprites")
+private func nativeFrameSubmit(
+    window: Int,
+    clearR: Float, clearG: Float, clearB: Float, clearA: Float,
+    quads: [UInt8], quadCount: Int,
+    shadows: [UInt8], shadowCount: Int,
+    monoSprites: [UInt8], monoCount: Int,
+    polySprites: [UInt8], polyCount: Int): Int32
+
+public let quadWireBytes: Int = 96
+public let shadowWireBytes: Int = 64
+
+// Appends one 96-byte little-endian Quad record matching Decision 0043 §5.
+public func packQuadBytes(
+    buffer: inout [UInt8],
+    x: Float, y: Float, width: Float, height: Float,
+    clipX: Float, clipY: Float, clipWidth: Float, clipHeight: Float,
+    bgR: Float, bgG: Float, bgB: Float, bgA: Float,
+    borderR: Float, borderG: Float, borderB: Float, borderA: Float,
+    radiusTopLeft: Float, radiusTopRight: Float,
+    radiusBottomRight: Float, radiusBottomLeft: Float,
+    borderTop: Float, borderRight: Float,
+    borderBottom: Float, borderLeft: Float): Void {
+    appendF32LE(buffer: &buffer, value: x)
+    appendF32LE(buffer: &buffer, value: y)
+    appendF32LE(buffer: &buffer, value: width)
+    appendF32LE(buffer: &buffer, value: height)
+
+    appendF32LE(buffer: &buffer, value: clipX)
+    appendF32LE(buffer: &buffer, value: clipY)
+    appendF32LE(buffer: &buffer, value: clipWidth)
+    appendF32LE(buffer: &buffer, value: clipHeight)
+
+    appendF32LE(buffer: &buffer, value: bgR)
+    appendF32LE(buffer: &buffer, value: bgG)
+    appendF32LE(buffer: &buffer, value: bgB)
+    appendF32LE(buffer: &buffer, value: bgA)
+
+    appendF32LE(buffer: &buffer, value: borderR)
+    appendF32LE(buffer: &buffer, value: borderG)
+    appendF32LE(buffer: &buffer, value: borderB)
+    appendF32LE(buffer: &buffer, value: borderA)
+
+    appendF32LE(buffer: &buffer, value: radiusTopLeft)
+    appendF32LE(buffer: &buffer, value: radiusTopRight)
+    appendF32LE(buffer: &buffer, value: radiusBottomRight)
+    appendF32LE(buffer: &buffer, value: radiusBottomLeft)
+
+    appendF32LE(buffer: &buffer, value: borderTop)
+    appendF32LE(buffer: &buffer, value: borderRight)
+    appendF32LE(buffer: &buffer, value: borderBottom)
+    appendF32LE(buffer: &buffer, value: borderLeft)
+}
+
+// Appends one 64-byte little-endian Shadow record matching Decision 0043 §5.
+public func packShadowBytes(
+    buffer: inout [UInt8],
+    x: Float, y: Float, width: Float, height: Float,
+    clipX: Float, clipY: Float, clipWidth: Float, clipHeight: Float,
+    r: Float, g: Float, b: Float, a: Float,
+    cornerRadius: Float, blurRadius: Float,
+    offsetX: Float, offsetY: Float): Void {
+    appendF32LE(buffer: &buffer, value: x)
+    appendF32LE(buffer: &buffer, value: y)
+    appendF32LE(buffer: &buffer, value: width)
+    appendF32LE(buffer: &buffer, value: height)
+
+    appendF32LE(buffer: &buffer, value: clipX)
+    appendF32LE(buffer: &buffer, value: clipY)
+    appendF32LE(buffer: &buffer, value: clipWidth)
+    appendF32LE(buffer: &buffer, value: clipHeight)
+
+    appendF32LE(buffer: &buffer, value: r)
+    appendF32LE(buffer: &buffer, value: g)
+    appendF32LE(buffer: &buffer, value: b)
+    appendF32LE(buffer: &buffer, value: a)
+
+    appendF32LE(buffer: &buffer, value: cornerRadius)
+    appendF32LE(buffer: &buffer, value: blurRadius)
+    appendF32LE(buffer: &buffer, value: offsetX)
+    appendF32LE(buffer: &buffer, value: offsetY)
+}
+
+public func submitHalFrame(
+    window: borrowing NativeWindow,
+    clearR: Float, clearG: Float, clearB: Float, clearA: Float,
+    quads: [UInt8], quadCount: Int,
+    shadows: [UInt8], shadowCount: Int): Result<Void, HalError> {
+    if !window.isOpen() { return .Err(.InvalidHandle) }
+    if quadCount < 0 || shadowCount < 0 { return .Err(.InvalidArgument) }
+    if quads.count < quadCount * quadWireBytes { return .Err(.InvalidArgument) }
+    if shadows.count < shadowCount * shadowWireBytes { return .Err(.InvalidArgument) }
+    let empty: [UInt8] = []
+    let status = nativeFrameSubmit(
+        window: window.rawHandle(),
+        clearR: clearR, clearG: clearG, clearB: clearB, clearA: clearA,
+        quads: quads, quadCount: quadCount,
+        shadows: shadows, shadowCount: shadowCount,
+        monoSprites: empty, monoCount: 0,
+        polySprites: empty, polyCount: 0)
+    if status != 0 {
+        return .Err(halErrorFromStatus(status: status))
+    }
+    return .Ok(())
+}
