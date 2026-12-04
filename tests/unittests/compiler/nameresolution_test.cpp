@@ -872,4 +872,24 @@ TEST_F(NameResolutionTest, SpawnLabelsOrderAndCountAreCheckedLikeAnyCall) {
     EXPECT_FALSE(resolution.succeeded());
 }
 
+TEST_F(NameResolutionTest, DefaultParameterExpressionsRejectParameterAndSelfReferences) {
+    resolve("let width: Int = 100\n"
+            "func box(width: Int, height: Int = width): Int { return width + height }\n");
+    EXPECT_TRUE(hasDiagnostic(NameResolutionDiagnosticId::parameterInDefaultExpression))
+            << joyeer::semantic::dump(resolution.diagnostics);
+
+    resolve("struct S {\n"
+            "    var x: Int\n"
+            "    func f(y: Int = self.x): Int { return y }\n"
+            "}\n");
+    EXPECT_TRUE(hasDiagnostic(NameResolutionDiagnosticId::parameterInDefaultExpression))
+            << joyeer::semantic::dump(resolution.diagnostics);
+
+    // Distinct external label is also blocked from accidental reference.
+    resolve("let from: Int = 1\n"
+            "func step(from start: Int, count: Int = from): Int { return start + count }\n");
+    EXPECT_TRUE(hasDiagnostic(NameResolutionDiagnosticId::parameterInDefaultExpression))
+            << joyeer::semantic::dump(resolution.diagnostics);
+}
+
 } // namespace

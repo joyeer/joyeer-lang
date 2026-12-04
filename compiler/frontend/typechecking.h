@@ -328,6 +328,10 @@ enum class TypeCheckingDiagnosticId {
     unauthorizedIntrinsic,
     invalidPrelude,
     nonEquatableMember,
+    // Function parameter default values (decision 0045).
+    invalidDefaultParameter,
+    inaccessibleDefaultExpression,
+    cyclicDefaultParameter,
 };
 
 // A conformance of a concrete type to a protocol (spec 20.3), with the witness of each requirement.

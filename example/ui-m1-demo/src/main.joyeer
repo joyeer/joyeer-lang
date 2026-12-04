@@ -1,0 +1,459 @@
+import UI
+
+struct DashboardLayout {
+    var tree: UI.LayoutTree
+    let root: UI.NodeId
+    let sidebar: UI.NodeId
+    let navItems: [UI.NodeId]
+    let mainPane: UI.NodeId
+    let header: UI.NodeId
+    let badge: UI.NodeId
+    let cards: [UI.NodeId]
+}
+
+func buildDashboardTree(): DashboardLayout {
+    var tree = UI.newLayoutTree()
+    let root = &tree.addNode(style: UI.FlexStyle(
+        direction: .Row,
+        width: .Percent(100.0),
+        height: .Percent(100.0)))
+
+    // Left sidebar (232px fixed width, Column flow with gap).
+    let sidebar = &tree.addNode(style: UI.FlexStyle(
+        direction: .Column,
+        width: .Px(232.0),
+        gap: 8.0,
+        padding: UI.Edges(top: 72.0, right: 14.0, bottom: 16.0, left: 14.0)))
+    &tree.addChild(parent: root, child: sidebar)
+
+    var navItems: [UI.NodeId] = []
+    var i = 0
+    while i < 4 {
+        let nav = &tree.addNode(style: UI.FlexStyle(height: .Px(40.0)))
+        &tree.addChild(parent: sidebar, child: nav)
+        &navItems.append(element: nav)
+        i += 1
+    }
+
+    // Right main pane (flexGrow = 1.0, Column flow).
+    let mainPane = &tree.addNode(style: UI.FlexStyle(
+        direction: .Column,
+        flexGrow: 1.0,
+        gap: 18.0,
+        padding: UI.uniformEdges(width: 24.0)))
+    &tree.addChild(parent: root, child: mainPane)
+
+    // Header bar with an absolute-positioned status pill.
+    let header = &tree.addNode(style: UI.FlexStyle(
+        direction: .Column,
+        height: .Px(76.0),
+        padding: UI.Edges(top: 14.0, right: 18.0, bottom: 14.0, left: 18.0)))
+    &tree.addChild(parent: mainPane, child: header)
+
+    let badge = &tree.addNode(style: UI.FlexStyle(
+        position: .Absolute,
+        width: .Px(148.0),
+        height: .Px(28.0),
+        inset: UI.Inset(top: 24.0, right: 18.0)))
+    &tree.addChild(parent: header, child: badge)
+
+    // Top row of 2 equal flex cards.
+    let topRow = &tree.addNode(style: UI.FlexStyle(
+        direction: .Row,
+        flexGrow: 1.0,
+        gap: 16.0))
+    &tree.addChild(parent: mainPane, child: topRow)
+
+    let card0 = &tree.addNode(style: UI.FlexStyle(minWidth: .Px(180.0), flexGrow: 1.0))
+    let card1 = &tree.addNode(style: UI.FlexStyle(minWidth: .Px(180.0), flexGrow: 1.0))
+    &tree.addChild(parent: topRow, child: card0)
+    &tree.addChild(parent: topRow, child: card1)
+
+    // Bottom row of 2 flex cards (2:1 proportion).
+    let bottomRow = &tree.addNode(style: UI.FlexStyle(
+        direction: .Row,
+        flexGrow: 1.0,
+        gap: 16.0))
+    &tree.addChild(parent: mainPane, child: bottomRow)
+
+    let card2 = &tree.addNode(style: UI.FlexStyle(minWidth: .Px(220.0), flexGrow: 2.0))
+    let card3 = &tree.addNode(style: UI.FlexStyle(minWidth: .Px(160.0), flexGrow: 1.0))
+    &tree.addChild(parent: bottomRow, child: card2)
+    &tree.addChild(parent: bottomRow, child: card3)
+
+    return DashboardLayout(
+        tree: tree,
+        root: root,
+        sidebar: sidebar,
+        navItems: navItems,
+        mainPane: mainPane,
+        header: header,
+        badge: badge,
+        cards: [card0, card1, card2, card3])
+}
+
+func renderDashboard(
+    window: borrowing UI.Window,
+    textSys: inout UI.TextSystem,
+    layout: inout DashboardLayout,
+    metrics: UI.WindowMetrics,
+    fontRegular: UI.FontId,
+    fontBold: UI.FontId,
+    hoveredNav: Int,
+    selectedNav: Int,
+    hoveredCard: Int): Void {
+    let w = metrics.logicalWidth as Float
+    let h = metrics.logicalHeight as Float
+    let dpi = metrics.dpiScale
+
+    UI.computeLayoutSimple(
+        tree: &layout.tree,
+        root: layout.root,
+        availableWidth: w,
+        availableHeight: h,
+        dpiScale: dpi)
+
+    var scene = UI.newScene()
+
+    // Sidebar background panel.
+    let sbRect = layout.tree.layoutOf(node: layout.sidebar).toRect()
+    &scene.pushLogicalQuad(
+        quad: UI.Quad(
+            bounds: sbRect,
+            clip: UI.unclippedRect(),
+            background: UI.colorRgb8(r: 22, g: 26, b: 36),
+            borderColor: UI.colorRgba8(r: 255, g: 255, b: 255, a: 22),
+            cornerRadii: UI.zeroCorners(),
+            borderWidths: UI.Edges(top: 0.0, right: 1.0, bottom: 0.0, left: 0.0)),
+        dpiScale: dpi)
+
+    // Sidebar brand header.
+    &textSys.drawLine(
+        window: window, scene: &scene,
+        font: fontBold, fontSizePx: 18.0, dpiScale: dpi,
+        x: 18.0, y: 22.0,
+        text: "Joyeer UI · M1",
+        color: UI.colorRgb8(r: 235, g: 242, b: 255),
+        clip: sbRect)
+
+    let navLabels = [
+        "Overview",
+        "Typography",
+        "Flexbox Layout",
+        "Glyph Atlas",
+    ]
+    var i = 0
+    while i < layout.navItems.count {
+        let nr = layout.tree.layoutOf(node: layout.navItems[i]).toRect()
+        let isSelected = i == selectedNav
+        let isHovered = i == hoveredNav
+        let bg = if isSelected {
+            UI.colorRgb8(r: 45, g: 108, b: 223)
+        } else if isHovered {
+            UI.colorRgb8(r: 36, g: 43, b: 58)
+        } else {
+            UI.colorTransparent()
+        }
+        let fg = if isSelected {
+            UI.colorRgb8(r: 255, g: 255, b: 255)
+        } else {
+            UI.colorRgb8(r: 186, g: 198, b: 218)
+        }
+        &scene.pushLogicalQuad(
+            quad: UI.Quad(
+                bounds: nr,
+                clip: sbRect,
+                background: bg,
+                borderColor: UI.colorTransparent(),
+                cornerRadii: UI.uniformCorners(radius: 8.0),
+                borderWidths: UI.zeroEdges()),
+            dpiScale: dpi)
+        &textSys.drawLine(
+            window: window, scene: &scene,
+            font: if isSelected { fontBold } else { fontRegular },
+            fontSizePx: 14.0, dpiScale: dpi,
+            x: nr.x + 12.0, y: nr.y + 10.0,
+            text: navLabels[i],
+            color: fg,
+            clip: nr)
+        i += 1
+    }
+
+    // Header card + absolute badge.
+    let hdrRect = layout.tree.layoutOf(node: layout.header).toRect()
+    &scene.pushLogicalShadow(
+        shadow: UI.Shadow(
+            bounds: hdrRect,
+            clip: UI.unclippedRect(),
+            color: UI.colorRgba(r: 0.0, g: 0.0, b: 0.0, a: 0.28),
+            cornerRadius: 12.0,
+            blurRadius: 16.0,
+            offsetX: 0.0,
+            offsetY: 4.0),
+        dpiScale: dpi)
+    &scene.pushLogicalQuad(
+        quad: UI.Quad(
+            bounds: hdrRect,
+            clip: UI.unclippedRect(),
+            background: UI.colorRgb8(r: 28, g: 34, b: 46),
+            borderColor: UI.colorRgba8(r: 255, g: 255, b: 255, a: 26),
+            cornerRadii: UI.uniformCorners(radius: 12.0),
+            borderWidths: UI.uniformEdges(width: 1.0)),
+        dpiScale: dpi)
+    &textSys.drawLine(
+        window: window, scene: &scene,
+        font: fontBold, fontSizePx: 20.0, dpiScale: dpi,
+        x: hdrRect.x + 18.0, y: hdrRect.y + 14.0,
+        text: navLabels[selectedNav],
+        color: UI.colorRgb8(r: 242, g: 246, b: 255),
+        clip: hdrRect)
+    &textSys.drawLine(
+        window: window, scene: &scene,
+        font: fontRegular, fontSizePx: 13.0, dpiScale: dpi,
+        x: hdrRect.x + 18.0, y: hdrRect.y + 44.0,
+        text: "Pure-Joyeer Flexbox + DirectWrite + R8 Glyph Atlas (0% idle CPU)",
+        color: UI.colorRgb8(r: 148, g: 163, b: 184),
+        clip: hdrRect)
+
+    let badgeRect = layout.tree.layoutOf(node: layout.badge).toRect()
+    &scene.pushLogicalQuad(
+        quad: UI.Quad(
+            bounds: badgeRect,
+            clip: hdrRect,
+            background: UI.colorRgba8(r: 34, g: 197, b: 94, a: 44),
+            borderColor: UI.colorRgba8(r: 74, g: 222, b: 128, a: 140),
+            cornerRadii: UI.uniformCorners(radius: 14.0),
+            borderWidths: UI.uniformEdges(width: 1.0)),
+        dpiScale: dpi)
+    &textSys.drawLine(
+        window: window, scene: &scene,
+        font: fontBold, fontSizePx: 12.0, dpiScale: dpi,
+        x: badgeRect.x + 20.0, y: badgeRect.y + 6.0,
+        text: "M1 Live · D3D11",
+        color: UI.colorRgb8(r: 134, g: 239, b: 172),
+        clip: badgeRect)
+
+    // 4 responsive dashboard cards.
+    let cardTitles = [
+        "DirectWrite Shaping",
+        "GPU Glyph Atlas",
+        "Pure-Joyeer Flexbox",
+        "Zero-Cost Ownership",
+    ]
+    let cardBodies = [
+        "OS font fallback shapes mixed-script UTF-8 lines seamlessly.",
+        "2048x2048 R8_UNORM sub-rect uploads with 1px gutters.",
+        "FlexGrow, FlexShrink, Min/Max freeze, and DPI edge rounding.",
+        "Value semantics + deterministic deinit, 0% idle CPU.",
+    ]
+    let cardNotes = [
+        "Mixed script sample: Hello 世界 · 日本語",
+        "Dirty tile upload only; deterministic full-atlas reset on overflow.",
+        "Row/Column, Gap, Padding, Margin, and Absolute Inset positioning.",
+        "Window and TextSystem are noncopyable owners freed on scope exit.",
+    ]
+
+    i = 0
+    while i < layout.cards.count {
+        let cr = layout.tree.layoutOf(node: layout.cards[i]).toRect()
+        let isHovered = i == hoveredCard
+        let border = if isHovered {
+            UI.colorRgb8(r: 96, g: 165, b: 250)
+        } else {
+            UI.colorRgba8(r: 255, g: 255, b: 255, a: 28)
+        }
+        let bg = if isHovered {
+            UI.colorRgb8(r: 34, g: 41, b: 56)
+        } else {
+            UI.colorRgb8(r: 28, g: 34, b: 46)
+        }
+        &scene.pushLogicalShadow(
+            shadow: UI.Shadow(
+                bounds: cr,
+                clip: UI.unclippedRect(),
+                color: UI.colorRgba(r: 0.0, g: 0.0, b: 0.0, a: 0.32),
+                cornerRadius: 12.0,
+                blurRadius: if isHovered { 22.0 } else { 14.0 },
+                offsetX: 0.0,
+                offsetY: if isHovered { 8.0 } else { 5.0 }),
+            dpiScale: dpi)
+        &scene.pushLogicalQuad(
+            quad: UI.Quad(
+                bounds: cr,
+                clip: UI.unclippedRect(),
+                background: bg,
+                borderColor: border,
+                cornerRadii: UI.uniformCorners(radius: 12.0),
+                borderWidths: UI.uniformEdges(width: if isHovered { 1.5 } else { 1.0 })),
+            dpiScale: dpi)
+        &textSys.drawLine(
+            window: window, scene: &scene,
+            font: fontBold, fontSizePx: 15.0, dpiScale: dpi,
+            x: cr.x + 18.0, y: cr.y + 18.0,
+            text: cardTitles[i],
+            color: UI.colorRgb8(r: 238, g: 244, b: 255),
+            clip: cr)
+        &textSys.drawLine(
+            window: window, scene: &scene,
+            font: fontRegular, fontSizePx: 13.0, dpiScale: dpi,
+            x: cr.x + 18.0, y: cr.y + 48.0,
+            text: cardBodies[i],
+            color: UI.colorRgb8(r: 176, g: 190, b: 212),
+            clip: cr)
+        &textSys.drawLine(
+            window: window, scene: &scene,
+            font: fontRegular, fontSizePx: 13.0, dpiScale: dpi,
+            x: cr.x + 18.0, y: cr.y + 74.0,
+            text: cardNotes[i],
+            color: UI.colorRgb8(r: 138, g: 156, b: 184),
+            clip: cr)
+        i += 1
+    }
+
+    scene.submit(window: window, clearColor: UI.colorRgb8(r: 15, g: 19, b: 28))
+}
+
+func hitIndex(tree: UI.LayoutTree, nodes: [UI.NodeId], x: Float, y: Float): Int {
+    var i = 0
+    while i < nodes.count {
+        if tree.layoutOf(node: nodes[i]).toRect().contains(px: x, py: y) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+func main(args: [String]): Int {
+    if args.count < 0 { return 1 }
+
+    var window: UI.Window
+    match UI.openWindow(options: UI.WindowOptions(
+        title: "Joyeer UI M1 — Flexbox + DirectWrite Demo",
+        logicalWidth: 1024,
+        logicalHeight: 640,
+        resizable: true,
+        hidden: false,
+        softwareAdapter: false)) {
+        .Ok(w) => { window = consume w },
+        .Err(_) => {
+            print(value: "failed to open window")
+            return 1
+        },
+    }
+
+    var textSys: UI.TextSystem
+    match UI.createTextSystem() {
+        .Ok(ts) => { textSys = consume ts },
+        .Err(_) => {
+            print(value: "failed to create TextSystem")
+            consume window.close()
+            return 1
+        },
+    }
+
+    let fontRegular = match textSys.resolveFont(weight: UI.fontWeightRegular) {
+        .Ok(f) => f,
+        .Err(_) => {
+            consume textSys.close()
+            consume window.close()
+            return 1
+        },
+    }
+    let fontBold = match textSys.resolveFont(weight: UI.fontWeightBold) {
+        .Ok(f) => f,
+        .Err(_) => {
+            consume textSys.close()
+            consume window.close()
+            return 1
+        },
+    }
+
+    var layout = buildDashboardTree()
+    var hoveredNav: Int = -1
+    var selectedNav: Int = 0
+    var hoveredCard: Int = -1
+    var dirty = true
+    var running = true
+
+    while running {
+        if dirty {
+            match window.metrics() {
+                .Ok(m) => {
+                    renderDashboard(
+                        window: window,
+                        textSys: &textSys,
+                        layout: &layout,
+                        metrics: m,
+                        fontRegular: fontRegular,
+                        fontBold: fontBold,
+                        hoveredNav: hoveredNav,
+                        selectedNav: selectedNav,
+                        hoveredCard: hoveredCard)
+                },
+                .Err(_) => { running = false },
+            }
+            dirty = false
+        }
+
+        if !running { break }
+
+        match window.waitEvents(timeoutMs: -1) {
+            .Ok(_) => {},
+            .Err(_) => { break },
+        }
+
+        var polling = true
+        while polling {
+            match window.pollEvent() {
+                .Ok(.Some(ev)) => {
+                    match ev {
+                        .CloseRequested(timestampNs: _) => { running = false },
+                        .Resized(physicalWidth: _, physicalHeight: _, timestampNs: _) => { dirty = true },
+                        .DpiChanged(dpiScale: _, physicalWidth: _, physicalHeight: _, timestampNs: _) => { dirty = true },
+                        .MouseMove(x: mx, y: my, modifiers: _, timestampNs: _) => {
+                            let nextNav = hitIndex(tree: layout.tree, nodes: layout.navItems, x: mx, y: my)
+                            let nextCard = hitIndex(tree: layout.tree, nodes: layout.cards, x: mx, y: my)
+                            if nextNav != hoveredNav || nextCard != hoveredCard {
+                                hoveredNav = nextNav
+                                hoveredCard = nextCard
+                                dirty = true
+                            }
+                        },
+                        .MouseDown(x: mx, y: my, button: btn, modifiers: _, timestampNs: _) => {
+                            match btn {
+                                .Left => {
+                                    let hit = hitIndex(tree: layout.tree, nodes: layout.navItems, x: mx, y: my)
+                                    if hit >= 0 && hit != selectedNav {
+                                        selectedNav = hit
+                                        dirty = true
+                                    }
+                                },
+                                _ => {},
+                            }
+                        },
+                        .KeyDown(keyCode: kc, isRepeat: _, modifiers: _, timestampNs: _) => {
+                            // VK_ESCAPE == 27
+                            if kc == 27 { running = false }
+                        },
+                        .MouseUp(x: _, y: _, button: _, modifiers: _, timestampNs: _) => {},
+                        .MouseWheel(deltaX: _, deltaY: _, modifiers: _, timestampNs: _) => {},
+                        .KeyUp(keyCode: _, modifiers: _, timestampNs: _) => {},
+                        .TextInput(codepoint: _, modifiers: _, timestampNs: _) => {},
+                        .WakeUp(timestampNs: _) => { dirty = true },
+                        .FocusChanged(focused: _, timestampNs: _) => {},
+                    }
+                },
+                .Ok(.None) => { polling = false },
+                .Err(_) => {
+                    polling = false
+                    running = false
+                },
+            }
+        }
+    }
+
+    consume textSys.close()
+    consume window.close()
+    return 0
+}

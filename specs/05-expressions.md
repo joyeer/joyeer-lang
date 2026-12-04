@@ -366,12 +366,13 @@ together with a function value when it needs context.
 
 ### 5.12 Nil-coalescing `??`
 
-The coalescing operator `??` supplies a fallback for an absent `Optional` or a
-failed `Result`; its `.Some` / `.Ok` unwrapping semantics are specified
-in §8.5. `b` is evaluated only when needed (short-circuit), and `??`
-is right-associative (§5.1), so `a ?? b ?? c` parses as `a ?? (b ?? c)`. When
-the error of a `Result` must be inspected rather than discarded, use `match`
-or `?` (§8.3).
+The coalescing operator `??` binds to the `optional` and `result` roles (§2.4,
+§2.5, §5.4.1) and supplies a fallback for an absent `Optional` or a failed
+`Result` (§8.5). It is right-associative at precedence level 15 (§5.1, looser
+than `||` and comparisons), so `a ?? b ?? c` parses as `a ?? (b ?? c)`. The
+left operand `a` is evaluated once; `b` is evaluated only when `a` is `.None`
+or `.Err` (short-circuit), after any borrow of `a` has ended. When the error of
+a `Result` must be inspected rather than discarded, use `match` or `?` (§8.3).
 
 ```joyeer
 let port: Int = parseInt(s: s) ?? 8080                       // plain fallback value
@@ -379,9 +380,25 @@ let v = parseInt(s: s) ?? fatalError(message: "bad input")   // fallback diverge
 let c = peek(p: p) ?? return .Err(.UnexpectedEof)            // fallback returns from the caller
 ```
 
-For `a: T?`, the type of `a ?? b` is `T` when `b: T`, or `T?` when `b: T?`.
-The right-hand side may have type `Never` (§2.9) — as with `fatalError` or
-`return` — in which case the whole expression has the left-hand side's
-unwrapped type `T`.
+- **Typing.** `a` is checked first without an expected type and must have type
+  `Optional<T>` or `Result<T, E>`.
+  - For `a: Optional<T>`: if `b` is a bare `nil` literal, `b` takes type `T`
+    when `T` is itself an `Optional` (unwrapping one layer to `T`), or
+    `Optional<T>` otherwise (producing `T?`). For any other `b`, `b` is checked
+    with expected type `T`; the result is `T` when `b` has type `Never` or is
+    assignable to `T`, or `Optional<T>` when `b` has type `Optional<T>`.
+  - For `a: Result<T, E>`: `b` is checked with expected type `T`; the result is
+    `T` when `b` has type `Never` or is assignable to `T`, or `Result<T, E2>`
+    when `b` has type `Result<T, E2>`. Mixing `Result` and `Optional` across
+    `??` (unless the inner `T` matches) is a type error (§8.3).
+- **Ownership and linearity.** `??` is rejected on any linear left operand
+  (§4.7.1), including `Optional<Linear>`, `Result<Linear, E>`, and
+  `Result<T, LinearErr>`; use `match`. When `T` is noncopyable (affine), `a`
+  must be an owned temporary or explicitly `consume`d (`consume a ?? b`); when
+  `T` is copyable (even for `Result<T, NonCopyErr>`), `a` may be borrowed
+  without `consume`. A noncopyable `b` must be an owned temporary or
+  `consume b` (which conditionally consumes `b` on the fallback path). Any
+  owned `.Err(e)` payload is deterministically destroyed before leaving the
+  expression.
 
 ---

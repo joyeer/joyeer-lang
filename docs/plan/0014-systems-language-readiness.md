@@ -202,8 +202,14 @@ for one session, split it in this list before starting it.
   type that conforms to it, then implement it.
 - [ ] Write a decision record for escaping closures that take ownership of
   their captures, then implement them.
-- [ ] Implement `??` as specified in
-  [§5.12](../../specs/05-expressions.md#512-nil-coalescing-).
+- [x] Implement `??` as specified in
+  [§5.12](../../specs/05-expressions.md#512-nil-coalescing-) and
+  [§8.5](../../specs/08-error-handling.md#85--coalescing).
+  Evidence: `LexerTest.ScansNilCoalescingOperator`,
+  `TypeCheckingTest.NilCoalescingHandlesOptionalResultNeverAndOwnership`,
+  `SemanticAnalysisTest.NilCoalescingConditionalConsumeAndNeverDefaultControlFlow`,
+  and `E2ENilCoalescingO0..O3` pass on Windows ARM64 Debug; reviewed by
+  `language-designer`, `type-system-reviewer`, and `ir-backend-reviewer`.
 - [ ] Write a decision record for force unwrap `!` and optional chaining `?.`,
   then implement both.
 - [ ] Write a decision record for error conversion in `?`, so that wrapping

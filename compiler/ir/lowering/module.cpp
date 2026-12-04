@@ -69,6 +69,9 @@ uint64_t Builder::instanceKey(uint32_t id) const {
 // substituted. Every concrete type was interned by the type checker, so this never grows the
 // type table after it was snapshotted (checked at the end of `build`).
 typing::TypeId Builder::substituted(typing::TypeId type) const {
+    if (activeSubstitution != nullptr) {
+        return model->types().substitute(type, *activeSubstitution);
+    }
     if (currentInstance == nullptr) return type;
     return model->types().substitute(type, currentInstance->substitution);
 }
@@ -86,7 +89,7 @@ std::optional<typing::TypeId> Builder::typeOf(semantic::SymbolId symbol) const {
 // Whether a value is copied or moved is decided by the generic body (decision 0021): in an
 // instance, `node`'s unsubstituted type decides, not the concrete one.
 bool Builder::copyableInBody(const syntax::NodePtr& node, typing::TypeId concrete) const {
-    if (currentInstance != nullptr && node != nullptr) {
+    if ((currentInstance != nullptr || activeSubstitution != nullptr) && node != nullptr) {
         if (const auto raw = model->typeOf(node)) return model->isCopyable(*raw);
     }
     return model->isCopyable(concrete);

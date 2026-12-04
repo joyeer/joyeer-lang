@@ -1486,7 +1486,6 @@ TEST(CInteropParserTest, RejectsMisplacedAnnotationsDefaultsAndOrdinaryBodylessD
             "@c_extern(symbol: \"native\")\nstruct Value {}\n",
             "public @c_extern(symbol: \"native\") func native(): Int\n",
             "@c_extern\nfunc native(): Int\n",
-            "@c_extern(symbol: \"native\")\nfunc native(value: Int = 1): Int\n",
             "@property forall n in 0..<1: true\nfunc native(): Int {}\n",
         }) {
         SCOPED_TRACE(text);
@@ -1495,6 +1494,23 @@ TEST(CInteropParserTest, RejectsMisplacedAnnotationsDefaultsAndOrdinaryBodylessD
         LexParser(&diagnostics).parse(source);
         const auto result = joyeer::parser::Parser(source->tokens).parse();
         EXPECT_TRUE(diagnostics.hasFailure() || !result.succeeded());
+    }
+}
+
+TEST_F(CInteropTest, RejectsDefaultParameterValuesOnNativeBindings) {
+    for (const auto& text : std::vector<std::string> {
+            "@c_extern(symbol: \"native_def\")\nfunc nativeDef(value: Int = 1): Int\n",
+            "@c_export(symbol: \"export_def\")\npublic func exportDef(value: Int = 1): Int { return value }\n",
+        }) {
+        SCOPED_TRACE(text);
+        check(text);
+        EXPECT_FALSE(checking.succeeded());
+        const bool hasInvalidDefault = std::any_of(
+                checking.diagnostics.begin(), checking.diagnostics.end(),
+                [](const auto& d) {
+                    return d.id == joyeer::typing::TypeCheckingDiagnosticId::invalidDefaultParameter;
+                });
+        EXPECT_TRUE(hasInvalidDefault) << joyeer::typing::dump(checking.diagnostics);
     }
 }
 

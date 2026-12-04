@@ -4630,6 +4630,381 @@ TEST_F(TypeCheckingTest, UserGenericsStillRejectLinearOptionalArguments) {
     EXPECT_TRUE(hasTypeDiagnostic(checking, Id::linearTypeArgument)) << joyeer::typing::dump(checking.diagnostics);
 }
 
+// Decision 0044: expected-return-type inference for generic function calls (spec 20.4.1).
+TEST_F(TypeCheckingTest, ExpectedReturnTypeInfersGenericFunctionCalls) {
+    check("struct Element<A> { var tag: Int }\n"
+          "enum CounterAction { Increment, Reset }\n"
+          "func text<A>(value: String): Element<A> { return Element(tag: value.count) }\n"
+          "func button<A>(label: String, onClick: A): Element<A> { return Element(tag: label.count) }\n"
+          "func view<A>(children: [Element<A>]): Element<A> { return Element(tag: children.count) }\n"
+          "func empty<T>(): [T] { return [] }\n"
+          "func makeAny<T>(value: consuming T): T { return value }\n"
+          "func makeOpt<T>(): T? { return nil }\n"
+          "func makeFn<T>(): (String): T {\n"
+          "    fatalError(message: \"stub\")\n"
+          "}\n"
+          "func ok<T, E>(value: consuming T): Result<T, E> { return .Ok(consume value) }\n"
+          "func decode<T>(bytes: [UInt8]): Result<T, String> { return .Err(\"eof\") }\n"
+          "func trailing(): [Int] { empty() }\n"
+          "func render(): Element<CounterAction> {\n"
+          "    return view(children: [\n"
+          "        text(value: \"Count\"),\n"
+          "        button(label: \"+\", onClick: .Increment),\n"
+          "    ])\n"
+          "}\n"
+          "func load(bytes: [UInt8]): Result<Int, String> {\n"
+          "    let n: Int = decode(bytes: bytes)?\n"
+          "    return ok(value: consume n)\n"
+          "}\n"
+          "func outer<A>(): Element<A> {\n"
+          "    return view(children: [text(value: \"nested\")])\n"
+          "}\n"
+          "func recursive<A>(children: [Element<A>], depth: Int): Element<A> {\n"
+          "    if depth == 0 { return text(value: \"leaf\") }\n"
+          "    return recursive(children: [text(value: \"node\")], depth: depth - 1)\n"
+          "}\n"
+          "func main() {\n"
+          "    let a: [Int] = empty()\n"
+          "    let b: [Int]? = empty()\n"
+          "    let c: Optional<Int?> = makeOpt()\n"
+          "    let d: Int? = makeAny(value: consume nil)\n"
+          "    let f: (String): Int = makeFn()\n"
+          "    let g: ((String): Int)? = makeFn()\n"
+          "    let e: Element<CounterAction> = render()\n"
+          "    let o: Element<CounterAction> = outer()\n"
+          "    let r: Element<CounterAction> = recursive(children: [], depth: 1)\n"
+          "    let t = trailing()\n"
+          "}\n");
+    EXPECT_TRUE(checking.succeeded()) << joyeer::typing::dump(checking.diagnostics);
+}
+
+TEST_F(TypeCheckingTest, ExpectedReturnTypePreservesArgumentPrecedenceAndOrderIndependence) {
+    using Id = joyeer::typing::TypeCheckingDiagnosticId;
+    // Concrete argument wins over Optional expected type (Printable not satisfied by Num?).
+    check("protocol Printable { func show(): String }\n"
+          "struct Num { var v: Int }\n"
+          "extension Num: Printable { func show(): String { return \"num\" } }\n"
+          "func showVal<T: Printable & Copyable>(x: T): T { return x }\n"
+          "func id<U: Copyable>(v: U): U { return v }\n"
+          "func main() {\n"
+          "    let n = Num(v: 1)\n"
+          "    let a: Num? = showVal(x: n)\n"
+          "    let b: Num? = showVal(x: id(v: n))\n"
+          "}\n");
+    EXPECT_TRUE(checking.succeeded()) << joyeer::typing::dump(checking.diagnostics);
+
+    // Concrete argument vs incompatible expected type reports type-mismatch, not conflicting-type-argument.
+    check("func id<T: Copyable>(x: T): T { return x }\n"
+          "func main() {\n"
+          "    let s = \"hi\"\n"
+          "    let n: Int = id(x: s)\n"
+          "}\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, Id::typeMismatch)) << joyeer::typing::dump(checking.diagnostics);
+    EXPECT_FALSE(hasTypeDiagnostic(checking, Id::conflictingTypeArgument)) << joyeer::typing::dump(checking.diagnostics);
+
+    // Order independence: combine(first: open, second: typed) and reverse both succeed with no expected type.
+    check("struct Element<A> { var tag: Int }\n"
+          "enum Act { Go }\n"
+          "func text<A>(value: String): Element<A> { return Element(tag: 1) }\n"
+          "func combine<A>(first: Element<A>, second: Element<A>): Element<A> { return Element(tag: first.tag + second.tag) }\n"
+          "func main() {\n"
+          "    let h: Element<Act> = text(value: \"h\")\n"
+          "    let x = combine(first: text(value: \"a\"), second: h)\n"
+          "    let y = combine(first: h, second: text(value: \"a\"))\n"
+          "}\n");
+    EXPECT_TRUE(checking.succeeded()) << joyeer::typing::dump(checking.diagnostics);
+
+    // Discarded trailing expression in Void function does not infer Void.
+    check("func makeEmpty<T>(): T { fatalError(message: \"x\") }\n"
+          "func f() { makeEmpty() }\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, Id::cannotInferTypeParameter))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // Double optional does not look through twice.
+    check("func makeList<T>(): [T] { return [] }\n"
+          "func main() { let xs: Optional<[Int]?> = makeList() }\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, Id::cannotInferTypeParameter))
+            << joyeer::typing::dump(checking.diagnostics);
+}
+
+TEST_F(TypeCheckingTest, ExpectedReturnTypeDiagnosesInternalConflictAndEqualitySymmetry) {
+    using Id = joyeer::typing::TypeCheckingDiagnosticId;
+    // Internal return-type conflict when T is open.
+    check("struct Pair<A, B> { var a: A\n var b: B }\n"
+          "func dup<T>(): Pair<T, T> { fatalError(message: \"x\") }\n"
+          "func main() { let p: Pair<Int, String> = dup() }\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, Id::conflictingTypeArgument))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // Never and linear expected types are rejected on user generic functions.
+    check("func makeAny<T>(): T { fatalError(message: \"x\") }\n"
+          "func die(): Never { return makeAny() }\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, Id::invalidTypeArgument))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    check("func makeAny<T>(): T { fatalError(message: \"x\") }\n"
+          "func main() { let h: JoinHandle<Int> = makeAny() }\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, Id::linearTypeArgument))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // Equality symmetry: empty() == xs, id(x: small) == 1, id(x: 1) == small, makeBox(x: 1) == b,
+    // and wrapped blocks / if / postfix ? are all symmetric (Decision 0044 review fixes).
+    check("struct Box<T> { var value: T }\n"
+          "extension Box<T>: Equatable {}\n"
+          "func empty<T>(): [T] { return [] }\n"
+          "func id<T: Copyable>(x: T): T { return x }\n"
+          "func makeBox<T>(x: consuming T): Box<T> { return Box(value: consume x) }\n"
+          "func decode<T>(bytes: [UInt8]): Result<T, String> { return .Err(\"eof\") }\n"
+          "func testSym(cond: Bool, xs: [Int], bytes: [UInt8], n: Int): Result<Bool, String> {\n"
+          "    let b1 = xs == (if cond { empty() } else { xs })\n"
+          "    let b2 = (if cond { empty() } else { xs }) == xs\n"
+          "    let c1 = n == decode(bytes: bytes)?\n"
+          "    let c2 = decode(bytes: bytes)? == n\n"
+          "    return .Ok(b1 && b2 && c1 && c2)\n"
+          "}\n"
+          "func main() {\n"
+          "    let xs: [Int] = [1]\n"
+          "    let small: UInt8 = 1\n"
+          "    let b: Box<UInt8> = Box(value: 1)\n"
+          "    let a = empty() == xs\n"
+          "    let b0 = xs == empty()\n"
+          "    let c = id(x: small) == 1\n"
+          "    let d = 1 == id(x: small)\n"
+          "    let e = small == id(x: 1)\n"
+          "    let f = id(x: 1) == small\n"
+          "    let g = b == makeBox(x: consume 1)\n"
+          "    let h = makeBox(x: consume 1) == b\n"
+          "    let i = Box(value: small) == Box(value: 1)\n"
+          "    let j = Box(value: 1) == Box(value: small)\n"
+          "}\n");
+    EXPECT_TRUE(checking.succeeded()) << joyeer::typing::dump(checking.diagnostics);
+
+    // Discarded if-without-else and Never body do not infer expected type into discarded makeAny().
+    check("func makeAny<T>(): T { fatalError(message: \"x\") }\n"
+          "func die(): Never { makeAny() }\n"
+          "func f(cond: Bool) { let x: Void = if cond { makeAny() } }\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, Id::cannotInferTypeParameter))
+            << joyeer::typing::dump(checking.diagnostics);
+    EXPECT_FALSE(hasTypeDiagnostic(checking, Id::invalidTypeArgument))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // Non-literal if-expression with float literal keeps pair() order-independent.
+    check("func pair<T>(a: T, b: T) {}\n"
+          "func main() {\n"
+          "    pair(a: if true { 2.5 } else { 2.5 }, b: 1)\n"
+          "    pair(a: 1, b: if true { 2.5 } else { 2.5 })\n"
+          "}\n");
+    EXPECT_TRUE(checking.succeeded()) << joyeer::typing::dump(checking.diagnostics);
+
+    // .Some(...) help only triggers for bare-T function return, never for [T] or Box.init.
+    check("protocol Printable { func show(): String }\n"
+          "func emptyP<T: Printable>(): [T] { return [] }\n"
+          "struct BoxP<T: Printable> { var value: T }\n"
+          "func main() {\n"
+          "    let xs: [Int?] = emptyP()\n"
+          "    let b: BoxP<Int?> = BoxP(value: 1)\n"
+          "}\n");
+    EXPECT_FALSE(checking.succeeded());
+    const auto helpDump = joyeer::typing::dump(checking.diagnostics);
+    EXPECT_EQ(helpDump.find(".Some(emptyP"), std::string::npos) << helpDump;
+    EXPECT_EQ(helpDump.find(".Some(BoxP.init"), std::string::npos) << helpDump;
+
+    // empty() == nil reports a single cannot-infer-type-parameter without cascading missing-contextual-type.
+    check("func empty<T>(): [T] { return [] }\n"
+          "func main() { let x = empty() == nil }\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, Id::cannotInferTypeParameter))
+            << joyeer::typing::dump(checking.diagnostics);
+    EXPECT_FALSE(hasTypeDiagnostic(checking, Id::missingContextualType))
+            << joyeer::typing::dump(checking.diagnostics);
+}
+
+// Decision 0045: function parameter default values (spec 3.2.5).
+TEST_F(TypeCheckingTest, FunctionParameterDefaultValuesAcceptValidCallsAndGenerics) {
+    check("struct Box<T> { var value: T }\n"
+          "struct Config {\n"
+          "    var base: Int\n"
+          "    func score(scale: Int = 2, offset: Int = 10): Int {\n"
+          "        return self.base * scale + offset\n"
+          "    }\n"
+          "}\n"
+          "func connect(host: String, port: Int = 8080, timeout: Int = 30): Int {\n"
+          "    return host.count + port + timeout\n"
+          "}\n"
+          "func tag<T>(value: consuming T, label: String = \"ok\", opt: T? = nil): Box<T> {\n"
+          "    let _unused = label.count\n"
+          "    return Box(value: consume value)\n"
+          "}\n"
+          "func fallback(x: Int = fatalError(message: \"required\")): Int { return x }\n"
+          "func nonCyclic(depth: Int, x: Int = nonCyclic(depth: 0, x: 1)): Int {\n"
+          "    return depth + x\n"
+          "}\n"
+          "func main() {\n"
+          "    let a = connect(host: \"localhost\")\n"
+          "    let b = connect(host: \"localhost\", port: 443)\n"
+          "    let c = connect(host: \"localhost\", timeout: 5)\n"
+          "    let d = connect(host: \"localhost\", port: 443, timeout: 5)\n"
+          "    let cfg = Config(base: 3)\n"
+          "    let e = cfg.score()\n"
+          "    let f = cfg.score(offset: 1)\n"
+          "    let g = tag(value: consume 42)\n"
+          "    let h = tag(value: consume 42, opt: 7)\n"
+          "    let fnVal: (String, Int, Int): Int = connect\n"
+          "    let i = fnVal(\"x\", 1, 2)\n"
+          "    let j = fallback(x: 5)\n"
+          "    let k = nonCyclic(depth: 2)\n"
+          "}\n");
+    EXPECT_TRUE(checking.succeeded()) << joyeer::typing::dump(checking.diagnostics);
+}
+
+TEST_F(TypeCheckingTest, FunctionParameterDefaultValuesRejectInvalidFormsAndCycles) {
+    using Id = joyeer::typing::TypeCheckingDiagnosticId;
+
+    // inout and initializing parameters cannot have defaults.
+    check("func bad(x: inout Int = 1) {}\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, Id::invalidDefaultParameter))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // borrowing linear parameter cannot have a default.
+    check("func work(x: consuming Int): Int { return x }\n"
+          "func bad(h: JoinHandle<Int> = spawn(function: work, input: consume 1)) {}\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, Id::invalidDefaultParameter))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // protocol requirement cannot have default (invalidProtocolMember).
+    check("protocol P { func f(x: Int = 1): Int }\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, Id::invalidProtocolMember))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // root main cannot have defaults.
+    check("func main(args: [String] = []): Int { return args.count }\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, Id::invalidDefaultParameter))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // return cannot appear in a default expression.
+    check("func bad(x: Int = return 1): Int { return x }\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, Id::invalidDefaultParameter))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // Effective visibility: public function cannot reference private helper in default.
+    check("private func secret(): Int { return 1 }\n"
+          "public func exposed(x: Int = secret()): Int { return x }\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, Id::inaccessibleDefaultExpression))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // Direct and mutual omitted-default cycles are rejected.
+    check("func direct(x: Int = direct()): Int { return x }\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, Id::cyclicDefaultParameter))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    check("func cycA(x: Int = cycB()): Int { return x }\n"
+          "func cycB(y: Int = cycA()): Int { return y }\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, Id::cyclicDefaultParameter))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // Cycle and private helper inside contextual enum case default (review-ts-m1a #1).
+    check("enum Wrap { One(Int) }\n"
+          "func cycA(x: Wrap = .One(cycB())): Int { return 0 }\n"
+          "func cycB(y: Int = cycA()): Int { return y }\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, Id::cyclicDefaultParameter))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    check("private func secret(): Int { return 1 }\n"
+          "public enum Wrap { One(Int) }\n"
+          "public func exposed(w: Wrap = .One(secret())): Int { return 0 }\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, Id::inaccessibleDefaultExpression))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // Protocol requirement with contextual default reports invalidProtocolMember without unresolved-reference.
+    check("enum Mode { Fast }\n"
+          "protocol P { func f(m: Mode = .Fast): Int }\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, Id::invalidProtocolMember))
+            << joyeer::typing::dump(checking.diagnostics);
+    EXPECT_FALSE(hasTypeDiagnostic(checking, Id::unresolvedReference))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // Byte literal symmetry in `==` (review-ts-m1a #7).
+    check("func id<T: Copyable>(x: T): T { return x }\n"
+          "func main() {\n"
+          "    let a = id(x: b'a') == 65\n"
+          "    let b = 65 == id(x: b'a')\n"
+          "}\n");
+    EXPECT_TRUE(checking.succeeded()) << joyeer::typing::dump(checking.diagnostics);
+}
+
+// Nil-coalescing `??` (spec 5.12 & 8.5).
+TEST_F(TypeCheckingTest, NilCoalescingHandlesOptionalResultNeverAndOwnership) {
+    check("enum Mode { Fast, Slow }\n"
+          "enum E1 { A }\n"
+          "enum E2 { B }\n"
+          "func parse(s: String): Result<Int, E1> { return .Err(.A) }\n"
+          "func backup(): Result<Int, E2> { return .Ok(99) }\n"
+          "func useReturn(opt: Int?): Result<Int, E1> {\n"
+          "    let x = opt ?? return .Err(.A)\n"
+          "    return .Ok(x)\n"
+          "}\n"
+          "func main() {\n"
+          "    let a: Int? = nil\n"
+          "    let b: Int? = 5\n"
+          "    let v1: Int = a ?? 42\n"
+          "    let v2: Int? = a ?? b\n"
+          "    let v3: Int = a ?? b ?? 7\n"
+          "    let v4: Int? = a ?? nil\n"
+          "    let nested: Optional<Int?> = nil\n"
+          "    let v5: Int? = nested ?? nil\n"
+          "    let v6: Int? = nested ?? 1\n"
+          "    let mOpt: Mode? = nil\n"
+          "    let m: Mode = mOpt ?? .Fast\n"
+          "    let r1: Int = parse(s: \"x\") ?? 8080\n"
+          "    let r2: Result<Int, E2> = parse(s: \"x\") ?? backup()\n"
+          "    let r3: Int = parse(s: \"x\") ?? a ?? 10\n"
+          "    let r4: Int = a ?? parse(s: \"x\") ?? 10\n"
+          "    let r5: Int = a ?? fatalError(message: \"boom\")\n"
+          "    let u: UInt8 = 300 as? UInt8 ?? 255\n"
+          "}\n");
+    EXPECT_TRUE(checking.succeeded()) << joyeer::typing::dump(checking.diagnostics);
+
+    // Noncopyable ownership & Result<Copyable, NonCopyErr> borrowed without consume.
+    check("struct Ticket {\n"
+          "    var id: Int\n"
+          "    deinit() {}\n"
+          "}\n"
+          "func makeOpt(): Ticket? { return Ticket(id: 1) }\n"
+          "func makeFallback(): Ticket { return Ticket(id: 2) }\n"
+          "func main() {\n"
+          "    let t1 = makeOpt() ?? makeFallback()\n"
+          "    var opt: Ticket? = Ticket(id: 3)\n"
+          "    var fb = Ticket(id: 4)\n"
+          "    let t2 = consume opt ?? consume fb\n"
+          "    let r: Result<Int, Ticket> = .Ok(10)\n"
+          "    let n = r ?? 20\n"
+          "}\n");
+    EXPECT_TRUE(checking.succeeded()) << joyeer::typing::dump(checking.diagnostics);
+
+    using Id = joyeer::typing::TypeCheckingDiagnosticId;
+    // Borrowed noncopyable Optional without consume is rejected.
+    check("struct Ticket { var id: Int\n deinit() {} }\n"
+          "func main() {\n"
+          "    let opt: Ticket? = Ticket(id: 1)\n"
+          "    let t = opt ?? Ticket(id: 2)\n"
+          "}\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, Id::copyOfNoncopyable))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // Linear Optional/Result rejected per spec 4.7.1.
+    check("func work(x: consuming Int): Int { return x }\n"
+          "func main() {\n"
+          "    let h: JoinHandle<Int>? = spawn(function: work, input: consume 1)\n"
+          "    let r = consume h ?? spawn(function: work, input: consume 2)\n"
+          "}\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, Id::invalidOperatorOperands))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // Mixing Result and Optional directly is rejected.
+    check("func f(r: Result<Int, String>, o: Int?): Int? { return r ?? o }\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, Id::invalidOperatorOperands))
+            << joyeer::typing::dump(checking.diagnostics);
+}
+
 // ---- Role prelude replacement (decision 0024): the shape rules each have a failing form ----
 namespace {
 

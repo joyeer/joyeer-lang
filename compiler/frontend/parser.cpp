@@ -469,12 +469,21 @@ syntax::ParameterDeclSyntax::Ptr Parser::parseParameter() {
         accessKeyword = cursor.advance();
     }
     auto type = parseType();
+    syntax::ExprPtr defaultValue;
+    if (cursor.eat(equal) != nullptr) {
+        defaultValue = parseExpression();
+        if (defaultValue == nullptr) {
+            reportExpected(DiagnosticId::expectedExpression, "a default value after '='");
+            defaultValue = std::make_shared<syntax::ErrorExprSyntax>(insertionSpan());
+        }
+    }
     return std::make_shared<syntax::ParameterDeclSyntax>(
             spanFrom(start),
             std::move(label),
             std::move(name),
             std::move(accessKeyword),
-            std::move(type));
+            std::move(type),
+            std::move(defaultValue));
 }
 
 bool Parser::isMethodStart() const {
@@ -1063,6 +1072,11 @@ syntax::TypePtr Parser::parseType() {
 
     if (cursor.eat(question) != nullptr) {
         type = std::make_shared<syntax::OptionalTypeSyntax>(spanFrom(start), std::move(type));
+    } else if (const auto qq = cursor.eat(questionQuestion)) {
+        report(DiagnosticId::unsupportedSyntax,
+               tokenSpan(qq),
+               "nested optional types are written 'Optional<T?>', not 'T??'");
+        type = std::make_shared<syntax::OptionalTypeSyntax>(spanFrom(start), std::move(type));
     }
     return type;
 }
@@ -1459,6 +1473,14 @@ syntax::ExprPtr Parser::parsePrecedence(int minimumBindingPower) {
         syntax::ExprPtr right;
         if (info.assignment) {
             right = parseExpression();
+        } else if (op->kind == questionQuestion && cursor.at(kwReturn)) {
+            right = parseReturnExpr();
+        } else if (op->kind == questionQuestion && (cursor.at(kwBreak) || cursor.at(kwContinue))) {
+            const auto kw = cursor.advance();
+            report(DiagnosticId::expectedExpression,
+                   tokenSpan(kw),
+                   "'" + kw->rawValue + "' is a statement and cannot be the right operand of '??'; use 'if' or 'match'");
+            right = std::make_shared<syntax::ErrorExprSyntax>(tokenSpan(kw));
         } else {
             const int rightBindingPower = info.rightAssociative
                     ? info.bindingPower
@@ -2095,24 +2117,25 @@ Parser::InfixInfo Parser::infixInfo(TokenKind kind) const {
         case caretEqual:
         case shiftLeftEqual:
         case shiftRightEqual: return {1, true, false, true};
-        case orOr: return {2, false, false, false};
-        case andAnd: return {3, false, false, false};
+        case questionQuestion: return {2, true, false, false};
+        case orOr: return {3, false, false, false};
+        case andAnd: return {4, false, false, false};
         case equalEqual:
-        case notEqual: return {4, false, true, false};
+        case notEqual: return {5, false, true, false};
         case less:
         case lessEqual:
         case greater:
-        case greaterEqual: return {5, false, true, false};
-        case verticalBar: return {6, false, false, false};
-        case caret: return {7, false, false, false};
-        case ampersand: return {8, false, false, false};
+        case greaterEqual: return {6, false, true, false};
+        case verticalBar: return {7, false, false, false};
+        case caret: return {8, false, false, false};
+        case ampersand: return {9, false, false, false};
         case shiftLeft:
-        case shiftRight: return {9, false, false, false};
+        case shiftRight: return {10, false, false, false};
         case plus:
-        case minus: return {10, false, false, false};
+        case minus: return {11, false, false, false};
         case multiply:
         case divide:
-        case percentage: return {11, false, false, false};
+        case percentage: return {12, false, false, false};
         default: return {0, false, false, false};
     }
 }

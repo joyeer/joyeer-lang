@@ -225,37 +225,82 @@ implementation, and area reviewer sign-off.
 
 ### Phase 1 (M1): Native text shaping, GPU Glyph Atlas, and pure-Joyeer Flexbox
 
-- [ ] **Language — Expected-return-type generic inference.** Write a decision
+- [x] **Language — Expected-return-type generic inference.** Write a decision
   record extending generic function call inference to use the expected result
   type (mirroring generic struct construction), get `language-designer` review,
   amend [§20.4.1](../../specs/20-protocols.md), implement with failing-first
   tests, and get `type-system-reviewer` review.
-- [ ] **Language — Function parameter default values.** Write a decision record
+  Evidence: [decision 0044](../decisions/0044-expected-return-type-generic-inference.md)
+  approved by `language-designer` (B1–B5, S1–S5 resolved); amended `specs/20-protocols.md`
+  (§20.4.1, §20.8, §20.12.1, §20.13.2) and `docs/decisions/0042-trailing-collection-blocks.md`;
+  implemented in `compiler/frontend/typechecking/{builder.h,inference.cpp,calls.cpp,expressions.cpp,statements.cpp}`;
+  reviewed by `type-system-reviewer` (all 5 findings fixed); verified by
+  `TypeCheckingTest.ExpectedReturnType*` and `E2EExpectedReturnInferenceO0..O3`.
+- [x] **Language — Function parameter default values.** Write a decision record
   settling evaluation order, scope, and generic/protocol interaction for
   [§3.2](../../specs/03-declarations.md#32-functions) parameter defaults; get
   `language-designer` review, implement with failing-first tests, and get
   `type-system-reviewer` review.
-- [ ] **Language — `??` nil-coalescing operator.** Track completion via
+  Evidence: [decision 0045](../decisions/0045-function-parameter-default-values.md)
+  approved by `language-designer` (B1–B8, S1–S4 resolved); amended `specs/03-declarations.md`
+  §3.2.5; implemented across parser, name resolution, type checking (effective
+  visibility, cycle detection, disallowed forms), semantic analysis, and
+  interleaved declaration-order IR lowering (`calls.cpp`, `functions.cpp`,
+  `emission.cpp`, `debuginfo.cpp`); reviewed by `type-system-reviewer` and
+  `ir-backend-reviewer` (all critical/high/medium findings fixed); verified by
+  `NameResolutionTest.DefaultParameterExpressions*`,
+  `TypeCheckingTest.FunctionParameterDefaultValues*`,
+  `CInteropTest.RejectsDefaultParameterValuesOnNativeBindings`,
+  `SemanticAnalysisTest.NilCoalescingConditionalConsumeAndNeverDefaultControlFlow`,
+  and `E2EDefaultParametersO0..O3`.
+- [x] **Language — `??` nil-coalescing operator.** Track completion via
   [plan 0014](0014-systems-language-readiness.md) Phase 3 (needed heavily for
   optional layout constraints).
-- [ ] **Platform HAL — DirectWrite text bridge.** Implement the 2-function C/C++
+  Evidence: `language-designer` reviewed §5.12/§8.5 edge cases; amended
+  `specs/05-expressions.md` §5.12 and `specs/appendix-c-grammar.md`; implemented
+  in lexer, parser, type checking (`checkCoalesce`), semantic analysis, and
+  IR lowering (`lowerCoalesce`); reviewed by `type-system-reviewer` and
+  `ir-backend-reviewer`; verified by `LexerTest.ScansNilCoalescingOperator`,
+  `TypeCheckingTest.NilCoalescing*`, `SemanticAnalysisTest.NilCoalescing*`,
+  and `E2ENilCoalescingO0..O3`.
+- [x] **Platform HAL — DirectWrite text bridge.** Implement the 2-function C/C++
   text shim (`shape_line` returning glyph IDs, positions, UTF-8 clusters, and
   line metrics; `rasterize_glyph` returning 8-bit grayscale bitmaps at physical
   pixel size).
-- [ ] **UI core — Pure-Joyeer GPU Glyph Atlas + `MonochromeSprite`.** Implement
+  Evidence: `lib/UI/PlatformHAL/native/ui_dwrite.cpp` (generational slot table,
+  `IDWriteFactory2` + `IDWriteFontFallback` mixed Latin/CJK shaping,
+  `IDWriteGlyphRunAnalysis` physical-DPI grayscale rasterization, `#pragma comment(lib, "dwrite.lib")`),
+  `lib/UI/PlatformHAL/text.joyeer`; verified by `UI.NativeOracle`, `UI.TestsDebug`,
+  `UI.TestsOptimized`, and `UI.Fern`.
+- [x] **UI core — Pure-Joyeer GPU Glyph Atlas + `MonochromeSprite`.** Implement
   a 2D Shelf/Skyline packer and line-shaping cache in pure Joyeer backing an
   `R8_UNORM` `sokol_gfx` texture (`SG_PIXELFORMAT_R8`); add the
   `MonochromeSprite` shader/pass to the `sokol_gfx` renderer (plus
   `PolychromeSprite` hook for future images/color emoji).
-- [ ] **UI core — Pure-Joyeer streamlined Flexbox engine.** Implement the flat
+  Evidence: `lib/UI/PlatformHAL/native/ui_sokol.c` (D3D11 `UpdateSubresource`
+  sub-rect atlas upload, `MonochromeSprite` + `PolychromeSprite` HLSL pipelines),
+  `lib/UI/PlatformHAL/scene.joyeer`, `lib/UI/{atlas,text,scene,primitives}.joyeer`
+  (2048×2048 2D Shelf packer with 1px gutters, deterministic reset eviction,
+  line shaping cache); verified by `UI.NativeOracle`, `UI.TestsDebug`,
+  `UI.TestsOptimized`, and `UI.Fern`.
+- [x] **UI core — Pure-Joyeer streamlined Flexbox engine.** Implement the flat
   SoA `LayoutTree` (`styles`, `firstChild`, `nextSibling`, `results`) supporting
   `Row`/`Column`, `Gap`, `Padding`/`Margin`, `Auto`/`Px`/`Percent`, `Min`/`Max`,
   `FlexGrow`/`FlexShrink`/`FlexBasis`, `JustifyContent`, `AlignItems`/
   `AlignSelf`, `Absolute` positioning, leaf measure callbacks, and DPI pixel
   rounding.
-- [ ] **Flexbox unit tests & M1 demo.** Add a comprehensive headless `fern test`
+  Evidence: `lib/UI/layout.joyeer` (`LayoutTree`, `FlexStyle`, `Inset`,
+  `LayoutMeasurer` protocol, `computeLayout<M>`, `computeLayoutSimple`, all 5
+  layout passes with physical pixel edge rounding).
+- [x] **Flexbox unit tests & M1 demo.** Add a comprehensive headless `fern test`
   suite for the Flexbox engine and a Windows demo rendering a responsive
   sidebar + card layout with crisp mixed Latin/CJK text.
+  Evidence: `tests/lib/UI/main.joyeer` (Flexbox, Shelf atlas, and DirectWrite +
+  GPU text tests passing under `UI.TestsDebug`, `UI.TestsOptimized`, and
+  `UI.Fern`) and `example/ui-m1-demo/` (built in Debug and Release via `fern build`;
+  launched `ui-m1-demo.exe` on Windows ARM64: `HWND` created, `0.00 ms` idle
+  CPU delta across 1.5 s wait, clean `WM_CLOSE` exit with status `0` and zero
+  runtime allocation leaks).
 
 ### Phase 2 (M2): Unidirectional data flow, Retained Arena, and interactive controls
 
@@ -368,6 +413,23 @@ None currently open. Settled choices:
 
 ## Progress log
 
+- 2026-12-04: Completed Phase 1 (M1) on Windows ARM64:
+  - Language prerequisites accepted and implemented with `language-designer`,
+    `type-system-reviewer`, and `ir-backend-reviewer` reviews:
+    [decision 0044](../decisions/0044-expected-return-type-generic-inference.md)
+    (expected-return-type generic inference, §20.4.1),
+    [decision 0045](../decisions/0045-function-parameter-default-values.md)
+    (function parameter default values, §3.2.5), and `??` nil-coalescing
+    (§5.12 & §8.5, also checked off in Plan 0014 Phase 3).
+  - Native DirectWrite text bridge (`lib/UI/PlatformHAL/native/ui_dwrite.cpp` +
+    `text.joyeer`), D3D11 sub-rect atlas upload + `MonochromeSprite` /
+    `PolychromeSprite` HLSL pipelines (`ui_sokol.c`), pure-Joyeer 2D Shelf
+    `GlyphAtlas` + `TextSystem` line-shaping cache (`lib/UI/{atlas,text}.joyeer`),
+    and pure-Joyeer SoA Flexbox engine (`lib/UI/layout.joyeer`).
+  - Verified `UI.NativeOracle`, `UI.TestsDebug`, `UI.TestsOptimized`, `UI.Fern`,
+    `E2EExpectedReturnInferenceO0..O3`, `E2EDefaultParametersO0..O3`,
+    `E2ENilCoalescingO0..O3`, `E2EOptimizedDebugInfoIsVerified`, and
+    `example/ui-m1-demo/` (`0.00 ms` idle CPU delta, clean exit `0`).
 - 2026-12-04: Completed Phase 0 (M0) GPU window and core primitives on Windows
   ARM64: accepted [decision 0043](../decisions/0043-ui-platform-hal-and-scene-abi.md);
   added optional `JOYEER_BUILD_UI` CMake/Fern staging (`UI.PlatformHAL` + pure-Joyeer

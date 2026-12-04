@@ -1,0 +1,805 @@
+// Pure-Joyeer streamlined SoA Flexbox layout engine (docs/impl/ui.md §5).
+
+public struct NodeId {
+    public let index: Int
+}
+
+public enum FlexDirection {
+    Row,
+    Column,
+}
+
+public enum PositionType {
+    Relative,
+    Absolute,
+}
+
+public enum Length {
+    Auto,
+    Px(Float),
+    Percent(Float),
+}
+
+public enum JustifyContent {
+    Start,
+    Center,
+    End,
+    SpaceBetween,
+    SpaceAround,
+}
+
+public enum AlignItems {
+    Stretch,
+    Start,
+    Center,
+    End,
+}
+
+public enum AlignSelf {
+    Auto,
+    Stretch,
+    Start,
+    Center,
+    End,
+}
+
+public struct Inset {
+    public let top: Float? = nil
+    public let right: Float? = nil
+    public let bottom: Float? = nil
+    public let left: Float? = nil
+}
+
+public func noInset(): Inset {
+    return Inset()
+}
+
+public struct FlexStyle {
+    public let direction: FlexDirection = .Column
+    public let position: PositionType = .Relative
+    public let width: Length = .Auto
+    public let height: Length = .Auto
+    public let minWidth: Length = .Auto
+    public let minHeight: Length = .Auto
+    public let maxWidth: Length = .Auto
+    public let maxHeight: Length = .Auto
+    public let flexGrow: Float = 0.0
+    public let flexShrink: Float = 1.0
+    public let flexBasis: Length = .Auto
+    public let gap: Float = 0.0
+    public let padding: Edges = zeroEdges()
+    public let margin: Edges = zeroEdges()
+    public let inset: Inset = noInset()
+    public let justify: JustifyContent = .Start
+    public let alignItems: AlignItems = .Stretch
+    public let alignSelf: AlignSelf = .Auto
+}
+
+public struct LayoutRect {
+    public let x: Float
+    public let y: Float
+    public let width: Float
+    public let height: Float
+
+    public func toRect(): Rect {
+        return Rect(x: self.x, y: self.y, width: self.width, height: self.height)
+    }
+}
+
+public func zeroLayoutRect(): LayoutRect {
+    return LayoutRect(x: 0.0, y: 0.0, width: 0.0, height: 0.0)
+}
+
+// Leaf measurement hook (implemented by TextSystem or custom leaf widgets).
+public protocol LayoutMeasurer {
+    mutating func measure(node: NodeId, availableWidth: Float?, availableHeight: Float?): Size?
+}
+
+public struct NoopMeasurer {}
+
+extension NoopMeasurer: LayoutMeasurer {
+    public mutating func measure(node: NodeId, availableWidth: Float?, availableHeight: Float?): Size? {
+        if node.index < 0 { return nil }
+        return nil
+    }
+}
+
+// Flat Structure-of-Arrays (SoA) Flexbox tree indexed by NodeId.
+public struct LayoutTree {
+    var styles: [FlexStyle]
+    var firstChild: [Int]
+    var lastChild: [Int]
+    var nextSibling: [Int]
+    var results: [LayoutRect]
+
+    public func nodeCount(): Int {
+        return self.styles.count
+    }
+
+    public mutating func clear(): Void {
+        &self.styles = []
+        &self.firstChild = []
+        &self.lastChild = []
+        &self.nextSibling = []
+        &self.results = []
+    }
+
+    public mutating func addNode(style: FlexStyle = FlexStyle()): NodeId {
+        let id = self.styles.count
+        &self.styles.append(element: style)
+        &self.firstChild.append(element: -1)
+        &self.lastChild.append(element: -1)
+        &self.nextSibling.append(element: -1)
+        &self.results.append(element: zeroLayoutRect())
+        return NodeId(index: id)
+    }
+
+    public mutating func addChild(parent: NodeId, child: NodeId): Void {
+        let p = parent.index
+        let c = child.index
+        let tail = self.lastChild[p]
+        if tail < 0 {
+            &self.firstChild[p] = c
+            &self.lastChild[p] = c
+        } else {
+            &self.nextSibling[tail] = c
+            &self.lastChild[p] = c
+        }
+    }
+
+    public mutating func setStyle(node: NodeId, style: FlexStyle): Void {
+        &self.styles[node.index] = style
+    }
+
+    public func styleOf(node: NodeId): FlexStyle {
+        return self.styles[node.index]
+    }
+
+    public func layoutOf(node: NodeId): LayoutRect {
+        return self.results[node.index]
+    }
+}
+
+public func newLayoutTree(): LayoutTree {
+    return LayoutTree(
+        styles: [],
+        firstChild: [],
+        lastChild: [],
+        nextSibling: [],
+        results: [])
+}
+
+func maxFloat(a: Float, b: Float): Float {
+    return if a > b { a } else { b }
+}
+
+func minFloat(a: Float, b: Float): Float {
+    return if a < b { a } else { b }
+}
+
+func roundEdge(value: Float, dpiScale: Float): Float {
+    let scaled = value * dpiScale
+    let rounded = if scaled >= 0.0 {
+        ((scaled + 0.5) as Int) as Float
+    } else {
+        ((scaled - 0.5) as Int) as Float
+    }
+    return rounded / dpiScale
+}
+
+func resolveLength(length: Length, parentSize: Float?): Float? {
+    return match length {
+        .Auto => nil,
+        .Px(v) => v,
+        .Percent(p) => match parentSize {
+            .Some(base) => base * (p / 100.0),
+            .None => nil,
+        },
+    }
+}
+
+func clampLength(value: Float, minLen: Length, maxLen: Length, parentSize: Float?): Float {
+    var v = value
+    match resolveLength(length: maxLen, parentSize: parentSize) {
+        .Some(hi) => { if v > hi { v = hi } },
+        .None => {},
+    }
+    match resolveLength(length: minLen, parentSize: parentSize) {
+        .Some(lo) => { if v < lo { v = lo } },
+        .None => {},
+    }
+    return maxFloat(a: 0.0, b: v)
+}
+
+func isRow(dir: FlexDirection): Bool {
+    return match dir {
+        .Row => true,
+        .Column => false,
+    }
+}
+
+func isAbsolute(pos: PositionType): Bool {
+    return match pos {
+        .Absolute => true,
+        .Relative => false,
+    }
+}
+
+func mainLengthOf(style: FlexStyle, row: Bool): Length {
+    return if row { style.width } else { style.height }
+}
+
+func crossLengthOf(style: FlexStyle, row: Bool): Length {
+    return if row { style.height } else { style.width }
+}
+
+func minMainOf(style: FlexStyle, row: Bool): Length {
+    return if row { style.minWidth } else { style.minHeight }
+}
+
+func maxMainOf(style: FlexStyle, row: Bool): Length {
+    return if row { style.maxWidth } else { style.maxHeight }
+}
+
+func minCrossOf(style: FlexStyle, row: Bool): Length {
+    return if row { style.minHeight } else { style.minWidth }
+}
+
+func maxCrossOf(style: FlexStyle, row: Bool): Length {
+    return if row { style.maxHeight } else { style.maxWidth }
+}
+
+func mainMarginStart(edges: Edges, row: Bool): Float {
+    return if row { edges.left } else { edges.top }
+}
+
+func mainMarginEnd(edges: Edges, row: Bool): Float {
+    return if row { edges.right } else { edges.bottom }
+}
+
+func crossMarginStart(edges: Edges, row: Bool): Float {
+    return if row { edges.top } else { edges.left }
+}
+
+func crossMarginEnd(edges: Edges, row: Bool): Float {
+    return if row { edges.bottom } else { edges.right }
+}
+
+func resolveAlign(selfAlign: AlignSelf, parentAlign: AlignItems): AlignItems {
+    return match selfAlign {
+        .Auto => parentAlign,
+        .Stretch => .Stretch,
+        .Start => .Start,
+        .Center => .Center,
+        .End => .End,
+    }
+}
+
+func isAutoLength(len: Length): Bool {
+    return match len {
+        .Auto => true,
+        .Px(_) => false,
+        .Percent(_) => false,
+    }
+}
+
+func isStretch(align: AlignItems): Bool {
+    return match align {
+        .Stretch => true,
+        .Start => false,
+        .Center => false,
+        .End => false,
+    }
+}
+
+// Measures the border-box size of a node given optional known width/height constraints.
+func measureNodeSize<M: LayoutMeasurer>(
+    tree: inout LayoutTree,
+    nodeIdx: Int,
+    knownW: Float?,
+    knownH: Float?,
+    parentInnerW: Float?,
+    parentInnerH: Float?,
+    measurer: inout M): Size {
+    let style = tree.styles[nodeIdx]
+    let padW = style.padding.left + style.padding.right
+    let padH = style.padding.top + style.padding.bottom
+
+    let explicitW = knownW ?? resolveLength(length: style.width, parentSize: parentInnerW)
+    let explicitH = knownH ?? resolveLength(length: style.height, parentSize: parentInnerH)
+
+    // Leaf node: invoke measurer if either axis is still unknown.
+    if tree.firstChild[nodeIdx] < 0 {
+        let availInnerW: Float? = match explicitW {
+            .Some(w) => maxFloat(a: 0.0, b: w - padW),
+            .None => match parentInnerW {
+                .Some(pw) => maxFloat(a: 0.0, b: pw - padW),
+                .None => nil,
+            },
+        }
+        let availInnerH: Float? = match explicitH {
+            .Some(h) => maxFloat(a: 0.0, b: h - padH),
+            .None => match parentInnerH {
+                .Some(ph) => maxFloat(a: 0.0, b: ph - padH),
+                .None => nil,
+            },
+        }
+        let measured = (&measurer.measure(
+            node: NodeId(index: nodeIdx),
+            availableWidth: availInnerW,
+            availableHeight: availInnerH)) ?? zeroSize()
+        let rawW = explicitW ?? (measured.width + padW)
+        let rawH = explicitH ?? (measured.height + padH)
+        return Size(
+            width: clampLength(value: rawW, minLen: style.minWidth, maxLen: style.maxWidth, parentSize: parentInnerW),
+            height: clampLength(value: rawH, minLen: style.minHeight, maxLen: style.maxHeight, parentSize: parentInnerH))
+    }
+
+    // Container node with children: compute content size along its own main/cross axes.
+    let row = isRow(dir: style.direction)
+    let innerW: Float? = match explicitW {
+        .Some(w) => maxFloat(a: 0.0, b: w - padW),
+        .None => nil,
+    }
+    let innerH: Float? = match explicitH {
+        .Some(h) => maxFloat(a: 0.0, b: h - padH),
+        .None => nil,
+    }
+
+    var sumMain: Float = 0.0
+    var maxCross: Float = 0.0
+    var relCount: Int = 0
+    var child = tree.firstChild[nodeIdx]
+    while child >= 0 {
+        let cs = tree.styles[child]
+        if !isAbsolute(pos: cs.position) {
+            let childSize = measureNodeSize(
+                tree: &tree,
+                nodeIdx: child,
+                knownW: nil,
+                knownH: nil,
+                parentInnerW: innerW,
+                parentInnerH: innerH,
+                measurer: &measurer)
+            let cMain = (if row { childSize.width } else { childSize.height }) +
+                mainMarginStart(edges: cs.margin, row: row) +
+                mainMarginEnd(edges: cs.margin, row: row)
+            let cCross = (if row { childSize.height } else { childSize.width }) +
+                crossMarginStart(edges: cs.margin, row: row) +
+                crossMarginEnd(edges: cs.margin, row: row)
+            sumMain += cMain
+            if cCross > maxCross { maxCross = cCross }
+            relCount += 1
+        }
+        child = tree.nextSibling[child]
+    }
+    if relCount > 1 {
+        sumMain += style.gap * ((relCount - 1) as Float)
+    }
+
+    let contentW = if row { sumMain } else { maxCross }
+    let contentH = if row { maxCross } else { sumMain }
+    let rawW = explicitW ?? (contentW + padW)
+    let rawH = explicitH ?? (contentH + padH)
+    return Size(
+        width: clampLength(value: rawW, minLen: style.minWidth, maxLen: style.maxWidth, parentSize: parentInnerW),
+        height: clampLength(value: rawH, minLen: style.minHeight, maxLen: style.maxHeight, parentSize: parentInnerH))
+}
+
+// Recursive Flexbox layout pass positioning `nodeIdx` at window-space `(originX, originY)`
+// with resolved border-box `(width, height)`.
+func layoutNode<M: LayoutMeasurer>(
+    tree: inout LayoutTree,
+    nodeIdx: Int,
+    originX: Float,
+    originY: Float,
+    width: Float,
+    height: Float,
+    measurer: inout M): Void {
+    &tree.results[nodeIdx] = LayoutRect(x: originX, y: originY, width: width, height: height)
+
+    if tree.firstChild[nodeIdx] < 0 {
+        return
+    }
+
+    let style = tree.styles[nodeIdx]
+    let row = isRow(dir: style.direction)
+    let innerX = originX + style.padding.left
+    let innerY = originY + style.padding.top
+    let innerW = maxFloat(a: 0.0, b: width - style.padding.left - style.padding.right)
+    let innerH = maxFloat(a: 0.0, b: height - style.padding.top - style.padding.bottom)
+    let innerMain = if row { innerW } else { innerH }
+    let innerCross = if row { innerH } else { innerW }
+
+    // Partition children into relative (flow) and absolute.
+    var relChildren: [Int] = []
+    var absChildren: [Int] = []
+    var child = tree.firstChild[nodeIdx]
+    while child >= 0 {
+        if isAbsolute(pos: tree.styles[child].position) {
+            &absChildren.append(element: child)
+        } else {
+            &relChildren.append(element: child)
+        }
+        child = tree.nextSibling[child]
+    }
+
+    // Pass 1 & 2: Compute base main sizes & run iterative CSS Flexbox grow/shrink freeze loop.
+    let count = relChildren.count
+    var baseMain: [Float] = []
+    var targetMain: [Float] = []
+    var frozen: [Bool] = []
+    var marginMainTotal: Float = 0.0
+
+    var i = 0
+    while i < count {
+        let cIdx = relChildren[i]
+        let cs = tree.styles[cIdx]
+        let basisOpt = resolveLength(length: cs.flexBasis, parentSize: innerMain) ??
+            resolveLength(length: mainLengthOf(style: cs, row: row), parentSize: innerMain)
+        let baseVal = match basisOpt {
+            .Some(v) => v,
+            .None => {
+                let measured = measureNodeSize(
+                    tree: &tree,
+                    nodeIdx: cIdx,
+                    knownW: nil,
+                    knownH: nil,
+                    parentInnerW: innerW,
+                    parentInnerH: innerH,
+                    measurer: &measurer)
+                if row { measured.width } else { measured.height }
+            },
+        }
+        let clampedBase = clampLength(
+            value: baseVal,
+            minLen: minMainOf(style: cs, row: row),
+            maxLen: maxMainOf(style: cs, row: row),
+            parentSize: innerMain)
+        &baseMain.append(element: baseVal)
+        &targetMain.append(element: clampedBase)
+        &frozen.append(element: false)
+        marginMainTotal += mainMarginStart(edges: cs.margin, row: row) +
+            mainMarginEnd(edges: cs.margin, row: row)
+        i += 1
+    }
+
+    let totalGap: Float = if count > 1 { style.gap * ((count - 1) as Float) } else { 0.0 }
+    var sumBase: Float = 0.0
+    i = 0
+    while i < count {
+        sumBase += baseMain[i]
+        i += 1
+    }
+    let initialFree = innerMain - sumBase - marginMainTotal - totalGap
+    let growing = initialFree > 0.0
+
+    // Freeze inflexible items up front (CSS Flexbox §9.7).
+    i = 0
+    while i < count {
+        let cs = tree.styles[relChildren[i]]
+        let factor = if growing { cs.flexGrow } else { cs.flexShrink }
+        if factor <= 0.0 {
+            &frozen[i] = true
+        }
+        i += 1
+    }
+
+    var iter = 0
+    while iter < count + 2 {
+        var usedMain = marginMainTotal + totalGap
+        var factorSum: Float = 0.0
+        var unfrozenCount = 0
+        i = 0
+        while i < count {
+            if frozen[i] {
+                usedMain += targetMain[i]
+            } else {
+                usedMain += baseMain[i]
+                let cs = tree.styles[relChildren[i]]
+                if growing {
+                    factorSum += cs.flexGrow
+                } else {
+                    factorSum += cs.flexShrink * maxFloat(a: baseMain[i], b: 1.0)
+                }
+                unfrozenCount += 1
+            }
+            i += 1
+        }
+        if unfrozenCount == 0 {
+            break
+        }
+        let remaining = innerMain - usedMain
+        var anyViolated = false
+        var totalViolation: Float = 0.0
+        var violations: [Float] = []
+
+        i = 0
+        while i < count {
+            if frozen[i] {
+                &violations.append(element: 0.0)
+            } else {
+                let cs = tree.styles[relChildren[i]]
+                var candidate = baseMain[i]
+                if factorSum > 0.0 {
+                    if growing && remaining > 0.0 {
+                        candidate = baseMain[i] + remaining * (cs.flexGrow / factorSum)
+                    } else if !growing && remaining < 0.0 {
+                        let weight = cs.flexShrink * maxFloat(a: baseMain[i], b: 1.0)
+                        candidate = baseMain[i] + remaining * (weight / factorSum)
+                    }
+                }
+                let clamped = clampLength(
+                    value: candidate,
+                    minLen: minMainOf(style: cs, row: row),
+                    maxLen: maxMainOf(style: cs, row: row),
+                    parentSize: innerMain)
+                &targetMain[i] = clamped
+                let diff = clamped - candidate
+                &violations.append(element: diff)
+                totalViolation += diff
+                if diff < -0.0001 || diff > 0.0001 {
+                    anyViolated = true
+                }
+            }
+            i += 1
+        }
+
+        if !anyViolated {
+            break
+        }
+        i = 0
+        while i < count {
+            if !frozen[i] {
+                let v = violations[i]
+                if totalViolation > 0.0001 {
+                    if v > 0.0001 { &frozen[i] = true }
+                } else if totalViolation < -0.0001 {
+                    if v < -0.0001 { &frozen[i] = true }
+                } else {
+                    &frozen[i] = true
+                }
+            }
+            i += 1
+        }
+        iter += 1
+    }
+
+    // Pass 3: Resolve cross sizes, justify along main axis, align along cross axis, recurse.
+    var finalCross: [Float] = []
+    var totalUsedMain: Float = totalGap
+    i = 0
+    while i < count {
+        let cIdx = relChildren[i]
+        let cs = tree.styles[cIdx]
+        let effAlign = resolveAlign(selfAlign: cs.alignSelf, parentAlign: style.alignItems)
+        let crossLen = crossLengthOf(style: cs, row: row)
+        let crossMarginSum = crossMarginStart(edges: cs.margin, row: row) +
+            crossMarginEnd(edges: cs.margin, row: row)
+
+        let rawCross = match resolveLength(length: crossLen, parentSize: innerCross) {
+            .Some(v) => v,
+            .None => {
+                if isStretch(align: effAlign) && isAutoLength(len: crossLen) {
+                    maxFloat(a: 0.0, b: innerCross - crossMarginSum)
+                } else {
+                    let knownW: Float? = if row { targetMain[i] } else { nil }
+                    let knownH: Float? = if row { nil } else { targetMain[i] }
+                    let measured = measureNodeSize(
+                        tree: &tree,
+                        nodeIdx: cIdx,
+                        knownW: knownW,
+                        knownH: knownH,
+                        parentInnerW: innerW,
+                        parentInnerH: innerH,
+                        measurer: &measurer)
+                    if row { measured.height } else { measured.width }
+                }
+            },
+        }
+        let clampedCross = clampLength(
+            value: rawCross,
+            minLen: minCrossOf(style: cs, row: row),
+            maxLen: maxCrossOf(style: cs, row: row),
+            parentSize: innerCross)
+        &finalCross.append(element: clampedCross)
+        totalUsedMain += targetMain[i] +
+            mainMarginStart(edges: cs.margin, row: row) +
+            mainMarginEnd(edges: cs.margin, row: row)
+        i += 1
+    }
+
+    let leftoverMain = maxFloat(a: 0.0, b: innerMain - totalUsedMain)
+    var mainCursor: Float = 0.0
+    var extraStep: Float = 0.0
+    match style.justify {
+        .Start => {},
+        .Center => { mainCursor = leftoverMain * 0.5 },
+        .End => { mainCursor = leftoverMain },
+        .SpaceBetween => {
+            if count > 1 {
+                extraStep = leftoverMain / ((count - 1) as Float)
+            }
+        },
+        .SpaceAround => {
+            if count > 0 {
+                extraStep = leftoverMain / (count as Float)
+                mainCursor = extraStep * 0.5
+            }
+        },
+    }
+
+    i = 0
+    while i < count {
+        let cIdx = relChildren[i]
+        let cs = tree.styles[cIdx]
+        let effAlign = resolveAlign(selfAlign: cs.alignSelf, parentAlign: style.alignItems)
+
+        let mStart = mainMarginStart(edges: cs.margin, row: row)
+        let mEnd = mainMarginEnd(edges: cs.margin, row: row)
+        let cStart = crossMarginStart(edges: cs.margin, row: row)
+        let cEnd = crossMarginEnd(edges: cs.margin, row: row)
+
+        let childMainPos = mainCursor + mStart
+        let childCrossSpace = innerCross - finalCross[i] - cStart - cEnd
+        let childCrossPos = match effAlign {
+            .Stretch => cStart,
+            .Start => cStart,
+            .Center => cStart + childCrossSpace * 0.5,
+            .End => innerCross - cEnd - finalCross[i],
+        }
+
+        let childX = if row { innerX + childMainPos } else { innerX + childCrossPos }
+        let childY = if row { innerY + childCrossPos } else { innerY + childMainPos }
+        let childW = if row { targetMain[i] } else { finalCross[i] }
+        let childH = if row { finalCross[i] } else { targetMain[i] }
+
+        layoutNode(
+            tree: &tree,
+            nodeIdx: cIdx,
+            originX: childX,
+            originY: childY,
+            width: childW,
+            height: childH,
+            measurer: &measurer)
+
+        mainCursor += mStart + targetMain[i] + mEnd + style.gap + extraStep
+        i += 1
+    }
+
+    // Pass 4: Absolute children positioned against the parent's padding box (width, height).
+    i = 0
+    while i < absChildren.count {
+        let cIdx = absChildren[i]
+        let cs = tree.styles[cIdx]
+        let mL = cs.margin.left
+        let mR = cs.margin.right
+        let mT = cs.margin.top
+        let mB = cs.margin.bottom
+
+        var absWOpt = resolveLength(length: cs.width, parentSize: width)
+        if absWOpt == nil {
+            match cs.inset.left {
+                .Some(l) => match cs.inset.right {
+                    .Some(r) => { absWOpt = maxFloat(a: 0.0, b: width - l - r - mL - mR) },
+                    .None => {},
+                },
+                .None => {},
+            }
+        }
+        var absHOpt = resolveLength(length: cs.height, parentSize: height)
+        if absHOpt == nil {
+            match cs.inset.top {
+                .Some(t) => match cs.inset.bottom {
+                    .Some(b) => { absHOpt = maxFloat(a: 0.0, b: height - t - b - mT - mB) },
+                    .None => {},
+                },
+                .None => {},
+            }
+        }
+
+        var absW: Float = 0.0
+        var absH: Float = 0.0
+        if absWOpt == nil || absHOpt == nil {
+            let measured = measureNodeSize(
+                tree: &tree,
+                nodeIdx: cIdx,
+                knownW: absWOpt,
+                knownH: absHOpt,
+                parentInnerW: width,
+                parentInnerH: height,
+                measurer: &measurer)
+            absW = absWOpt ?? measured.width
+            absH = absHOpt ?? measured.height
+        } else {
+            absW = absWOpt ?? 0.0
+            absH = absHOpt ?? 0.0
+        }
+        absW = clampLength(value: absW, minLen: cs.minWidth, maxLen: cs.maxWidth, parentSize: width)
+        absH = clampLength(value: absH, minLen: cs.minHeight, maxLen: cs.maxHeight, parentSize: height)
+
+        let absX = match cs.inset.left {
+            .Some(l) => originX + l + mL,
+            .None => match cs.inset.right {
+                .Some(r) => originX + width - r - mR - absW,
+                .None => innerX + mL,
+            },
+        }
+        let absY = match cs.inset.top {
+            .Some(t) => originY + t + mT,
+            .None => match cs.inset.bottom {
+                .Some(b) => originY + height - b - mB - absH,
+                .None => innerY + mT,
+            },
+        }
+
+        layoutNode(
+            tree: &tree,
+            nodeIdx: cIdx,
+            originX: absX,
+            originY: absY,
+            width: absW,
+            height: absH,
+            measurer: &measurer)
+        i += 1
+    }
+}
+
+// Pass 5: Round window-space edges to physical pixel boundaries (docs/impl/ui.md §5.3).
+func roundTreeResults(tree: inout LayoutTree, dpiScale: Float): Void {
+    let scale: Float = if dpiScale > 0.0 { dpiScale } else { 1.0 }
+    var i = 0
+    while i < tree.results.count {
+        let r = tree.results[i]
+        let left = roundEdge(value: r.x, dpiScale: scale)
+        let top = roundEdge(value: r.y, dpiScale: scale)
+        let right = roundEdge(value: r.x + r.width, dpiScale: scale)
+        let bottom = roundEdge(value: r.y + r.height, dpiScale: scale)
+        &tree.results[i] = LayoutRect(
+            x: left,
+            y: top,
+            width: maxFloat(a: 0.0, b: right - left),
+            height: maxFloat(a: 0.0, b: bottom - top))
+        i += 1
+    }
+}
+
+public func computeLayout<M: LayoutMeasurer>(
+    tree: inout LayoutTree,
+    root: NodeId,
+    availableWidth: Float,
+    availableHeight: Float,
+    dpiScale: Float = 1.0,
+    measurer: inout M): Void {
+    let rs = tree.styles[root.index]
+    let rootW = resolveLength(length: rs.width, parentSize: availableWidth) ?? availableWidth
+    let rootH = resolveLength(length: rs.height, parentSize: availableHeight) ?? availableHeight
+    let clampedW = clampLength(value: rootW, minLen: rs.minWidth, maxLen: rs.maxWidth, parentSize: availableWidth)
+    let clampedH = clampLength(value: rootH, minLen: rs.minHeight, maxLen: rs.maxHeight, parentSize: availableHeight)
+
+    layoutNode(
+        tree: &tree,
+        nodeIdx: root.index,
+        originX: 0.0,
+        originY: 0.0,
+        width: clampedW,
+        height: clampedH,
+        measurer: &measurer)
+    roundTreeResults(tree: &tree, dpiScale: dpiScale)
+}
+
+public func computeLayoutSimple(
+    tree: inout LayoutTree,
+    root: NodeId,
+    availableWidth: Float,
+    availableHeight: Float,
+    dpiScale: Float = 1.0): Void {
+    var noop = NoopMeasurer()
+    computeLayout(
+        tree: &tree,
+        root: root,
+        availableWidth: availableWidth,
+        availableHeight: availableHeight,
+        dpiScale: dpiScale,
+        measurer: &noop)
+}

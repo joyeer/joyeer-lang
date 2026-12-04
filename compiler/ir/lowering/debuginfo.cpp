@@ -54,6 +54,7 @@ std::optional<ir::DebugScopeId> Builder::ensureDebugScope(
 std::optional<ir::DebugScopeId> Builder::debugScopeForNode(
         const syntax::NodePtr& node,
         ir::FunctionId functionId) {
+    if (defaultEvalSpan.has_value()) return std::nullopt;
     if (node == nullptr) return std::nullopt;
     const auto semanticScope = model->semanticModel()->introducedScope(node);
     if (!semanticScope.has_value()) return std::nullopt;
@@ -64,6 +65,7 @@ std::optional<ir::DebugVariableId> Builder::ensureDebugVariable(
         semantic::SymbolId symbolId,
         ir::FunctionId functionId,
         std::optional<uint32_t> parameterIndex) {
+    if (defaultEvalSpan.has_value()) return std::nullopt;
     if (module->sourceFile(0) == nullptr) return std::nullopt;
     const auto existing = debugVariables.find(instanceKey(symbolId));
     if (existing != debugVariables.end()) return existing->second;

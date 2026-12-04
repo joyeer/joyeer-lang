@@ -224,33 +224,63 @@ ordinary uniqueness and shadowing rules.
 
 **Type arguments are inferred, never written.** A call supplies no `<...>`.
 Each type parameter is determined by structural unification of the argument
-types with the parameter types; inside another generic function, a parameter
-may be determined to be one of the caller's own type parameters. After that,
-each argument is checked against its substituted parameter type with the
-ordinary rules.
+types with the parameter types, and — for any parameter left open by
+non-literal arguments — by structural unification of the declared return type
+with the enclosing **expected type** ([decision 0044](../docs/decisions/0044-expected-return-type-generic-inference.md));
+inside another generic function, a parameter may be determined to be one of the
+caller's own type parameters. After that, each argument is checked against its
+substituted parameter type with the ordinary rules.
 
-- Arguments that are not literals are unified first. A literal then takes the
-  type already inferred for its position, and only a literal whose position is
-  still undetermined takes its default type (`Int`, `Double`, §2.8). A literal
-  here is an integer, floating-point, string or boolean literal, optionally
-  negated; `1 + 2` is an expression with its usual type. So with
-  `func pair<T>(a: T, b: T)`, `pair(a: 1, b: 2.5)` gives `T = Double`.
-- An argument that carries no type of its own (`nil`, `[]`, `[:]`, an
-  implicit-member `.Case(...)`) and a diverging (`Never`-typed) argument
-  determine nothing.
-- Implicit wrapping into `.Some` (§2.4) is not applied during unification: an
-  `Int` argument for a `T?` parameter determines nothing about `T`. The
-  argument is checked afterwards, where wrapping applies as usual.
+- **Non-literal arguments with a type of their own** are checked first without
+  an expected type and unified against their parameter types. A concrete
+  argument therefore always wins over the expected return type (an incompatible
+  expected type produces an ordinary `type-mismatch` at the enclosing site, and
+  a compatible `Optional` expected type wraps the result afterward).
+- **Expected return type**: for every type parameter still open after the
+  non-literal pass, if the call has an enclosing expected type `E` (from a
+  `let`/`var` annotation, a `return` or non-`Void`/non-`Never` trailing body
+  expression, an assignment target or field initializer, an enclosing call
+  argument / container element / enum payload whose target type has no
+  undetermined parameters, an `if`/`match`/block branch, postfix `?`,
+  transparent wrappers `(e)` / `consume e` / `&e`, or the stronger operand of
+  `==`/`!=`), the declared return type `R` is structurally unified against `E`
+  (ignoring `Error` and `Any`). When `R` is neither a bare type parameter of
+  the callee nor an instance of the `optional` role enum and top-level matching
+  fails while `E` is `Optional<U>`, unification looks through one `?` layer and
+  matches `R` against `U`. If `R` mentions one open parameter twice with
+  different types in `E`, `type-checking.conflicting-type-argument` is reported.
+- **Literal arguments** are checked next: each takes the type already inferred
+  for its position (whether from non-literal arguments or the expected type,
+  with ordinary assignability when fixed by the expected type), and only a
+  literal whose position is still undetermined takes its default type (`Int`,
+  `Double`, §2.8). A literal here is an integer, floating-point, string or
+  boolean literal, optionally negated; `1 + 2` is an expression with its usual
+  type. So with `func pair<T>(a: T, b: T)`, `pair(a: 1, b: 2.5)` gives
+  `T = Double`, and with `func id<T>(x: T): T`, `let y: Int? = id(x: 1)` binds
+  `T = Int?` from the expected type (wrap explicitly as `.Some(show(x: 1))`
+  when a protocol constraint on `T` rejects `Optional`).
+- **Arguments carrying no type of their own** (`nil`, `[]`, `[:]`, an
+  implicit-member `.Case(...)`, a payloadless generic enum case `Tree.Leaf`, a
+  generic call whose return type mentions a parameter uncovered by its own
+  typed/literal arguments, an array literal whose first element carries none, a
+  dictionary literal whose first entry's key or value carries none, an
+  `if`/`match` with a branch carrying none, and transparent wrappers thereof)
+  and diverging (`Never`-typed) arguments determine nothing during inference
+  and are checked afterward against the substituted parameter types.
+- Implicit wrapping into `.Some` (§2.4) is not applied during argument
+  unification: an `Int` argument for a `T?` parameter determines nothing about
+  `T`. The argument is checked afterwards, where wrapping applies as usual.
 - An omitted argument with a default value determines nothing; the default is
-  checked against the substituted parameter type.
+  checked once at the declaration site (§3.2.5) and instantiated with the
+  inferred type arguments.
 - A function-value argument for a parameter of function type unifies
   structurally, access effects included (§2.3.1).
 
 Every use of one parameter must unify to one type, otherwise
-`type-checking.conflicting-type-argument`. A parameter that nothing
-determines is `type-checking.cannot-infer-type-parameter`; return-type-only
-inference is not performed for function calls. Initializer and enum-case
-construction of a generic type is the one exception (§20.12.1).
+`type-checking.conflicting-type-argument`. A parameter that neither arguments
+nor an enclosing expected type determines is
+`type-checking.cannot-infer-type-parameter`. Generic type construction
+(§20.12.1) follows the same rule.
 
 After inference, every constraint must hold, otherwise
 `type-checking.unsatisfied-constraint` names the type argument, the parameter
@@ -437,8 +467,8 @@ Diagnostics follow the stable-ID and source-span rules of
 | `type-checking.duplicate-conformance` | Two conformances of one `(type, protocol)` in a module |
 | `type-checking.invalid-generic-declaration` | Type parameters on anything but a top-level function; a type parameter given type arguments |
 | `type-checking.unsatisfied-constraint` | An inferred type argument does not satisfy a constraint |
-| `type-checking.cannot-infer-type-parameter` | No argument determines a type parameter |
-| `type-checking.conflicting-type-argument` | Arguments imply different types for one parameter |
+| `type-checking.cannot-infer-type-parameter` | No argument or expected result type determines a type parameter |
+| `type-checking.conflicting-type-argument` | Arguments, or repeated occurrences in the expected result type, imply different types for one parameter |
 | `type-checking.linear-type-argument` | A linear type inferred as a type argument |
 | `type-checking.invalid-type-argument` | `Never` inferred as a type argument or written as an array element or dictionary key or value; a type parameter as a `Dict` key |
 | `type-checking.unknown-member-on-type-parameter` | A member not provided by the constraint |
@@ -533,19 +563,15 @@ ordinary generic type in its scope, with its own arity.
 
 #### 20.12.1 Construction
 
-Type arguments are inferred by the rules of §20.4.1 from the arguments of an initializer or enum case,
-and, for a parameter they leave open, from the **expected type**. This is the only place a result type
-informs inference; a call of a generic function never does.
-
-- An expected type exists for a binding annotation, a `return` in a function with a declared result, an
-  assignment target or field of known type, and an argument whose parameter type does not mention a type
-  parameter still being inferred. A parameter of a generic callee provides none.
-- Non-literal arguments are unified first, then the expected type binds the parameters still open, then a
-  literal takes its default type. `var b: Box<Double> = Box(value: 1)` is a `Box<Double>`. The expected
-  type never overrides what non-literal arguments determined (`conflicting-type-argument`).
-- An expected `Box<Int>?` or `Tree<Int>?` supplies `Box<Int>` or `Tree<Int>` (one `?`, as §2.4 wrapping).
-- `nil`, `[]`, `[:]` and `.Case(...)` arguments determine nothing; the expected type may fill them.
-- A parameter still open is `type-checking.cannot-infer-type-parameter`.
+Type arguments of a struct initializer or enum case are inferred by the exact
+unified rules of §20.4.1 (non-literal arguments first, then any open parameter
+from the enclosing expected type — looking through one `?` layer unless
+constructing the `optional` role enum itself — then literal arguments). Non-literal
+arguments always take precedence over the expected type (a mismatch is reported
+as `type-mismatch` at the enclosing site). `nil`, `[]`, `[:]`, `.Case(...)`, and
+open generic calls determine nothing and are checked against the substituted
+types afterward; a parameter still open is
+`type-checking.cannot-infer-type-parameter`.
 
 `Box<Int>(value: 1)`, `Box<Int>.make()` and `Tree<Int>.Leaf` are not expression forms. A case or static
 function of a generic type is reached as `Tree.Node(1)` with inference or through an expected type
@@ -761,7 +787,8 @@ requirement for it. Otherwise the operands are `type-checking.invalid-operator-o
 **Typing.** Neither operand is given the enclosing expression's expected type. An operand that has a type
 of its own is checked first; an operand without one (`nil`, an implicit member such as `.Red`, an array
 literal whose elements have none either, an empty dictionary literal, a numeric literal, a case of a
-generic enum named without type arguments) is then checked against that type, on either side. If neither operand has a type of
+generic enum named without type arguments, or a generic call whose return type mentions a type parameter
+uncovered by its own arguments per §20.4.1) is then checked against that type, on either side. If neither operand has a type of
 its own, it is `type-checking.missing-contextual-type`, except that two numeric literals take their default
 types, a floating-point literal first (`0 == 0` compares two `Int`s, `0 == 0.5` two `Double`s). There is no conversion or
 implicit wrapping between the operands: `opt == 5` is rejected, with help suggesting `.Some(5)`.

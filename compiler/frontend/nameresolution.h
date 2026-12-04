@@ -29,6 +29,7 @@ enum class NameResolutionDiagnosticId {
     selfOutsideType,
     reservedName,
     invalidPrelude,
+    parameterInDefaultExpression,
 };
 
 // Which bundled prelude a test-supplied module replaces (decisions 0024 and 0026). The concurrency prelude is

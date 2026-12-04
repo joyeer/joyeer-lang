@@ -445,11 +445,18 @@ TEST_F(LexerTest, TracksSpansLinesAndCommentTrivia) {
 }
 
 TEST_F(LexerTest, RejectsDeferredMvpSyntaxAsSingleInvalidTokens) {
-    lex("?? ?. ; # 'x' 0xfg");
+    lex("?. ; # 'x' 0xfg");
 
     expectKinds({invalid, invalid, invalid, invalid, invalid,
-                 invalid, endOfFile});
-    EXPECT_EQ(diagnostics.errors.size(), 6u);
+                 endOfFile});
+    EXPECT_EQ(diagnostics.errors.size(), 5u);
+}
+
+TEST_F(LexerTest, ScansNilCoalescingOperator) {
+    lex("a ?? b");
+
+    expectKinds({identifier, questionQuestion, identifier, endOfFile});
+    EXPECT_TRUE(diagnostics.errors.empty());
 }
 
 TEST_F(LexerTest, ScansCompoundAssignmentOperators) {

@@ -1753,6 +1753,18 @@ abcdabcd
             "42\n-2147483648\nok\n"
             0 1 2 3)
     add_joyeer_native_regression(
+            E2EExpectedReturnInference expected_return_inference
+            "16\n3\n3\n77\n"
+            0 1 2 3)
+    add_joyeer_native_regression(
+            E2EDefaultParameters default_parameters
+            "arg-a\ndef-b\narg-c\ndef-d\n40\nmake-token\ndrop-token\n7\n10\n"
+            0 1 2 3)
+    add_joyeer_native_regression(
+            E2ENilCoalescing nil_coalescing
+            "5\neval:taken\n42\n5\nmk:fb1\n11\ndrop:some\ndrop:fb1\nmk:fb2\n33\ndrop:fb2\ndrop:err\neval:after-err\n64\n"
+            0 1 2 3)
+    add_joyeer_native_regression(
             E2EQualifiedBuiltinCases qualified_builtin_cases "7\nrange\n" 0 1 2 3)
     add_joyeer_native_regression(
             E2EConsumeQualifiedCase consume_qualified_case "end\nendend\n" 0 1 2 3)
@@ -1996,10 +2008,8 @@ function(add_joyeer_deferred_regression fixture stage diagnostic)
             "deferred_${fixture}" "${diagnostic}")
 endfunction()
 
-add_joyeer_deferred_regression(coalescing parser "lexer[.]unsupported-syntax.*'[?][?]'")
 add_joyeer_deferred_regression(optional_chaining parser "lexer[.]unsupported-syntax.*'[?][.]'")
 add_joyeer_deferred_regression(interpolation parser "lexer[.]invalid-string-escape")
-add_joyeer_deferred_regression(parameter_default parser "parser[.]missing-comma.*function parameters")
 add_joyeer_deferred_regression(import_alias parser "parser[.]same-line-items")
 add_joyeer_deferred_regression(import_wildcard parser "parser[.]expected-token.*module name component")
 add_joyeer_deferred_regression(import_reexport parser "parser[.]expected-declaration.*'import'")

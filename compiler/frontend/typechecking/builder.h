@@ -30,6 +30,7 @@ private:
     // `consume` access expressions that appear where a value is stored (see permitMove).
     std::unordered_set<const syntax::Node*> permittedMoves;
     bool insideDeinit = false;
+    bool inDefaultExpression = false;
     // Calls that are direct arguments of another call, where `place_address` may appear.
     std::unordered_set<const syntax::Node*> permittedPlaceAddress;
     // Type parameters with constraints, checked for conflicting requirements once all are known.
@@ -231,14 +232,27 @@ private:
 
     // inference.cpp
     bool isOpenCaseReference(const syntax::ExprPtr& value) const;
+    int genericCallTypeStrength(const syntax::CallExprSyntax::Ptr& call) const;
+    bool isOpenGenericCall(const syntax::CallExprSyntax::Ptr& call) const;
     ArgumentInformation argumentInformation(const syntax::ExprPtr& value) const;
     bool mentionsAny(TypeId type, const std::vector<semantic::SymbolId>& parameters) const;
-    void unify(TypeId parameter, TypeId argument, Inference& inference, SourceSpan span);
+    bool allMentionedBound(
+            TypeId type,
+            const std::vector<semantic::SymbolId>& parameters,
+            const Inference& inference) const;
+    void unify(
+            TypeId parameter,
+            TypeId argument,
+            Inference& inference,
+            SourceSpan span,
+            bool reportConflict = true);
     void bindFromExpectedType(
             const semantic::Symbol& targetSymbol,
+            const TypedCallableSignature& signature,
             const std::vector<semantic::SymbolId>& parameters,
             std::optional<TypeId> expectedResult,
-            Inference& inference);
+            Inference& inference,
+            SourceSpan span);
     TypedCallableSignature inferGenericCall(
             const syntax::CallExprSyntax::Ptr& expression,
             semantic::SymbolId target,
@@ -251,13 +265,15 @@ private:
             const syntax::CallExprSyntax::Ptr& expression,
             const semantic::Symbol& targetSymbol,
             const std::vector<semantic::SymbolId>& parameters,
-            const std::vector<TypeId>& arguments);
+            const std::vector<TypeId>& arguments,
+            const std::unordered_set<semantic::SymbolId>* fromExpected = nullptr);
     void checkPendingTypeArguments();
     void checkTypeArguments(
             SourceSpan span,
             const semantic::Symbol& targetSymbol,
             const std::vector<semantic::SymbolId>& parameters,
-            const std::vector<TypeId>& arguments);
+            const std::vector<TypeId>& arguments,
+            const std::unordered_set<semantic::SymbolId>* fromExpected = nullptr);
 
     // instances.cpp
     void checkExpandingRecursion(bool typesOnly = false);
@@ -288,6 +304,15 @@ private:
     void checkLinearStructure(const syntax::StructDeclSyntax::Ptr& structure);
     void requireNoLinearDictionary(TypeId id, SourceSpan span);
     void checkTopLevelBody(const syntax::NodePtr& node);
+    void checkParameterDefaults(
+            const syntax::FunctionDeclSyntax::Ptr& function,
+            semantic::SymbolId functionSymbol,
+            const TypedCallableSignature* signature);
+    void checkDefaultExpressionAccessibility(
+            const syntax::ExprPtr& expression,
+            syntax::Visibility effectiveVisibility,
+            const std::string& ownerDescription);
+    void checkDefaultParameterCycles(const syntax::SourceFileSyntax::Ptr& root);
     void checkFunctionBody(const syntax::FunctionDeclSyntax::Ptr& function);
     TypeId checkBlock(const syntax::BlockExprSyntax::Ptr& block,
             std::optional<TypeId> expected = std::nullopt,
@@ -317,6 +342,8 @@ private:
     bool isNumericLiteral(const syntax::ExprPtr& expression) const;
     bool isEquatable(TypeId type) const;
     std::optional<TypeId> binaryResult(TokenKind op, TypeId left, TypeId right);
+    TypeId checkCoalesce(const syntax::BinaryExprSyntax::Ptr& expression,
+            std::optional<TypeId> expected);
     TypeId checkBinary(const syntax::BinaryExprSyntax::Ptr& expression,
             std::optional<TypeId> expected);
     bool isContextualNone(const syntax::ExprPtr& expression) const;

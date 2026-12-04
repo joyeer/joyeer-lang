@@ -9,3 +9,4 @@ workspace, so building the compiler and running CTest never depends on them.
 |---|---|---|
 | [`web-server/`](web-server/README.md) | A web server that serves a directory of Markdown files, with a pool of worker tasks fed through channels | Uses the provisional [TCP API](../specs/18-host.md#186-tcp-networking); verified on Windows and Linux, with macOS validation pending |
 | [`ui-m0-demo/`](ui-m0-demo/README.md) | Phase 0 (M0) Windows GPU window rendering rounded `Quad`s, borders, `ContentMask` clipping, and analytical `Shadow`s over `sokol_gfx` (D3D11) | Optional (`-DJOYEER_BUILD_UI=ON`); Windows M0 verified |
+| [`ui-m1-demo/`](ui-m1-demo/README.md) | Phase 1 (M1) responsive Flexbox sidebar + card dashboard with DirectWrite mixed Latin/CJK text shaping and GPU Glyph Atlas (`MonochromeSprite`) | Optional (`-DJOYEER_BUILD_UI=ON`); Windows M1 verified |

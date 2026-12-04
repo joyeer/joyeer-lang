@@ -81,20 +81,7 @@ Part B in M3 of [plan 0017](../plan/0017-desktop-ui-framework.md)).
 
 ### Part A: Expected-return-type generic inference (§20.4.1 amendment)
 
-When type-checking a call to a generic function `f<T1, ...>(...): R`:
-
-1. Unify non-literal arguments against parameter types as today (§20.4.1).
-2. If any type parameter remains undetermined **and** the call has an enclosing
-   expected type `E` (from a `let`/`var` annotation, `return` type, enclosing
-   call parameter, array element type, or `@collect` element type), structurally
-   unify `R` against `E` to determine remaining type parameters.
-3. If unification of arguments and `E` disagrees on any type parameter, report
-   `type-checking.conflicting-type-argument`.
-4. Then check literal and contextual-member arguments (such as `.Increment`)
-   against the substituted parameter types, exactly as today.
-
-This aligns generic function calls with generic struct/enum construction
-(§20.12.1) without adding bidirectional constraint-solver backtracking.
+> **Superseded by [decision 0044](0044-expected-return-type-generic-inference.md)** (accepted in M1). See decision 0044 for the normative unified inference rules (including order-independent Pass 1 checking, `ArgumentInformation::none` extension, one-layer `Optional` look-through, and `type-mismatch` for concrete argument precedence).
 
 ### Part B: Trailing `@collect` blocks
 

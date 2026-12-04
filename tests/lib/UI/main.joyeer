@@ -182,9 +182,284 @@ func testWindowAndGpuSubmit(): Result<Void, String> {
     return .Ok(())
 }
 
+func checkNear(actual: Float, expected: Float, label: String): Result<Void, String> {
+    let diff = actual - expected
+    if diff < -0.01 || diff > 0.01 {
+        return .Err("layout mismatch at " + label)
+    }
+    return .Ok(())
+}
+
+func testGlyphAtlasAndTextGpu(): Result<Void, String> {
+    // 1. MonochromeSprite 64-byte wire layout check.
+    var scene = UI.newScene()
+    &scene.pushMonochromeSprite(sprite: UI.MonochromeSprite(
+        bounds: UI.Rect(x: 12.0, y: 24.0, width: 16.0, height: 20.0),
+        clip: UI.Rect(x: 0.0, y: 0.0, width: 400.0, height: 300.0),
+        uv: UI.UvRect(u0: 0.1, v0: 0.2, u1: 0.3, v1: 0.4),
+        color: UI.colorRgb(r: 0.9, g: 0.8, b: 0.7)))
+    if scene.monoSpriteCount() != 1 || scene.monoSpriteBytes().count != 64 {
+        return .Err("expected 1 MonochromeSprite (64 bytes)")
+    }
+    let mb = scene.monoSpriteBytes()
+    checkFloatAt(bytes: mb, offset: 0, expected: 12.0, label: "mono.x")?
+    checkFloatAt(bytes: mb, offset: 32, expected: 0.1, label: "mono.u0")?
+    checkFloatAt(bytes: mb, offset: 48, expected: 0.9, label: "mono.r")?
+
+    // 2. Pure-Joyeer Shelf GlyphAtlas: gutter, cache hit, and full-reset eviction.
+    var atlas = UI.newGlyphAtlas(width: 64, height: 64, gutter: 1)
+    let k1 = UI.glyphCacheKey(fontFaceId: 1, glyphId: 65, sizeQuarterPx: 64)
+    let k2 = UI.glyphCacheKey(fontFaceId: 1, glyphId: 66, sizeQuarterPx: 64)
+    let k3 = UI.glyphCacheKey(fontFaceId: 1, glyphId: 67, sizeQuarterPx: 64)
+
+    let badTile = UI.AtlasTile(x: 999, y: 999, width: 0, height: 0, bearingX: 0, bearingY: 0,
+        uv: UI.UvRect(u0: 0.0, v0: 0.0, u1: 0.0, v1: 0.0), empty: true)
+    let t1 = (&atlas.insertCpuTile(key: k1, tileW: 20, tileH: 20, bearingX: 1, bearingY: 16)) ?? badTile
+    if t1.x != 1 || t1.y != 1 {
+        return .Err("first tile should start at (gutter, gutter) = (1, 1)")
+    }
+    let t2 = (&atlas.insertCpuTile(key: k2, tileW: 20, tileH: 20, bearingX: 1, bearingY: 16)) ?? badTile
+    if t2.x != 22 || t2.y != 1 {
+        return .Err("second tile must respect 1px gutter (expected x=22, y=1)")
+    }
+    // Cache hit returns identical tile without growing tile count.
+    let hit = (&atlas.insertCpuTile(key: k1, tileW: 20, tileH: 20, bearingX: 1, bearingY: 16)) ?? t2
+    if hit.x != 1 || atlas.tileCount() != 2 {
+        return .Err("atlas cache hit failed")
+    }
+    // Overflow triggers nil until resetCpu().
+    let t3 = &atlas.insertCpuTile(key: k3, tileW: 50, tileH: 50, bearingX: 0, bearingY: 40)
+    if t3 != nil {
+        return .Err("oversized remaining tile should trigger full atlas")
+    }
+    &atlas.resetCpu()
+    if atlas.evictions() != 1 || atlas.tileCount() != 0 {
+        return .Err("atlas resetCpu did not clear state")
+    }
+    let t3After = &atlas.insertCpuTile(key: k3, tileW: 50, tileH: 50, bearingX: 0, bearingY: 40)
+    if t3After == nil {
+        return .Err("tile should fit cleanly after atlas reset")
+    }
+
+    // 3. End-to-end DirectWrite shaping + GPU atlas upload + MonochromeSprite submit (Latin + CJK).
+    let opened = UI.openWindow(options: UI.WindowOptions(
+        title: "Joyeer UI M1 Text Test",
+        logicalWidth: 400,
+        logicalHeight: 200,
+        resizable: false,
+        hidden: true,
+        softwareAdapter: true))
+    var window: UI.Window
+    match consume opened {
+        .Ok(w) => { window = consume w },
+        .Err(_) => { return .Err("failed to open WARP window for text test") },
+    }
+    let tsRes = UI.createTextSystem(atlasWidth: 512, atlasHeight: 512)
+    var textSys: UI.TextSystem
+    match consume tsRes {
+        .Ok(ts) => { textSys = consume ts },
+        .Err(_) => { return .Err("failed to create TextSystem") },
+    }
+    let font = match textSys.resolveFont() {
+        .Ok(f) => f,
+        .Err(_) => { return .Err("failed to resolve system UI font") },
+    }
+    let sample = "Joyeer UI 中文测试"
+    let size1 = match &textSys.measureLine(font: font, fontSizePx: 16.0, dpiScale: 1.5, text: sample) {
+        .Ok(s) => s,
+        .Err(_) => { return .Err("measureLine failed") },
+    }
+    if size1.width <= 0.0 || size1.height <= 0.0 {
+        return .Err("measured text size must be positive")
+    }
+    // Second call hits the shaped-line cache.
+    let cachedBefore = textSys.cachedLineCount()
+    let size2 = match &textSys.measureLine(font: font, fontSizePx: 16.0, dpiScale: 1.5, text: sample) {
+        .Ok(s) => s,
+        .Err(_) => { return .Err("cached measureLine failed") },
+    }
+    if textSys.cachedLineCount() != cachedBefore || size2.width != size1.width {
+        return .Err("line shaping cache hit mismatch")
+    }
+
+    &scene.clear()
+    match &textSys.drawLine(
+        window: window,
+        scene: &scene,
+        font: font,
+        fontSizePx: 16.0,
+        dpiScale: 1.5,
+        x: 16.0,
+        y: 20.0,
+        text: sample,
+        color: UI.colorRgb(r: 1.0, g: 1.0, b: 1.0)) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err("drawLine failed") },
+    }
+    if scene.monoSpriteCount() < 10 || textSys.atlas.tileCount() < 8 {
+        return .Err("expected glyphs emitted and cached in GPU atlas")
+    }
+    match scene.submit(window: window, clearColor: UI.colorRgb8(r: 16, g: 20, b: 28)) {
+        .Ok(()) => {},
+        .Err(_) => { return .Err("frame submit with MonochromeSprites failed") },
+    }
+    consume textSys.close()
+    consume window.close()
+    return .Ok(())
+}
+
+struct MockMeasurer {
+    var widths: [Int: Float]
+    var heights: [Int: Float]
+}
+
+extension MockMeasurer: UI.LayoutMeasurer {
+    public mutating func measure(node: UI.NodeId, availableWidth: Float?, availableHeight: Float?): UI.Size? {
+        let w = self.widths.get(key: node.index)
+        let h = self.heights.get(key: node.index)
+        return match w {
+            .Some(wv) => UI.Size(width: wv, height: h ?? 20.0),
+            .None => nil,
+        }
+    }
+}
+
+func testFlexboxEngine(): Result<Void, String> {
+    // 1. Row layout with padding, gap, fixed sidebar, and flex-grow main pane.
+    var tree = UI.newLayoutTree()
+    let root = &tree.addNode(style: UI.FlexStyle(
+        direction: .Row,
+        width: .Px(800.0),
+        height: .Px(600.0),
+        gap: 16.0,
+        padding: UI.uniformEdges(width: 20.0)))
+    let sidebar = &tree.addNode(style: UI.FlexStyle(width: .Px(200.0)))
+    let mainArea = &tree.addNode(style: UI.FlexStyle(flexGrow: 1.0))
+    &tree.addChild(parent: root, child: sidebar)
+    &tree.addChild(parent: root, child: mainArea)
+    UI.computeLayoutSimple(tree: &tree, root: root, availableWidth: 800.0, availableHeight: 600.0)
+
+    let sbR = tree.layoutOf(node: sidebar)
+    let maR = tree.layoutOf(node: mainArea)
+    // Inner width = 800 - 40 = 760; sidebar = 200; gap = 16; main = 544; inner height = 560.
+    checkNear(actual: sbR.x, expected: 20.0, label: "sidebar.x")?
+    checkNear(actual: sbR.y, expected: 20.0, label: "sidebar.y")?
+    checkNear(actual: sbR.width, expected: 200.0, label: "sidebar.w")?
+    checkNear(actual: sbR.height, expected: 560.0, label: "sidebar.h")?
+    checkNear(actual: maR.x, expected: 236.0, label: "main.x")?
+    checkNear(actual: maR.width, expected: 544.0, label: "main.w")?
+    checkNear(actual: maR.height, expected: 560.0, label: "main.h")?
+
+    // 2. FlexGrow + Min/Max iterative clamping freeze loop.
+    &tree.clear()
+    let r2 = &tree.addNode(style: UI.FlexStyle(direction: .Row, width: .Px(300.0), height: .Px(100.0)))
+    let c1 = &tree.addNode(style: UI.FlexStyle(maxWidth: .Px(80.0), flexGrow: 1.0))
+    let c2 = &tree.addNode(style: UI.FlexStyle(flexGrow: 1.0))
+    &tree.addChild(parent: r2, child: c1)
+    &tree.addChild(parent: r2, child: c2)
+    UI.computeLayoutSimple(tree: &tree, root: r2, availableWidth: 300.0, availableHeight: 100.0)
+    checkNear(actual: tree.layoutOf(node: c1).width, expected: 80.0, label: "clamped c1.w")?
+    checkNear(actual: tree.layoutOf(node: c2).width, expected: 220.0, label: "remaining c2.w")?
+
+    // 3. FlexShrink + minWidth clamping.
+    &tree.clear()
+    let r3 = &tree.addNode(style: UI.FlexStyle(direction: .Row, width: .Px(200.0), height: .Px(50.0)))
+    let s1 = &tree.addNode(style: UI.FlexStyle(width: .Px(150.0), minWidth: .Px(120.0), flexShrink: 1.0))
+    let s2 = &tree.addNode(style: UI.FlexStyle(width: .Px(150.0), flexShrink: 1.0))
+    &tree.addChild(parent: r3, child: s1)
+    &tree.addChild(parent: r3, child: s2)
+    UI.computeLayoutSimple(tree: &tree, root: r3, availableWidth: 200.0, availableHeight: 50.0)
+    checkNear(actual: tree.layoutOf(node: s1).width, expected: 120.0, label: "shrink min s1.w")?
+    checkNear(actual: tree.layoutOf(node: s2).width, expected: 80.0, label: "shrink s2.w")?
+
+    // 4. JustifyContent (SpaceBetween, Center, End, SpaceAround) + AlignItems/AlignSelf + Percent.
+    &tree.clear()
+    let r4 = &tree.addNode(style: UI.FlexStyle(
+        direction: .Row,
+        width: .Px(400.0),
+        height: .Px(100.0),
+        justify: .SpaceBetween,
+        alignItems: .Center))
+    let j1 = &tree.addNode(style: UI.FlexStyle(width: .Percent(25.0), height: .Px(40.0)))
+    let j2 = &tree.addNode(style: UI.FlexStyle(width: .Px(100.0), height: .Px(20.0), alignSelf: .End))
+    &tree.addChild(parent: r4, child: j1)
+    &tree.addChild(parent: r4, child: j2)
+    UI.computeLayoutSimple(tree: &tree, root: r4, availableWidth: 400.0, availableHeight: 100.0)
+    checkNear(actual: tree.layoutOf(node: j1).x, expected: 0.0, label: "spaceBetween j1.x")?
+    checkNear(actual: tree.layoutOf(node: j1).y, expected: 30.0, label: "center j1.y")?
+    checkNear(actual: tree.layoutOf(node: j1).width, expected: 100.0, label: "percent j1.w")?
+    checkNear(actual: tree.layoutOf(node: j2).x, expected: 300.0, label: "spaceBetween j2.x")?
+    checkNear(actual: tree.layoutOf(node: j2).y, expected: 80.0, label: "alignSelf end j2.y")?
+
+    // 5. Absolute positioning with Inset does not affect relative siblings.
+    &tree.clear()
+    let r5 = &tree.addNode(style: UI.FlexStyle(
+        direction: .Column,
+        width: .Px(300.0),
+        height: .Px(200.0),
+        padding: UI.uniformEdges(width: 10.0)))
+    let flow = &tree.addNode(style: UI.FlexStyle(height: .Px(40.0)))
+    let badge = &tree.addNode(style: UI.FlexStyle(
+        position: .Absolute,
+        width: .Px(60.0),
+        height: .Px(24.0),
+        inset: UI.Inset(top: 12.0, right: 16.0)))
+    &tree.addChild(parent: r5, child: flow)
+    &tree.addChild(parent: r5, child: badge)
+    UI.computeLayoutSimple(tree: &tree, root: r5, availableWidth: 300.0, availableHeight: 200.0)
+    checkNear(actual: tree.layoutOf(node: flow).y, expected: 10.0, label: "flow unaffected")?
+    checkNear(actual: tree.layoutOf(node: badge).x, expected: 224.0, label: "abs badge.x")?
+    checkNear(actual: tree.layoutOf(node: badge).y, expected: 12.0, label: "abs badge.y")?
+
+    // 6. Leaf measurement callback (MockMeasurer) + Auto container sizing.
+    &tree.clear()
+    let r6 = &tree.addNode(style: UI.FlexStyle(
+        direction: .Column,
+        width: .Px(400.0),
+        height: .Px(200.0),
+        alignItems: .Start))
+    let card = &tree.addNode(style: UI.FlexStyle(
+        direction: .Column,
+        padding: UI.uniformEdges(width: 12.0)))
+    let labelNode = &tree.addNode(style: UI.FlexStyle())
+    &tree.addChild(parent: r6, child: card)
+    &tree.addChild(parent: card, child: labelNode)
+    var measurer = MockMeasurer(widths: [:], heights: [:])
+    &measurer.widths[labelNode.index] = 140.0
+    &measurer.heights[labelNode.index] = 22.0
+    UI.computeLayout(
+        tree: &tree, root: r6,
+        availableWidth: 400.0, availableHeight: 200.0,
+        dpiScale: 1.0, measurer: &measurer)
+    checkNear(actual: tree.layoutOf(node: card).width, expected: 164.0, label: "auto card.w")?
+    checkNear(actual: tree.layoutOf(node: card).height, expected: 46.0, label: "auto card.h")?
+    checkNear(actual: tree.layoutOf(node: labelNode).x, expected: 12.0, label: "label.x")?
+    checkNear(actual: tree.layoutOf(node: labelNode).width, expected: 140.0, label: "label.w")?
+
+    // 7. Physical DPI edge rounding: 3 equal flex children in 100px at 1.5x DPI have zero cracks.
+    &tree.clear()
+    let r7 = &tree.addNode(style: UI.FlexStyle(direction: .Row, width: .Px(100.0), height: .Px(30.0)))
+    let d1 = &tree.addNode(style: UI.FlexStyle(flexGrow: 1.0))
+    let d2 = &tree.addNode(style: UI.FlexStyle(flexGrow: 1.0))
+    let d3 = &tree.addNode(style: UI.FlexStyle(flexGrow: 1.0))
+    &tree.addChild(parent: r7, child: d1)
+    &tree.addChild(parent: r7, child: d2)
+    &tree.addChild(parent: r7, child: d3)
+    UI.computeLayoutSimple(tree: &tree, root: r7, availableWidth: 100.0, availableHeight: 30.0, dpiScale: 1.5)
+    let dr1 = tree.layoutOf(node: d1)
+    let dr2 = tree.layoutOf(node: d2)
+    let dr3 = tree.layoutOf(node: d3)
+    checkNear(actual: dr1.x + dr1.width, expected: dr2.x, label: "dpi edge 1==2")?
+    checkNear(actual: dr2.x + dr2.width, expected: dr3.x, label: "dpi edge 2==3")?
+    checkNear(actual: dr3.x + dr3.width, expected: 100.0, label: "dpi edge 3==100")?
+    return .Ok(())
+}
+
 func runAll(): Result<Void, String> {
     testWireLayouts()?
     testWindowAndGpuSubmit()?
+    testGlyphAtlasAndTextGpu()?
+    testFlexboxEngine()?
     return .Ok(())
 }
 
@@ -192,7 +467,7 @@ func main(args: [String]): Int {
     if args.count < 0 { return 1 }
     return match runAll() {
         .Ok(()) => {
-            print(value: "UI M0 tests passed")
+            print(value: "UI M1 tests passed")
             0
         },
         .Err(message) => {

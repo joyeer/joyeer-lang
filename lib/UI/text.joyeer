@@ -1,0 +1,254 @@
+import UI.PlatformHAL
+
+// Pure-Joyeer text shaping cache and MonochromeSprite text emission (docs/impl/ui.md §2.3 & §4).
+
+public enum FontStyle {
+    Normal,
+    Italic,
+}
+
+public let fontWeightRegular: UInt32 = 400
+public let fontWeightMedium: UInt32 = 500
+public let fontWeightSemiBold: UInt32 = 600
+public let fontWeightBold: UInt32 = 700
+
+public struct FontId {
+    public let raw: Int32
+}
+
+public struct LineMetrics {
+    public let advanceWidth: Float
+    public let ascent: Float
+    public let descent: Float
+    public let lineGap: Float
+
+    public func lineHeight(): Float {
+        return self.ascent + self.descent + self.lineGap
+    }
+}
+
+public struct ShapedGlyph {
+    public let fontFaceId: UInt32
+    public let glyphId: UInt32
+    public let x: Float
+    public let y: Float
+    public let advance: Float
+    public let utf8Offset: UInt32
+}
+
+public struct ShapedLine {
+    public let metrics: LineMetrics
+    public let glyphs: [ShapedGlyph]
+}
+
+func formatIntKey(value: Int): String {
+    if value == 0 { return "0" }
+    var v = value
+    var out = ""
+    if v < 0 {
+        out = "-"
+        v = 0 - v
+    }
+    let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+    var rev: [String] = []
+    while v > 0 {
+        let d = v % 10
+        &rev.append(element: digits[d])
+        v = v / 10
+    }
+    var i = rev.count - 1
+    while i >= 0 {
+        out = out + rev[i]
+        i -= 1
+    }
+    return out
+}
+
+func makeLineCacheKey(fontId: Int32, fontSizePx: Float, dpiScale: Float, text: String): String {
+    let q = quantizeQuarterPx(fontSizePx: fontSizePx, dpiScale: dpiScale)
+    return formatIntKey(value: fontId as Int) + ":" + formatIntKey(value: q as Int) + ":" + text
+}
+
+func roundToPhysical(logical: Float, dpiScale: Float): Float {
+    let px = logical * dpiScale
+    if px >= 0.0 {
+        return (((px + 0.5) as Int) as Float)
+    }
+    return (((px - 0.5) as Int) as Float)
+}
+
+// Noncopyable text shaping & glyph-atlas coordinator.
+public struct TextSystem {
+    var native: UI.PlatformHAL.NativeTextEngine
+    public var atlas: GlyphAtlas
+    var lineCache: [ShapedLine]
+    var lineCacheLookup: [String: Int]
+    let maxCachedLines: Int
+
+    public func cachedLineCount(): Int {
+        return self.lineCache.count
+    }
+
+    public mutating func clearLineCache(): Void {
+        &self.lineCache = []
+        &self.lineCacheLookup = [:]
+    }
+
+    public func resolveFont(
+        family: String = "",
+        weight: UInt32 = 400,
+        style: FontStyle = .Normal): Result<FontId, WindowError> {
+        let styleCode = match style {
+            .Normal => UI.PlatformHAL.fontStyleNormal,
+            .Italic => UI.PlatformHAL.fontStyleItalic,
+        }
+        return match self.native.resolveFont(family: family, weight: weight, style: styleCode) {
+            .Ok(id) => .Ok(FontId(raw: id)),
+            .Err(err) => .Err(mapHalError(error: err)),
+        }
+    }
+
+    public mutating func shapeLine(
+        font: FontId,
+        fontSizePx: Float,
+        dpiScale: Float,
+        text: String): Result<ShapedLine, WindowError> {
+        let key = makeLineCacheKey(
+            fontId: font.raw, fontSizePx: fontSizePx, dpiScale: dpiScale, text: text)
+        match self.lineCacheLookup.get(key: key) {
+            .Some(idx) => { return .Ok(self.lineCache[idx]) },
+            .None => {},
+        }
+
+        let shaped = match self.native.shapeLine(
+            fontId: font.raw, fontSizePx: fontSizePx, dpiScale: dpiScale, text: text) {
+            .Ok(s) => s,
+            .Err(err) => { return .Err(mapHalError(error: err)) },
+        }
+
+        var glyphs: [ShapedGlyph] = []
+        var i = 0
+        while i < shaped.glyphs.count {
+            let g = shaped.glyphs[i]
+            &glyphs.append(element: ShapedGlyph(
+                fontFaceId: g.fontFaceId,
+                glyphId: g.glyphId,
+                x: g.x,
+                y: g.y,
+                advance: g.advance,
+                utf8Offset: g.utf8Offset))
+            i += 1
+        }
+        let line = ShapedLine(
+            metrics: LineMetrics(
+                advanceWidth: shaped.metrics.advanceWidth,
+                ascent: shaped.metrics.ascent,
+                descent: shaped.metrics.descent,
+                lineGap: shaped.metrics.lineGap),
+            glyphs: glyphs)
+
+        if self.lineCache.count >= self.maxCachedLines {
+            &self.clearLineCache()
+        }
+        let idx = self.lineCache.count
+        &self.lineCache.append(element: line)
+        &self.lineCacheLookup[key] = idx
+        return .Ok(line)
+    }
+
+    public mutating func measureLine(
+        font: FontId,
+        fontSizePx: Float,
+        dpiScale: Float,
+        text: String): Result<Size, WindowError> {
+        let line = (&self.shapeLine(
+            font: font, fontSizePx: fontSizePx, dpiScale: dpiScale, text: text))?
+        return .Ok(Size(width: line.metrics.advanceWidth, height: line.metrics.lineHeight()))
+    }
+
+    // Shapes `text`, uploads any missing glyphs into `self.atlas`, and emits physical-pixel
+    // `MonochromeSprite`s into `scene` positioned at top-left `(x, y)` in logical pixels.
+    public mutating func drawLine(
+        window: borrowing Window,
+        scene: inout Scene,
+        font: FontId,
+        fontSizePx: Float,
+        dpiScale: Float,
+        x: Float,
+        y: Float,
+        text: String,
+        color: Color,
+        clip: Rect = unclippedRect()): Result<LineMetrics, WindowError> {
+        let line = (&self.shapeLine(
+            font: font, fontSizePx: fontSizePx, dpiScale: dpiScale, text: text))?
+        let sizeQ = quantizeQuarterPx(fontSizePx: fontSizePx, dpiScale: dpiScale)
+        let baselineY = y + line.metrics.ascent
+        let physClip = clip.scaled(scale: dpiScale)
+
+        var i = 0
+        while i < line.glyphs.count {
+            let g = line.glyphs[i]
+            let gKey = glyphCacheKey(
+                fontFaceId: g.fontFaceId, glyphId: g.glyphId, sizeQuarterPx: sizeQ)
+            var tileOpt = self.atlas.lookupTile(key: gKey)
+            let tile = match tileOpt {
+                .Some(t) => t,
+                .None => {
+                    let rast = match self.native.rasterizeGlyph(
+                        fontFaceId: g.fontFaceId,
+                        glyphId: g.glyphId,
+                        fontSizePx: fontSizePx,
+                        dpiScale: dpiScale) {
+                        .Ok(r) => r,
+                        .Err(err) => { return .Err(mapHalError(error: err)) },
+                    }
+                    (&self.atlas.uploadGlyph(
+                        window: window,
+                        key: gKey,
+                        tileW: rast.width,
+                        tileH: rast.height,
+                        bearingX: rast.bearingX,
+                        bearingY: rast.bearingY,
+                        pixels: rast.pixels))?
+                },
+            }
+
+            if !tile.empty && tile.width > 0 && tile.height > 0 {
+                let gx = roundToPhysical(logical: x + g.x, dpiScale: dpiScale) + (tile.bearingX as Float)
+                let gy = roundToPhysical(logical: baselineY + g.y, dpiScale: dpiScale) - (tile.bearingY as Float)
+                &scene.pushMonochromeSprite(sprite: MonochromeSprite(
+                    bounds: Rect(
+                        x: gx,
+                        y: gy,
+                        width: tile.width as Float,
+                        height: tile.height as Float),
+                    clip: physClip,
+                    uv: tile.uv,
+                    color: color))
+            }
+            i += 1
+        }
+        return .Ok(line.metrics)
+    }
+
+    public consuming func close(): Void {
+        consume self.native.close()
+    }
+}
+
+public func createTextSystem(
+    atlasWidth: UInt32 = 2048,
+    atlasHeight: UInt32 = 2048,
+    maxCachedLines: Int = 512): Result<TextSystem, WindowError> {
+    var native: UI.PlatformHAL.NativeTextEngine
+    match UI.PlatformHAL.createNativeTextEngine() {
+        .Ok(eng) => { native = consume eng },
+        .Err(err) => { return .Err(mapHalError(error: err)) },
+    }
+    return .Ok(TextSystem(
+        native: consume native,
+        atlas: newGlyphAtlas(width: atlasWidth, height: atlasHeight),
+        lineCache: [],
+        lineCacheLookup: [:],
+        maxCachedLines: maxCachedLines))
+}

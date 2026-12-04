@@ -57,8 +57,22 @@ std::optional<ir::Value> Builder::lowerCall(const syntax::CallExprSyntax::Ptr& e
         const auto* generic = model->genericCall(expression);
         const auto* declared = model->callable(*target);
         const auto* parameters = generic == nullptr ? nullptr : model->genericParameters(generic->callee);
-        const bool diverges = std::any_of(expression->arguments.begin(), expression->arguments.end(),
+        bool diverges = std::any_of(expression->arguments.begin(), expression->arguments.end(),
                 [&](const auto& argument) { return typeOf(argument->value) == model->types().neverType(); });
+        if (!diverges && targetSymbol != nullptr && targetSymbol->callable.has_value()) {
+            for (const auto& param : targetSymbol->callable->parameters) {
+                if (param.required || !param.declaration.has_value()) continue;
+                const auto declNode = model->semanticModel()->node(*param.declaration);
+                if (declNode != nullptr && declNode->kind == syntax::Kind::parameterDecl) {
+                    const auto pDecl = std::static_pointer_cast<syntax::ParameterDeclSyntax>(declNode);
+                    if (pDecl->defaultValue != nullptr &&
+                        model->typeOf(pDecl->defaultValue) == model->types().neverType()) {
+                        diverges = true;
+                        break;
+                    }
+                }
+            }
+        }
         if (!diverges || targetSymbol == nullptr || !targetSymbol->callable.has_value() ||
             declared == nullptr || parameters == nullptr || parameters->size() != generic->arguments.size() ||
             declared->parameters.size() != targetSymbol->callable->parameters.size()) {
@@ -86,14 +100,54 @@ std::optional<ir::Value> Builder::lowerCall(const syntax::CallExprSyntax::Ptr& e
         }
     }
 
-    // A method's receiver is the callee's first IR parameter, ahead of the
-    // written arguments, and follows the same access convention as any other.
-    struct Operand {
-        syntax::ExprPtr value;
-        SourceSpan span;
-    };
-    std::vector<Operand> operands;
-    if (targetSymbol != nullptr && targetSymbol->kind == semantic::SymbolKind::method) {
+    // Build generic substitution for the callee if it is a generic function or generic-type method,
+    // so omitted default expressions evaluate with the concrete call's type arguments (decision 0045).
+    std::unordered_map<semantic::SymbolId, typing::TypeId> calleeSubstitution;
+    bool hasCalleeSubstitution = false;
+    if (const auto* generic = model->genericCall(expression)) {
+        if (const auto* genericParams = model->genericParameters(generic->callee);
+            genericParams != nullptr && genericParams->size() == generic->arguments.size()) {
+            for (size_t index = 0; index < genericParams->size(); ++index) {
+                calleeSubstitution.emplace((*genericParams)[index], substituted(generic->arguments[index]));
+            }
+            hasCalleeSubstitution = true;
+        }
+    }
+
+    // Map supplied labeled arguments to parameter indices so supplied arguments and omitted
+    // defaults evaluate in interleaved parameter declaration order (decision 0045).
+    const size_t receivers = targetSymbol != nullptr && targetSymbol->kind == semantic::SymbolKind::method ? 1 : 0;
+    const size_t paramCount = targetSymbol != nullptr && targetSymbol->callable.has_value()
+            ? targetSymbol->callable->parameters.size()
+            : expression->arguments.size();
+    std::vector<std::optional<size_t>> argForParam(paramCount, std::nullopt);
+    if (targetSymbol != nullptr && targetSymbol->callable.has_value()) {
+        const auto& callableParams = targetSymbol->callable->parameters;
+        for (size_t argIndex = 0; argIndex < expression->arguments.size(); ++argIndex) {
+            const auto& argument = expression->arguments[argIndex];
+            if (argument->label != nullptr) {
+                for (size_t pIdx = 0; pIdx < callableParams.size(); ++pIdx) {
+                    if (callableParams[pIdx].label.has_value() &&
+                        *callableParams[pIdx].label == argument->label->rawValue) {
+                        argForParam[pIdx] = argIndex;
+                        break;
+                    }
+                }
+            } else if (argIndex < paramCount) {
+                argForParam[argIndex] = argIndex;
+            }
+        }
+    } else {
+        for (size_t argIndex = 0; argIndex < expression->arguments.size(); ++argIndex) {
+            argForParam[argIndex] = argIndex;
+        }
+    }
+
+    std::vector<ir::ValueId> arguments;
+    std::vector<ir::Value> consumedArguments;
+    const auto& parameters = calleeId.has_value() ? module->functions[*calleeId].parameters : divergingParameters;
+
+    if (receivers == 1) {
         if (expression->callee->kind != syntax::Kind::memberExpr) {
             report(
                     DiagnosticId::unsupportedSyntax,
@@ -103,30 +157,81 @@ std::optional<ir::Value> Builder::lowerCall(const syntax::CallExprSyntax::Ptr& e
         }
         const auto member =
                 std::static_pointer_cast<syntax::MemberExprSyntax>(expression->callee);
-        operands.push_back({member->base, member->base->span});
-    }
-    for (const auto& argument : expression->arguments) {
-        operands.push_back({argument->value, argument->span});
-    }
-
-    std::vector<ir::ValueId> arguments;
-    std::vector<ir::Value> consumedArguments;
-    const auto& parameters = calleeId.has_value() ? module->functions[*calleeId].parameters : divergingParameters;
-    const size_t receivers = targetSymbol != nullptr && targetSymbol->kind == semantic::SymbolKind::method ? 1 : 0;
-    for (size_t index = 0; index < operands.size(); ++index) {
-        const auto& operand = operands[index];
-        const auto* parameter = index < parameters.size() ? &parameters[index] : nullptr;
+        const auto* parameter = !parameters.empty() ? &parameters[0] : nullptr;
         const auto value = lowerCallOperand(
-                operand.value,
-                operand.span,
+                member->base,
+                member->base->span,
                 parameter != nullptr && parameter->value.category == ir::ValueCategory::address,
                 parameter != nullptr && parameter->isConsuming,
                 parameter != nullptr && !parameter->acceptsAnyType
                         ? std::optional<typing::TypeId>(parameter->value.type)
                         : std::nullopt,
                 consumedArguments,
-                index < receivers || !model->isOwnedArgumentContext(*target, index - receivers) ||
-                        movesArgument(*expression->arguments[index - receivers]));
+                true);
+        if (!value.has_value()) return std::nullopt;
+        arguments.push_back(value->id);
+    }
+
+    for (size_t pIdx = 0; pIdx < paramCount; ++pIdx) {
+        const size_t irIndex = receivers + pIdx;
+        const auto* parameter = irIndex < parameters.size() ? &parameters[irIndex] : nullptr;
+        const bool expectsAddress = parameter != nullptr && parameter->value.category == ir::ValueCategory::address;
+        const bool consumesValue = parameter != nullptr && parameter->isConsuming;
+        const auto paramType = parameter != nullptr && !parameter->acceptsAnyType
+                ? std::optional<typing::TypeId>(parameter->value.type)
+                : std::nullopt;
+
+        if (argForParam[pIdx].has_value()) {
+            const auto& argument = expression->arguments[*argForParam[pIdx]];
+            const auto value = lowerCallOperand(
+                    argument->value,
+                    argument->span,
+                    expectsAddress,
+                    consumesValue,
+                    paramType,
+                    consumedArguments,
+                    !model->isOwnedArgumentContext(*target, pIdx) || movesArgument(*argument));
+            if (!value.has_value()) return std::nullopt;
+            arguments.push_back(value->id);
+            continue;
+        }
+
+        // Omitted parameter: evaluate its default expression at the call site.
+        const auto declId = targetSymbol != nullptr && targetSymbol->callable.has_value() &&
+                pIdx < targetSymbol->callable->parameters.size()
+                ? targetSymbol->callable->parameters[pIdx].declaration
+                : std::optional<semantic::NodeId>();
+        const auto declNode = declId.has_value()
+                ? model->semanticModel()->node(*declId)
+                : syntax::NodePtr();
+        if (declNode == nullptr || declNode->kind != syntax::Kind::parameterDecl) {
+            report(DiagnosticId::missingSymbol, expression->span,
+                   "omitted parameter has no default expression");
+            return std::nullopt;
+        }
+        const auto paramDecl = std::static_pointer_cast<syntax::ParameterDeclSyntax>(declNode);
+        if (paramDecl->defaultValue == nullptr) {
+            report(DiagnosticId::missingSymbol, expression->span,
+                   "omitted parameter has no default expression");
+            return std::nullopt;
+        }
+        const auto previousDefaultSpan = defaultEvalSpan;
+        const auto previousSubstitution = activeSubstitution;
+        const auto* previousNoncopyableSpans = currentNoncopyableSpans;
+        defaultEvalSpan = expression->span;
+        if (hasCalleeSubstitution) activeSubstitution = &calleeSubstitution;
+        currentNoncopyableSpans = nullptr;
+        const auto value = lowerCallOperand(
+                paramDecl->defaultValue,
+                paramDecl->defaultValue->span,
+                expectsAddress,
+                consumesValue,
+                paramType,
+                consumedArguments,
+                true);
+        currentNoncopyableSpans = previousNoncopyableSpans;
+        activeSubstitution = previousSubstitution;
+        defaultEvalSpan = previousDefaultSpan;
         if (!value.has_value()) return std::nullopt;
         arguments.push_back(value->id);
     }
@@ -319,8 +424,11 @@ std::optional<ir::Value> Builder::lowerStructConstruction(
         return std::nullopt;
     }
 
-    std::vector<std::optional<ir::Value>> fieldValues(structure->fields.size());
-    for (const auto& argument : expression->arguments) {
+    // Map supplied labeled arguments to fields, then evaluate supplied arguments and omitted field
+    // defaults in interleaved field declaration order (decision 0045 S1).
+    std::vector<std::optional<size_t>> argForField(structure->fields.size(), std::nullopt);
+    for (size_t argIndex = 0; argIndex < expression->arguments.size(); ++argIndex) {
+        const auto& argument = expression->arguments[argIndex];
         if (argument->label == nullptr) continue;
         const auto field = std::find_if(
                 structure->fields.begin(),
@@ -329,15 +437,32 @@ std::optional<ir::Value> Builder::lowerStructConstruction(
                     return candidate.name == argument->label->rawValue;
                 });
         if (field == structure->fields.end()) continue;
-        const auto value = prepareOperand(
-                argument->value, field->type, movesArgument(*argument));
-        if (!value.has_value()) return std::nullopt;
-        fieldValues[static_cast<size_t>(
-                std::distance(structure->fields.begin(), field))] = *value;
+        argForField[static_cast<size_t>(std::distance(structure->fields.begin(), field))] = argIndex;
     }
 
+    std::unordered_map<semantic::SymbolId, typing::TypeId> structSubstitution;
+    bool hasStructSubstitution = false;
+    if (const auto* typeRecord = model->types().type(*type);
+        typeRecord != nullptr && !typeRecord->arguments.empty()) {
+        if (const auto* genericParams = model->genericParameters(structure->symbol);
+            genericParams != nullptr && genericParams->size() == typeRecord->arguments.size()) {
+            for (size_t i = 0; i < genericParams->size(); ++i) {
+                structSubstitution.emplace((*genericParams)[i], typeRecord->arguments[i]);
+            }
+            hasStructSubstitution = true;
+        }
+    }
+
+    std::vector<std::optional<ir::Value>> fieldValues(structure->fields.size());
     for (size_t index = 0; index < fieldValues.size(); ++index) {
-        if (fieldValues[index].has_value()) continue;
+        if (argForField[index].has_value()) {
+            const auto& argument = expression->arguments[*argForField[index]];
+            const auto value = prepareOperand(
+                    argument->value, structure->fields[index].type, movesArgument(*argument));
+            if (!value.has_value()) return std::nullopt;
+            fieldValues[index] = *value;
+            continue;
+        }
         if (structure->fields[index].name == ir::liveFieldName) {
             auto live = makeInstruction(ir::Opcode::literal, expression->span, true);
             live.integerValue = 1;
@@ -363,9 +488,19 @@ std::optional<ir::Value> Builder::lowerStructConstruction(
         }
         const auto fieldDeclaration =
                 std::static_pointer_cast<syntax::StructFieldDeclSyntax>(declaration);
+        const auto previousDefaultSpan = defaultEvalSpan;
+        const auto previousSubstitution = activeSubstitution;
+        const auto* previousNoncopyableSpans = currentNoncopyableSpans;
+        defaultEvalSpan = expression->span;
+        if (hasStructSubstitution) activeSubstitution = &structSubstitution;
+        currentNoncopyableSpans = nullptr;
         const auto value = prepareOperand(
                 fieldDeclaration->initializer, structure->fields[index].type);
+        currentNoncopyableSpans = previousNoncopyableSpans;
+        activeSubstitution = previousSubstitution;
+        defaultEvalSpan = previousDefaultSpan;
         if (!value.has_value()) {
+            if (currentBlockTerminated()) return std::nullopt;
             report(
                     DiagnosticId::unsupportedSyntax,
                     fieldDeclaration->span,

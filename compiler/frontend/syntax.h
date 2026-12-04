@@ -299,6 +299,7 @@ struct ParameterDeclSyntax final : Node {
     Token::Ptr name;
     Token::Ptr accessKeyword;
     TypePtr type;
+    ExprPtr defaultValue;
     // True only for the implicit `self` parameter the parser inserts first in
     // every method. Its access effect is the method's receiver effect.
     bool isReceiver = false;
@@ -307,12 +308,14 @@ struct ParameterDeclSyntax final : Node {
                         Token::Ptr label,
                         Token::Ptr name,
                         Token::Ptr accessKeyword,
-                        TypePtr type):
+                        TypePtr type,
+                        ExprPtr defaultValue = nullptr):
             Node(Kind::parameterDecl, span),
             label(std::move(label)),
             name(std::move(name)),
             accessKeyword(std::move(accessKeyword)),
-            type(std::move(type)) {}
+            type(std::move(type)),
+            defaultValue(std::move(defaultValue)) {}
 
     [[nodiscard]] AccessEffect accessEffect() const {
         if (accessKeyword == nullptr) return AccessEffect::borrowing;

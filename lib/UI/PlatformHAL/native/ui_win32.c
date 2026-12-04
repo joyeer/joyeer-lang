@@ -929,27 +929,16 @@ int32_t joyeer_ui_window_wake_up(int64_t handle) {
 int32_t joyeer_ui_atlas_create(
     int64_t window, uint32_t atlas_id,
     uint32_t width, uint32_t height, uint32_t format) {
-    (void)atlas_id;
-    (void)width;
-    (void)height;
-    (void)format;
     if (!joyeer_ui_internal_lookup_window(window)) return JOYEER_UI_ERR_INVALID_HANDLE;
-    return JOYEER_UI_ERR_UNSUPPORTED;
+    return joyeer_ui_internal_atlas_create(atlas_id, width, height, format);
 }
 
 int32_t joyeer_ui_atlas_upload(
     int64_t window, uint32_t atlas_id,
     uint32_t x, uint32_t y, uint32_t width, uint32_t height,
     const uint8_t* pixels, int64_t pixels_len) {
-    (void)atlas_id;
-    (void)x;
-    (void)y;
-    (void)width;
-    (void)height;
-    (void)pixels;
-    (void)pixels_len;
     if (!joyeer_ui_internal_lookup_window(window)) return JOYEER_UI_ERR_INVALID_HANDLE;
-    return JOYEER_UI_ERR_UNSUPPORTED;
+    return joyeer_ui_internal_atlas_upload(atlas_id, x, y, width, height, pixels, pixels_len);
 }
 
 int32_t joyeer_ui_frame_submit(

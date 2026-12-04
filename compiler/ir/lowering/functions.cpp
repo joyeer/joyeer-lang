@@ -67,17 +67,23 @@ std::optional<ir::FunctionId> Builder::demandFunction(semantic::SymbolId symbol)
     if (const auto found = functions.find(symbol); found != functions.end()) return found->second;
     const auto declaration = deferredPreludeFunctions.find(symbol);
     if (declaration == deferredPreludeFunctions.end()) return std::nullopt;
-    // A non-generic function: collected outside the instance being lowered, if any.
+    // A non-generic function: collected outside the instance and default-eval context being lowered.
     const auto* instance = currentInstance;
     const auto instanceIndex = currentInstanceIndex;
+    const auto* prevActiveSub = activeSubstitution;
+    const auto prevDefaultSpan = defaultEvalSpan;
     currentInstance = nullptr;
     currentInstanceIndex.reset();
+    activeSubstitution = nullptr;
+    defaultEvalSpan.reset();
     const auto before = module->functions.size();
     // Callers up the stack hold references into the functions: the room reserved after collection must remain.
     assert(module->functions.size() < module->functions.capacity());
     collectFunction(declaration->second);
     currentInstance = instance;
     currentInstanceIndex = instanceIndex;
+    activeSubstitution = prevActiveSub;
+    defaultEvalSpan = prevDefaultSpan;
     if (module->functions.size() == before) return std::nullopt;
     const auto id = static_cast<ir::FunctionId>(before);
     if (!module->functions[id].isExternal) pendingPreludeBodies.emplace_back(declaration->second, id);

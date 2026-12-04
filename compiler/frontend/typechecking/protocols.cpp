@@ -30,6 +30,14 @@ void TypeCheckingBuilder::resolveProtocol(const syntax::ProtocolDeclSyntax::Ptr&
             report(TypeCheckingDiagnosticId::invalidProtocolMember, requirement->span,
                    "a protocol requirement has no visibility modifier; it has the protocol's");
         }
+        for (const auto& parameter : requirement->parameters) {
+            if (parameter != nullptr && parameter->defaultValue != nullptr) {
+                report(TypeCheckingDiagnosticId::invalidProtocolMember,
+                       parameter->defaultValue->span,
+                       "a protocol requirement cannot declare a default parameter value (spec 20.2)",
+                       "remove the default value from the protocol requirement");
+            }
+        }
         resolveGenericParameters(requirement, TypeCheckingDiagnosticId::invalidProtocolMember);
         resolveFunction(requirement);
     }

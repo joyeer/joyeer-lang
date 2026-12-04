@@ -4,6 +4,12 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi.h>
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -40,12 +46,21 @@ extern "C" {
 #define JOYEER_UI_MOUSE_RIGHT  1u
 #define JOYEER_UI_MOUSE_MIDDLE 2u
 
-#define JOYEER_UI_METRICS_BYTES     20
-#define JOYEER_UI_EVENT_BYTES       32
-#define JOYEER_UI_QUAD_BYTES        96
-#define JOYEER_UI_SHADOW_BYTES      64
-#define JOYEER_UI_MONO_SPRITE_BYTES 64
-#define JOYEER_UI_POLY_SPRITE_BYTES 64
+#define JOYEER_UI_METRICS_BYTES      20
+#define JOYEER_UI_EVENT_BYTES        32
+#define JOYEER_UI_QUAD_BYTES         96
+#define JOYEER_UI_SHADOW_BYTES       64
+#define JOYEER_UI_MONO_SPRITE_BYTES  64
+#define JOYEER_UI_POLY_SPRITE_BYTES  64
+#define JOYEER_UI_TEXT_METRICS_BYTES 16
+#define JOYEER_UI_SHAPED_GLYPH_BYTES 24
+#define JOYEER_UI_GLYPH_INFO_BYTES   16
+
+#define JOYEER_UI_ATLAS_FORMAT_R8    1u
+#define JOYEER_UI_ATLAS_FORMAT_BGRA8 2u
+
+#define JOYEER_UI_FONT_STYLE_NORMAL  0u
+#define JOYEER_UI_FONT_STYLE_ITALIC  1u
 
 int64_t joyeer_ui_window_create(
     const uint8_t* title_utf8, int64_t title_len,
@@ -81,11 +96,29 @@ int32_t joyeer_ui_frame_submit(
 
 float joyeer_ui_bits_to_f32(uint32_t bits);
 
-#ifdef _WIN32
+int64_t joyeer_ui_text_create(void);
+void joyeer_ui_text_destroy(int64_t engine);
 
-#include <windows.h>
-#include <d3d11.h>
-#include <dxgi.h>
+int32_t joyeer_ui_text_resolve_font(
+    int64_t engine,
+    const uint8_t* family_utf8, int64_t family_len,
+    uint32_t weight, uint32_t style);
+
+int32_t joyeer_ui_text_shape_line(
+    int64_t engine,
+    int32_t font_id, float font_size_px, float dpi_scale,
+    const uint8_t* text_utf8, int64_t text_len,
+    uint8_t* out_metrics_16b,
+    uint8_t* out_glyphs, int32_t max_glyphs);
+
+int32_t joyeer_ui_text_rasterize_glyph(
+    int64_t engine,
+    uint32_t font_face_id, uint32_t glyph_id,
+    float font_size_px, float dpi_scale,
+    uint8_t* out_info_16b,
+    uint8_t* out_pixels, int32_t out_pixels_cap);
+
+#ifdef _WIN32
 
 #define JOYEER_UI_EVENT_QUEUE_CAP 1024
 
@@ -132,6 +165,12 @@ bool joyeer_ui_internal_renderer_acquire(ID3D11Device* device, ID3D11DeviceConte
 void joyeer_ui_internal_renderer_release(void);
 bool joyeer_ui_internal_renderer_window_attach(JoyeerUiWindow* win);
 void joyeer_ui_internal_renderer_window_detach(JoyeerUiWindow* win);
+int32_t joyeer_ui_internal_atlas_create(
+    uint32_t atlas_id, uint32_t width, uint32_t height, uint32_t format);
+int32_t joyeer_ui_internal_atlas_upload(
+    uint32_t atlas_id,
+    uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+    const uint8_t* pixels, int64_t pixels_len);
 int32_t joyeer_ui_internal_renderer_submit(
     JoyeerUiWindow* win,
     float clear_r, float clear_g, float clear_b, float clear_a,

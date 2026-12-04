@@ -11,10 +11,11 @@ FetchContent_Declare(joyeer_sokol
     SOURCE_SUBDIR joyeer-no-automatic-add-subdirectory)
 FetchContent_MakeAvailable(joyeer_sokol)
 
-# Keep sokol_gfx and OS windowing private in one optional archive, never JoyeerRuntime.
+# Keep sokol_gfx, OS windowing, and DirectWrite private in one optional archive, never JoyeerRuntime.
 add_library(JoyeerUI STATIC
     PlatformHAL/native/ui_win32.c
-    PlatformHAL/native/ui_sokol.c)
+    PlatformHAL/native/ui_sokol.c
+    PlatformHAL/native/ui_dwrite.cpp)
 target_include_directories(JoyeerUI PRIVATE
     "${JOYEER_RUNTIME_INCLUDE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/PlatformHAL/native"
@@ -29,6 +30,8 @@ set(package "${CMAKE_CURRENT_BINARY_DIR}/package/$<CONFIG>")
 set_target_properties(JoyeerUI PROPERTIES
     C_STANDARD 11
     C_STANDARD_REQUIRED ON
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
     MSVC_RUNTIME_LIBRARY MultiThreaded
     ARCHIVE_OUTPUT_DIRECTORY "${package}/UI.PlatformHAL/native"
     JOYEER_PACKAGE_DIRECTORY "${package}")
@@ -39,12 +42,14 @@ file(GENERATE OUTPUT "${package}/UI.PlatformHAL/window.joyeer"
     INPUT "${CMAKE_CURRENT_SOURCE_DIR}/PlatformHAL/window.joyeer")
 file(GENERATE OUTPUT "${package}/UI.PlatformHAL/scene.joyeer"
     INPUT "${CMAKE_CURRENT_SOURCE_DIR}/PlatformHAL/scene.joyeer")
+file(GENERATE OUTPUT "${package}/UI.PlatformHAL/text.joyeer"
+    INPUT "${CMAKE_CURRENT_SOURCE_DIR}/PlatformHAL/text.joyeer")
 file(GENERATE OUTPUT "${package}/UI.PlatformHAL/licenses/sokol-LICENSE"
     INPUT "${joyeer_sokol_SOURCE_DIR}/LICENSE")
 file(GENERATE OUTPUT "${package}/UI.PlatformHAL/licenses/Joyeer-LICENSE"
     INPUT "${JOYEER_SOURCE_DIR}/LICENSE")
 file(GENERATE OUTPUT "${package}/UI.PlatformHAL/project.toml"
-    CONTENT "schema-version = 1\n[module]\nname = 'UI.PlatformHAL'\nkind = 'source'\nsources = ['wire.joyeer', 'window.joyeer', 'scene.joyeer']\ndependencies = []\nnative-bindings = true\nnative-libraries = ['native/$<TARGET_FILE_NAME:JoyeerUI>']\n")
+    CONTENT "schema-version = 1\n[module]\nname = 'UI.PlatformHAL'\nkind = 'source'\nsources = ['wire.joyeer', 'window.joyeer', 'scene.joyeer', 'text.joyeer']\ndependencies = []\nnative-bindings = true\nnative-libraries = ['native/$<TARGET_FILE_NAME:JoyeerUI>']\n")
 
 file(GENERATE OUTPUT "${package}/UI/primitives.joyeer"
     INPUT "${CMAKE_CURRENT_SOURCE_DIR}/primitives.joyeer")
@@ -52,8 +57,14 @@ file(GENERATE OUTPUT "${package}/UI/scene.joyeer"
     INPUT "${CMAKE_CURRENT_SOURCE_DIR}/scene.joyeer")
 file(GENERATE OUTPUT "${package}/UI/window.joyeer"
     INPUT "${CMAKE_CURRENT_SOURCE_DIR}/window.joyeer")
+file(GENERATE OUTPUT "${package}/UI/atlas.joyeer"
+    INPUT "${CMAKE_CURRENT_SOURCE_DIR}/atlas.joyeer")
+file(GENERATE OUTPUT "${package}/UI/text.joyeer"
+    INPUT "${CMAKE_CURRENT_SOURCE_DIR}/text.joyeer")
+file(GENERATE OUTPUT "${package}/UI/layout.joyeer"
+    INPUT "${CMAKE_CURRENT_SOURCE_DIR}/layout.joyeer")
 file(GENERATE OUTPUT "${package}/UI/project.toml"
-    CONTENT "schema-version = 1\n[module]\nname = 'UI'\nkind = 'source'\nsources = ['primitives.joyeer', 'scene.joyeer', 'window.joyeer']\ndependencies = ['UI.PlatformHAL']\n")
+    CONTENT "schema-version = 1\n[module]\nname = 'UI'\nkind = 'source'\nsources = ['primitives.joyeer', 'scene.joyeer', 'window.joyeer', 'atlas.joyeer', 'text.joyeer', 'layout.joyeer']\ndependencies = ['UI.PlatformHAL']\n")
 
 file(GENERATE OUTPUT "${package}/UITests/main.joyeer"
     INPUT "${JOYEER_TESTS_DIR}/lib/UI/main.joyeer")

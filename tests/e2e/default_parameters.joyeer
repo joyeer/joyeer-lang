@@ -1,0 +1,111 @@
+// Function parameter default values (spec 3.2.5, decision 0045).
+
+struct Token {
+    var id: Int
+    deinit() {
+        print(value: "drop-token")
+    }
+}
+
+struct Box<T> {
+    var value: T
+    var extra: T? = nil
+}
+
+struct Counter {
+    var base: Int
+
+    func calc(scale: Int = 2, offset: Int = 10): Int {
+        return self.base * scale + offset
+    }
+}
+
+func trace(label: String, value: Int): Int {
+    print(value: label)
+    return value
+}
+
+func makeToken(id: Int): Token {
+    print(value: "make-token")
+    return Token(id: id)
+}
+
+func sum4(
+    a: Int = trace(label: "def-a", value: 1),
+    b: Int = trace(label: "def-b", value: 2),
+    c: Int = trace(label: "def-c", value: 4),
+    d: Int = trace(label: "def-d", value: 8)): Int {
+    return a + b + c + d
+}
+
+func freshBuffer(items: [Int] = []): Int {
+    var copy = items
+    &copy.append(element: 99)
+    return copy.count
+}
+
+func wrapGeneric<T>(value: consuming T, extra: consuming T? = nil): Box<T> {
+    return Box(value: consume value, extra: consume extra)
+}
+
+func useToken(t: consuming Token = makeToken(id: 7)): Int {
+    return t.id
+}
+
+func emptyList<T>(): [T] {
+    return []
+}
+
+struct Bag<T> {
+    var items: [T] = emptyList()
+}
+
+func stringDefault(s: String = "a" + "b"): Int {
+    return s.count
+}
+
+func passthrough<A>(x: consuming A, tag: consuming String = "default"): A {
+    let _len = tag.count
+    return x
+}
+
+func wrapPass<T>(v: consuming T): T {
+    return passthrough(x: consume v)
+}
+
+func main() {
+    // Interleaved declaration-order evaluation: arg-a -> def-b -> arg-c -> def-d
+    let s = sum4(a: trace(label: "arg-a", value: 10), c: trace(label: "arg-c", value: 20))
+    print(value: s)
+
+    // Deferred prelude demand inside omitted default ("a" + "b") + generic struct field default + generic caller.
+    assert(condition: stringDefault() == 2, message: "stringDefault")
+    let bag: Bag<Int> = Bag()
+    assert(condition: bag.items.count == 0, message: "Bag default emptyList")
+    assert(condition: wrapPass(v: consume 9) == 9, message: "wrapPass")
+
+    // Per-call fresh evaluation (no shared mutable default buffer).
+    assert(condition: freshBuffer() == 1, message: "freshBuffer 1")
+    assert(condition: freshBuffer() == 1, message: "freshBuffer 2")
+
+    // Struct method defaults.
+    let counter = Counter(base: 5)
+    assert(condition: counter.calc() == 20, message: "calc()")
+    assert(condition: counter.calc(offset: 1) == 11, message: "calc(offset:)")
+    assert(condition: counter.calc(scale: 3) == 25, message: "calc(scale:)")
+
+    // Generic function and generic struct defaults.
+    let boxed = wrapGeneric(value: consume 42)
+    assert(condition: boxed.value == 42, message: "boxed.value")
+    assert(condition: boxed.extra == nil, message: "boxed.extra")
+    let boxed2: Box<Int> = Box(value: 7)
+    assert(condition: boxed2.extra == nil, message: "boxed2.extra")
+
+    // Noncopyable consuming default: constructed and dropped exactly once per call.
+    let tid = useToken()
+    print(value: tid)
+
+    // Function value retains full arity.
+    let fnVal: (Int, Int, Int, Int): Int = sum4
+    print(value: fnVal(1, 2, 3, 4))
+}

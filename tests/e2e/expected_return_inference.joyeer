@@ -1,0 +1,80 @@
+// Expected-return-type inference for generic function calls (spec 20.4.1, decision 0044).
+
+enum CounterAction {
+    Increment,
+    Reset,
+}
+
+struct Element<A> {
+    var tag: Int
+}
+
+func text<A>(value: String): Element<A> {
+    return Element(tag: value.count)
+}
+
+func button<A>(label: String, onClick: A): Element<A> {
+    return Element(tag: label.count + 10)
+}
+
+func view<A>(children: [Element<A>]): Element<A> {
+    var total = 0
+    for child in children {
+        total += child.tag
+    }
+    return Element(tag: total)
+}
+
+func empty<T>(): [T] {
+    return []
+}
+
+func ok<T, E>(value: consuming T): Result<T, E> {
+    return .Ok(consume value)
+}
+
+func render(): Element<CounterAction> {
+    return view(children: [
+        text(value: "Count"),
+        button(label: "+", onClick: .Increment),
+    ])
+}
+
+func outer<A>(): Element<A> {
+    return view(children: [text(value: "abc")])
+}
+
+func recursive<A>(children: [Element<A>], depth: Int): Element<A> {
+    if depth == 0 {
+        return text(value: "end")
+    }
+    return recursive(children: [text(value: "mid")], depth: depth - 1)
+}
+
+func wrapOk(n: consuming Int): Result<Int, String> {
+    return ok(value: consume n)
+}
+
+func main() {
+    let root: Element<CounterAction> = render()
+    print(value: root.tag)
+
+    let nested: Element<CounterAction> = outer()
+    print(value: nested.tag)
+
+    let rec: Element<CounterAction> = recursive(children: [], depth: 2)
+    print(value: rec.tag)
+
+    let xs: [Int] = [1, 2]
+    let ys: [Int] = []
+    assert(condition: !(empty() == xs), message: "empty() == xs")
+    assert(condition: empty() == ys, message: "empty() == ys")
+    assert(condition: ys == empty(), message: "ys == empty()")
+
+    let r = wrapOk(n: consume 77)
+    let v = match r {
+        .Ok(n) => n,
+        .Err(_) => -1,
+    }
+    print(value: v)
+}

@@ -211,14 +211,22 @@ void TypeCheckingBuilder::instantiate() {
     std::vector<std::pair<semantic::NodeId, const GenericCall*>> calls;
     for (const auto& [node, call] : model->genericCalls) {
         const auto source = model->semanticModelValue->node(node);
-        // The arguments are checked, but a diverging argument prevents the call from reaching its instance.
-        if (source != nullptr && source->kind == syntax::Kind::callExpr &&
-            std::any_of(std::static_pointer_cast<syntax::CallExprSyntax>(source)->arguments.begin(),
-                        std::static_pointer_cast<syntax::CallExprSyntax>(source)->arguments.end(),
-                        [&](const auto& argument) {
-                            return model->typeOf(argument->value) == model->typeContext.neverType();
-                        })) {
-            continue;
+        // A diverging supplied argument skips instantiating the callee only when no earlier
+        // omitted parameter default needs the callee's concrete types before divergence (review-ir-m1a #5).
+        if (source != nullptr && source->kind == syntax::Kind::callExpr) {
+            const auto callSyntax = std::static_pointer_cast<syntax::CallExprSyntax>(source);
+            const bool hasNeverArg = std::any_of(
+                    callSyntax->arguments.begin(),
+                    callSyntax->arguments.end(),
+                    [&](const auto& argument) {
+                        return model->typeOf(argument->value) == model->typeContext.neverType();
+                    });
+            const auto* calleeSym = symbolOf(call.callee);
+            const bool hasOmittedDefault = calleeSym != nullptr && calleeSym->callable.has_value() &&
+                    callSyntax->arguments.size() < calleeSym->callable->parameters.size();
+            if (hasNeverArg && !hasOmittedDefault) {
+                continue;
+            }
         }
         calls.emplace_back(node, &call);
     }
@@ -400,6 +408,26 @@ void TypeCheckingBuilder::instantiate() {
             const auto node = model->semanticModelValue->node(*symbol->declaration);
             if (node == nullptr || node->kind != syntax::Kind::structDecl) continue;
             const auto deinitializer = std::static_pointer_cast<syntax::StructDeclSyntax>(node)->deinitializer;
+            // Generic calls inside a generic struct's field default initializers (review-ts-m1a #2c).
+            if (const auto fieldCalls = callsIn.find(record->symbol); fieldCalls != callsIn.end()) {
+                const auto* structParams = model->genericParameters(record->symbol);
+                if (structParams != nullptr && structParams->size() == record->arguments.size()) {
+                    std::unordered_map<semantic::SymbolId, TypeId> structSub;
+                    for (size_t i = 0; i < structParams->size(); ++i) {
+                        structSub.emplace((*structParams)[i], record->arguments[i]);
+                    }
+                    for (const auto* call : fieldCalls->second) {
+                        std::vector<TypeId> substitutedArgs;
+                        substitutedArgs.reserve(call->arguments.size());
+                        for (const auto arg : call->arguments) {
+                            substitutedArgs.push_back(model->typeContext.substitute(arg, structSub));
+                        }
+                        if (model->instanceIndex(call->callee, substitutedArgs).has_value()) continue;
+                        if (!require(*call, std::move(substitutedArgs), std::nullopt)) return std::nullopt;
+                        added = true;
+                    }
+                }
+            }
             if (deinitializer == nullptr) continue;
             const auto deinit = model->semanticModelValue->declaredSymbol(deinitializer);
             if (!deinit.has_value() || model->genericParameters(*deinit) == nullptr) continue;

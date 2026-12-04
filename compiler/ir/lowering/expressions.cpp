@@ -274,6 +274,9 @@ std::optional<ir::Value> Builder::lowerBinary(const syntax::BinaryExprSyntax::Pt
         (expression->op->kind == andAnd || expression->op->kind == orOr)) {
         return lowerLogical(expression);
     }
+    if (expression->op != nullptr && expression->op->kind == questionQuestion) {
+        return lowerCoalesce(expression);
+    }
     const auto type = typeOf(expression);
     if (expression->op == nullptr || !type.has_value()) return std::nullopt;
     if (const auto nilOnLeft = model->presenceTest(expression)) {

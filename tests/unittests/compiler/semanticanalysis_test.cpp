@@ -2597,4 +2597,37 @@ TEST_F(SemanticAnalysisTest, APresenceTestOnALinearPlaceIsAccepted) {
             << joyeer::analysis::dump(result.diagnostics);
 }
 
+TEST_F(SemanticAnalysisTest, NilCoalescingConditionalConsumeAndNeverDefaultControlFlow) {
+    // Conditional consume on RHS of `??` forbids reading `fb` afterward.
+    analyze("struct Token { var id: Int\n deinit() {} }\n"
+            "func run(flag: Bool): Int {\n"
+            "    var fb = Token(id: 1)\n"
+            "    let opt: Token? = if flag { Token(id: 2) } else { nil }\n"
+            "    let t = consume opt ?? consume fb\n"
+            "    return t.id + fb.id\n"
+            "}\n");
+    EXPECT_TRUE(hasDiagnostic(joyeer::analysis::DiagnosticId::useAfterConsume))
+            << joyeer::analysis::dump(result.diagnostics);
+
+    // Omitted Never default terminates the branch (no false missing-return).
+    analyze("func die(x: Int = fatalError(message: \"boom\")): Int { return x }\n"
+            "func f(flag: Bool): String {\n"
+            "    if flag { die() } else { return \"ok\" }\n"
+            "}\n");
+    EXPECT_FALSE(hasDiagnostic(joyeer::analysis::DiagnosticId::missingReturn))
+            << joyeer::analysis::dump(result.diagnostics);
+
+    // Omitted consuming linear default followed by `?` in a later argument reports linearNotConsumed.
+    analyze(std::string(pendingMovePrelude) +
+            "func takeDef(handle: consuming JoinHandle<Int> = spawn(function: leaf, input: consume 5), extra: Int): Int {\n"
+            "    return consume handle.join() + extra\n"
+            "}\n"
+            "func run(ok: Bool): Result<Int, String> {\n"
+            "    let v = takeDef(extra: fallible(ok: ok)?)\n"
+            "    return .Ok(v)\n"
+            "}\n");
+    EXPECT_TRUE(hasDiagnostic(joyeer::analysis::DiagnosticId::linearNotConsumed))
+            << joyeer::analysis::dump(result.diagnostics);
+}
+
 } // namespace

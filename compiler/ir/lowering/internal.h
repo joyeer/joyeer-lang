@@ -182,6 +182,11 @@ private:
     // lowering reads is substituted with its arguments, and requirement calls reach witnesses.
     const typing::Instance* currentInstance = nullptr;
     std::optional<size_t> currentInstanceIndex;
+    // Active type-parameter substitution when lowering an omitted default expression of a generic callee.
+    const std::unordered_map<semantic::SymbolId, typing::TypeId>* activeSubstitution = nullptr;
+    // When set, instructions emitted for an omitted default expression stamp the call site's span
+    // in the caller's debug scope and avoid creating duplicate lexical scopes/variables.
+    std::optional<SourceSpan> defaultEvalSpan;
     std::vector<ir::FunctionId> instanceFunctions;
     // Per generic function: spans of the expressions whose type is noncopyable in the generic body
     // (see prepareOwned).
@@ -556,6 +561,8 @@ private:
     // Lowers `x?`: the success payload continues; the failure returns from the function.
     std::optional<ir::Value> lowerPropagation(
             const syntax::PropagateExprSyntax::Ptr& expression);
+    std::optional<ir::Value> lowerCoalesce(
+            const syntax::BinaryExprSyntax::Ptr& expression);
 
     // ---- patterns.cpp: `match`, patterns, and pattern bindings
     // Noncopyable bindings must move; bindings needing destruction can also move from a temporary.

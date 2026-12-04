@@ -138,6 +138,7 @@ void appendNode(std::ostringstream& out, const NodePtr& node, size_t depth) {
                 << (value->isReceiver ? " receiver=yes" : "")
                 << '\n';
             appendNode(out, value->type, depth + 1);
+            if (value->defaultValue != nullptr) appendNode(out, value->defaultValue, depth + 1);
             return;
         }
         case Kind::structDecl: {

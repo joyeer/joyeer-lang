@@ -193,7 +193,7 @@ TypeId TypeCheckingBuilder::checkCall(
             (calledSymbol->kind == semantic::SymbolKind::function || constructs)) {
             substitutedSignature = inferGenericCall(
                     expression, *target, *calledSymbol, *signature, *genericParameters, preChecked,
-                    constructs ? expectedResult : std::nullopt);
+                    expectedResult);
             signature = &substitutedSignature;
         } else if (owner != nullptr && !owner->typeParameters.empty() &&
                    calledSymbol->kind == semantic::SymbolKind::method &&

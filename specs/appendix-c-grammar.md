@@ -125,7 +125,8 @@ break_stmt        ::= 'break'
 continue_stmt     ::= 'continue'
 
 expression        ::= return_expr
-                   |  cast_expr ( binary_op cast_expr )*
+                   |  coalesce_expr ( assign_op expression )?
+coalesce_expr     ::= cast_expr ( binary_op cast_expr )* [ '??' ( coalesce_expr | return_expr ) ]
 cast_expr         ::= prefix_expr ( ( 'as' | 'as?' | '&as' ) identifier )*
 return_expr       ::= 'return' [ expression ]             // diverging expr, type Never (§2.9)
 prefix_expr       ::= ( '!' | '-' | '~' ) prefix_expr
@@ -176,10 +177,9 @@ enum_pattern_arg  ::= [ label ':' ] pattern
 
 binary_op         ::= '+' | '-' | '*' | '/' | '%'
                    |  '==' | '!=' | '<' | '<=' | '>' | '>='
-                   |  '&&' | '||' | '??'
+                   |  '&&' | '||'
                    |  '&' | '|' | '^' | '<<' | '>>'
                    |  '..<' | '...'
-                   |  assign_op
 assign_op         ::= '=' | '+=' | '-=' | '*=' | '/=' | '%='
                    |  '&=' | '|=' | '^=' | '<<=' | '>>='
 

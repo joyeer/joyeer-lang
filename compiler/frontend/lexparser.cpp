@@ -625,7 +625,12 @@ void LexParser::parseOperatorOrPunctuation() {
             }
             return;
         case '?':
-            if (peek() == '?' || peek() == '.') {
+            if (peek() == '?') {
+                advance();
+                emit(questionQuestion, start);
+                return;
+            }
+            if (peek() == '.') {
                 advance();
                 report(tokenLine, tokenColumn, Diagnostics::errorUnsupportedSyntax,
                        sourcefile->content.substr(start, position - start).c_str());
@@ -793,6 +798,7 @@ bool LexParser::isMvpOperator(TokenKind kind) const {
         case orOr:
         case bang:
         case question:
+        case questionQuestion:
         case plus:
         case minus:
         case multiply:
