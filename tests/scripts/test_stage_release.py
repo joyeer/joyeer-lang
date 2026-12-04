@@ -176,6 +176,38 @@ class StageReleaseTests(unittest.TestCase):
                 self.stage()
         self.assertFalse((self.destination / "release-inventory.json").exists())
 
+    def test_stages_optional_ui_modules_when_enabled(self):
+        self.write_cache(extra="JOYEER_BUILD_UI:BOOL=ON\n")
+        ui_files = (
+            "lib/UI.PlatformHAL/project.toml",
+            "lib/UI.PlatformHAL/wire.joyeer",
+            "lib/UI.PlatformHAL/window.joyeer",
+            "lib/UI.PlatformHAL/scene.joyeer",
+            "lib/UI.PlatformHAL/licenses/Joyeer-LICENSE",
+            "lib/UI.PlatformHAL/licenses/sokol-LICENSE",
+            "lib/UI.PlatformHAL/native/libJoyeerUI.a",
+            "lib/UI/project.toml",
+            "lib/UI/primitives.joyeer",
+            "lib/UI/scene.joyeer",
+            "lib/UI/window.joyeer",
+        )
+
+        def install(command, **_):
+            component = command[6]
+            self.install_fixture(component)
+            if component == "StandardLibrary":
+                for name in ui_files:
+                    path = self.destination / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(name.encode())
+
+        with patch.object(stage_release.shutil, "which", return_value="cmake"), \
+                patch.object(stage_release.subprocess, "run", side_effect=install):
+            self.stage()
+        inventory = json.loads((self.destination / "release-inventory.json").read_text(encoding="utf-8"))
+        for name in ui_files:
+            self.assertIn(name, inventory["files"])
+
 
 if __name__ == "__main__":
     unittest.main()

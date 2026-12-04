@@ -127,6 +127,7 @@ in the spec.
 | [0039](decisions/0039-non-escaping-views.md) | Non-escaping `StringView` and `Span<T>` views with compiler-tracked dependencies (proposed) |
 | [0041](decisions/0041-numeric-float-integer-conversions.md) | Explicit `Int <-> Float/Double` and `Float <-> Double` conversions with exact IEEE 754 bounds checks (accepted, implemented) |
 | [0042](decisions/0042-trailing-collection-blocks.md) | Expected-return-type generic inference and fixed-rule `@collect` trailing blocks for declarative tree building (proposed) |
+| [0043](decisions/0043-ui-platform-hal-and-scene-abi.md) | Desktop UI Platform HAL C ABI, generational handles, event wire layout, and `sokol_gfx` instanced GPU primitive layouts (accepted, M0) |
 
 ## Conventions
 

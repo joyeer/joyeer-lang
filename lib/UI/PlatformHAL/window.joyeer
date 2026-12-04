@@ -1,0 +1,184 @@
+// Authorized C ABI wrapper for native windows and event polling (Decision 0043).
+
+@c_extern(symbol: "joyeer_ui_window_create")
+private func nativeWindowCreate(title: String, logicalWidth: Int32,
+    logicalHeight: Int32, flags: UInt32): Int
+
+@c_extern(symbol: "joyeer_ui_window_destroy")
+private func nativeWindowDestroy(window: Int): Void
+
+@c_extern(symbol: "joyeer_ui_window_metrics", pointer: "outMetrics")
+private func nativeWindowMetrics(window: Int, outMetrics: inout [UInt8]): Int32
+
+@c_extern(symbol: "joyeer_ui_window_wait_events")
+private func nativeWindowWaitEvents(window: Int, timeoutMs: Int32): Int32
+
+@c_extern(symbol: "joyeer_ui_window_poll_event", pointer: "outEvent")
+private func nativeWindowPollEvent(window: Int, outEvent: inout [UInt8]): Int32
+
+@c_extern(symbol: "joyeer_ui_window_wake_up")
+private func nativeWindowWakeUp(window: Int): Int32
+
+public let windowFlagResizable: UInt32 = 1
+public let windowFlagHidden: UInt32 = 2
+public let windowFlagSoftwareAdapter: UInt32 = 4
+
+public let modFlagShift: UInt32 = 1
+public let modFlagCtrl: UInt32 = 2
+public let modFlagAlt: UInt32 = 4
+public let modFlagMeta: UInt32 = 8
+
+public enum HalError {
+    InvalidArgument,
+    InvalidHandle,
+    PlatformFailure,
+    Unsupported,
+    Unknown(Int32),
+}
+
+public func halErrorFromStatus(status: Int32): HalError {
+    if status == -1 { return .InvalidArgument }
+    if status == -2 { return .InvalidHandle }
+    if status == -3 { return .PlatformFailure }
+    if status == -4 { return .Unsupported }
+    return .Unknown(status)
+}
+
+public struct HalWindowMetrics {
+    public let logicalWidth: UInt32
+    public let logicalHeight: UInt32
+    public let physicalWidth: UInt32
+    public let physicalHeight: UInt32
+    public let dpiScale: Float
+}
+
+public struct HalRawEvent {
+    public let kind: UInt32
+    public let modifiers: UInt32
+    public let x: Float
+    public let y: Float
+    public let a: UInt32
+    public let b: UInt32
+    public let timestampNs: UInt64
+}
+
+// Copyable wake-up token safe to move into background `spawn` tasks.
+// Generational slot validation in native code guarantees closed windows return
+// InvalidHandle rather than dereferencing freed state.
+public struct HalWakeHandle {
+    let handle: Int
+
+    public func wakeUp(): Result<Void, HalError> {
+        let status = nativeWindowWakeUp(window: self.handle)
+        if status != 0 {
+            return .Err(halErrorFromStatus(status: status))
+        }
+        return .Ok(())
+    }
+}
+
+public func decodeMetricsBuffer(bytes: [UInt8]): Result<HalWindowMetrics, HalError> {
+    if bytes.count < 20 {
+        return .Err(.InvalidArgument)
+    }
+    return .Ok(HalWindowMetrics(
+        logicalWidth: readU32LE(buffer: bytes, offset: 0),
+        logicalHeight: readU32LE(buffer: bytes, offset: 4),
+        physicalWidth: readU32LE(buffer: bytes, offset: 8),
+        physicalHeight: readU32LE(buffer: bytes, offset: 12),
+        dpiScale: readF32LE(buffer: bytes, offset: 16)))
+}
+
+public func decodeEventBuffer(bytes: [UInt8]): Result<HalRawEvent, HalError> {
+    if bytes.count < 32 {
+        return .Err(.InvalidArgument)
+    }
+    return .Ok(HalRawEvent(
+        kind: readU32LE(buffer: bytes, offset: 0),
+        modifiers: readU32LE(buffer: bytes, offset: 4),
+        x: readF32LE(buffer: bytes, offset: 8),
+        y: readF32LE(buffer: bytes, offset: 12),
+        a: readU32LE(buffer: bytes, offset: 16),
+        b: readU32LE(buffer: bytes, offset: 20),
+        timestampNs: readU64LE(buffer: bytes, offset: 24)))
+}
+
+// Noncopyable native window owner with deterministic cleanup on drop.
+public struct NativeWindow {
+    var handle: Int
+
+    deinit() {
+        if self.handle != 0 {
+            nativeWindowDestroy(window: self.handle)
+            &self.handle = 0
+        }
+    }
+
+    public func isOpen(): Bool {
+        return self.handle != 0
+    }
+
+    public func rawHandle(): Int {
+        return self.handle
+    }
+
+    public func wakeHandle(): HalWakeHandle {
+        return HalWakeHandle(handle: self.handle)
+    }
+
+    public func metrics(): Result<HalWindowMetrics, HalError> {
+        if self.handle == 0 { return .Err(.InvalidHandle) }
+        var buf = zeroBuffer(length: 20)
+        let status = nativeWindowMetrics(window: self.handle, outMetrics: &buf)
+        if status != 0 {
+            return .Err(halErrorFromStatus(status: status))
+        }
+        return decodeMetricsBuffer(bytes: buf)
+    }
+
+    public func waitEvents(timeoutMs: Int32): Result<Bool, HalError> {
+        if self.handle == 0 { return .Err(.InvalidHandle) }
+        let status = nativeWindowWaitEvents(window: self.handle, timeoutMs: timeoutMs)
+        if status < 0 {
+            return .Err(halErrorFromStatus(status: status))
+        }
+        return .Ok(status > 0)
+    }
+
+    public func pollEvent(): Result<HalRawEvent?, HalError> {
+        if self.handle == 0 { return .Err(.InvalidHandle) }
+        var buf = zeroBuffer(length: 32)
+        let status = nativeWindowPollEvent(window: self.handle, outEvent: &buf)
+        if status < 0 {
+            return .Err(halErrorFromStatus(status: status))
+        }
+        if status == 0 {
+            return .Ok(nil)
+        }
+        let decoded = decodeEventBuffer(bytes: buf)?
+        return .Ok(decoded)
+    }
+
+    public consuming func close(): Void {
+        if self.handle != 0 {
+            nativeWindowDestroy(window: self.handle)
+            &self.handle = 0
+        }
+    }
+}
+
+public func createNativeWindow(title: String, logicalWidth: Int32,
+    logicalHeight: Int32, flags: UInt32): Result<NativeWindow, HalError> {
+    if logicalWidth <= 0 || logicalHeight <= 0 {
+        return .Err(.InvalidArgument)
+    }
+    let handle = nativeWindowCreate(
+        title: title,
+        logicalWidth: logicalWidth,
+        logicalHeight: logicalHeight,
+        flags: flags)
+    if handle == 0 {
+        return .Err(.PlatformFailure)
+    }
+    return .Ok(NativeWindow(handle: handle))
+}

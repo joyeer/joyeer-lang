@@ -1,0 +1,133 @@
+// Pure-Joyeer geometric and visual primitive types for UI.
+
+// Premultiplied RGBA color in [0.0, 1.0].
+public struct Color {
+    public let r: Float
+    public let g: Float
+    public let b: Float
+    public let a: Float
+}
+
+public func colorRgb(r: Float, g: Float, b: Float): Color {
+    return Color(r: r, g: g, b: b, a: 1.0)
+}
+
+// Constructs a premultiplied color from straight (unpremultiplied) RGBA floats.
+public func colorRgba(r: Float, g: Float, b: Float, a: Float): Color {
+    return Color(r: r * a, g: g * a, b: b * a, a: a)
+}
+
+// Constructs a premultiplied color from 8-bit sRGB channels and alpha.
+public func colorRgba8(r: UInt8, g: UInt8, b: UInt8, a: UInt8): Color {
+    let af = (a as Float) / 255.0
+    return Color(
+        r: ((r as Float) / 255.0) * af,
+        g: ((g as Float) / 255.0) * af,
+        b: ((b as Float) / 255.0) * af,
+        a: af)
+}
+
+public func colorRgb8(r: UInt8, g: UInt8, b: UInt8): Color {
+    return Color(
+        r: (r as Float) / 255.0,
+        g: (g as Float) / 255.0,
+        b: (b as Float) / 255.0,
+        a: 1.0)
+}
+
+public func colorTransparent(): Color {
+    return Color(r: 0.0, g: 0.0, b: 0.0, a: 0.0)
+}
+
+public struct Rect {
+    public let x: Float
+    public let y: Float
+    public let width: Float
+    public let height: Float
+
+    public func contains(px: Float, py: Float): Bool {
+        return px >= self.x && px < self.x + self.width &&
+               py >= self.y && py < self.y + self.height
+    }
+
+    public func scaled(scale: Float): Rect {
+        return Rect(
+            x: self.x * scale,
+            y: self.y * scale,
+            width: self.width * scale,
+            height: self.height * scale)
+    }
+}
+
+public func unclippedRect(): Rect {
+    return Rect(x: 0.0, y: 0.0, width: 0.0, height: 0.0)
+}
+
+public struct Corners {
+    public let topLeft: Float
+    public let topRight: Float
+    public let bottomRight: Float
+    public let bottomLeft: Float
+
+    public func scaled(scale: Float): Corners {
+        return Corners(
+            topLeft: self.topLeft * scale,
+            topRight: self.topRight * scale,
+            bottomRight: self.bottomRight * scale,
+            bottomLeft: self.bottomLeft * scale)
+    }
+}
+
+public func uniformCorners(radius: Float): Corners {
+    return Corners(
+        topLeft: radius,
+        topRight: radius,
+        bottomRight: radius,
+        bottomLeft: radius)
+}
+
+public func zeroCorners(): Corners {
+    return uniformCorners(radius: 0.0)
+}
+
+public struct Edges {
+    public let top: Float
+    public let right: Float
+    public let bottom: Float
+    public let left: Float
+
+    public func scaled(scale: Float): Edges {
+        return Edges(
+            top: self.top * scale,
+            right: self.right * scale,
+            bottom: self.bottom * scale,
+            left: self.left * scale)
+    }
+}
+
+public func uniformEdges(width: Float): Edges {
+    return Edges(top: width, right: width, bottom: width, left: width)
+}
+
+public func zeroEdges(): Edges {
+    return uniformEdges(width: 0.0)
+}
+
+public struct Quad {
+    public let bounds: Rect
+    public let clip: Rect
+    public let background: Color
+    public let borderColor: Color
+    public let cornerRadii: Corners
+    public let borderWidths: Edges
+}
+
+public struct Shadow {
+    public let bounds: Rect
+    public let clip: Rect
+    public let color: Color
+    public let cornerRadius: Float
+    public let blurRadius: Float
+    public let offsetX: Float
+    public let offsetY: Float
+}

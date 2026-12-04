@@ -1,0 +1,64 @@
+if(NOT WIN32)
+    message(FATAL_ERROR
+        "JOYEER_BUILD_UI currently supports Windows only (Phase 0 / M0). "
+        "macOS and Linux PlatformHAL backends are planned for Phase 4 (M4).")
+endif()
+
+include(FetchContent)
+FetchContent_Declare(joyeer_sokol
+    GIT_REPOSITORY https://github.com/floooh/sokol.git
+    GIT_TAG 53d67d8a17025a75110f77acc805bfbba05e8e80
+    SOURCE_SUBDIR joyeer-no-automatic-add-subdirectory)
+FetchContent_MakeAvailable(joyeer_sokol)
+
+# Keep sokol_gfx and OS windowing private in one optional archive, never JoyeerRuntime.
+add_library(JoyeerUI STATIC
+    PlatformHAL/native/ui_win32.c
+    PlatformHAL/native/ui_sokol.c)
+target_include_directories(JoyeerUI PRIVATE
+    "${JOYEER_RUNTIME_INCLUDE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/PlatformHAL/native"
+    "${joyeer_sokol_SOURCE_DIR}")
+target_compile_definitions(JoyeerUI PRIVATE
+    WIN32_LEAN_AND_MEAN
+    NOMINMAX
+    UNICODE
+    _UNICODE)
+
+set(package "${CMAKE_CURRENT_BINARY_DIR}/package/$<CONFIG>")
+set_target_properties(JoyeerUI PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    MSVC_RUNTIME_LIBRARY MultiThreaded
+    ARCHIVE_OUTPUT_DIRECTORY "${package}/UI.PlatformHAL/native"
+    JOYEER_PACKAGE_DIRECTORY "${package}")
+
+file(GENERATE OUTPUT "${package}/UI.PlatformHAL/wire.joyeer"
+    INPUT "${CMAKE_CURRENT_SOURCE_DIR}/PlatformHAL/wire.joyeer")
+file(GENERATE OUTPUT "${package}/UI.PlatformHAL/window.joyeer"
+    INPUT "${CMAKE_CURRENT_SOURCE_DIR}/PlatformHAL/window.joyeer")
+file(GENERATE OUTPUT "${package}/UI.PlatformHAL/scene.joyeer"
+    INPUT "${CMAKE_CURRENT_SOURCE_DIR}/PlatformHAL/scene.joyeer")
+file(GENERATE OUTPUT "${package}/UI.PlatformHAL/licenses/sokol-LICENSE"
+    INPUT "${joyeer_sokol_SOURCE_DIR}/LICENSE")
+file(GENERATE OUTPUT "${package}/UI.PlatformHAL/licenses/Joyeer-LICENSE"
+    INPUT "${JOYEER_SOURCE_DIR}/LICENSE")
+file(GENERATE OUTPUT "${package}/UI.PlatformHAL/project.toml"
+    CONTENT "schema-version = 1\n[module]\nname = 'UI.PlatformHAL'\nkind = 'source'\nsources = ['wire.joyeer', 'window.joyeer', 'scene.joyeer']\ndependencies = []\nnative-bindings = true\nnative-libraries = ['native/$<TARGET_FILE_NAME:JoyeerUI>']\n")
+
+file(GENERATE OUTPUT "${package}/UI/primitives.joyeer"
+    INPUT "${CMAKE_CURRENT_SOURCE_DIR}/primitives.joyeer")
+file(GENERATE OUTPUT "${package}/UI/scene.joyeer"
+    INPUT "${CMAKE_CURRENT_SOURCE_DIR}/scene.joyeer")
+file(GENERATE OUTPUT "${package}/UI/window.joyeer"
+    INPUT "${CMAKE_CURRENT_SOURCE_DIR}/window.joyeer")
+file(GENERATE OUTPUT "${package}/UI/project.toml"
+    CONTENT "schema-version = 1\n[module]\nname = 'UI'\nkind = 'source'\nsources = ['primitives.joyeer', 'scene.joyeer', 'window.joyeer']\ndependencies = ['UI.PlatformHAL']\n")
+
+file(GENERATE OUTPUT "${package}/UITests/main.joyeer"
+    INPUT "${JOYEER_TESTS_DIR}/lib/UI/main.joyeer")
+file(GENERATE OUTPUT "${package}/UITests/project.toml"
+    CONTENT "schema-version = 1\n[module]\nname = 'UITests'\nkind = 'test'\noutput = 'ui-tests'\nsources = ['main.joyeer']\ndependencies = ['UI', 'UI.PlatformHAL']\n")
+file(GENERATE OUTPUT "${package}/workspace.toml"
+    CONTENT "schema-version = 1\n[workspace]\nmembers = ['UITests']\n")
+# The staged toolchain lib/ (see the top-level CMakeLists.txt) installs UI.PlatformHAL and UI.

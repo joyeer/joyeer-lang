@@ -61,6 +61,7 @@ option(JOYEER_BUILD_UNITTESTS "Build Joyeer C++ unit tests" ON)
 option(JOYEER_BUILD_FERN "Bootstrap the Joyeer-written fern project tool" ON)
 option(JOYEER_BUILD_COMPRESSION "Build the miniz-backed Compression standard module (needed by the root workspace for moss)" ON)
 option(JOYEER_BUILD_MOSS "Build the Joyeer-written moss JVM inspection tool (needs fern and Compression)" ON)
+option(JOYEER_BUILD_UI "Build the optional GPU desktop UI standard modules (Windows in M0)" OFF)
 option(JOYEER_BACKEND_TEST_HOOKS
     "Re-verify optimized IR in the backend and accept test fault injection (test builds only, never packages)" OFF)
 option(JOYEER_SANITIZE_HOST
@@ -341,6 +342,7 @@ set(JOYEER_STDLIB_MODULE_DIRECTORIES
     "${JOYEER_TOOLCHAIN_LIB_DIRECTORY}/Benchmark")
 set(JOYEER_STDLIB_STAMP "${CMAKE_CURRENT_BINARY_DIR}/stdlib.stamp")
 set(JOYEER_STDLIB_COMPRESSION "")
+set(JOYEER_STDLIB_UI_PACKAGE "")
 set(JOYEER_STDLIB_EXTRA_DEPENDS "")
 set(JOYEER_STDLIB_DEPENDS joyeer)
 if(JOYEER_BUILD_COMPRESSION)
@@ -348,8 +350,23 @@ if(JOYEER_BUILD_COMPRESSION)
         "${CMAKE_BINARY_DIR}/lib/Compression/package/$<CONFIG>/Compression")
     list(APPEND JOYEER_STDLIB_MODULE_DIRECTORIES "${JOYEER_TOOLCHAIN_LIB_DIRECTORY}/Compression")
     list(APPEND JOYEER_STDLIB_DEPENDS JoyeerCompression)
-    set(JOYEER_STDLIB_EXTRA_DEPENDS
+    list(APPEND JOYEER_STDLIB_EXTRA_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/lib/Compression/compression.joyeer")
+endif()
+if(JOYEER_BUILD_UI)
+    set(JOYEER_STDLIB_UI_PACKAGE
+        "${CMAKE_BINARY_DIR}/lib/UI/package/$<CONFIG>")
+    list(APPEND JOYEER_STDLIB_MODULE_DIRECTORIES
+        "${JOYEER_TOOLCHAIN_LIB_DIRECTORY}/UI.PlatformHAL"
+        "${JOYEER_TOOLCHAIN_LIB_DIRECTORY}/UI")
+    list(APPEND JOYEER_STDLIB_DEPENDS JoyeerUI)
+    list(APPEND JOYEER_STDLIB_EXTRA_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/lib/UI/PlatformHAL/wire.joyeer"
+        "${CMAKE_CURRENT_SOURCE_DIR}/lib/UI/PlatformHAL/window.joyeer"
+        "${CMAKE_CURRENT_SOURCE_DIR}/lib/UI/PlatformHAL/scene.joyeer"
+        "${CMAKE_CURRENT_SOURCE_DIR}/lib/UI/primitives.joyeer"
+        "${CMAKE_CURRENT_SOURCE_DIR}/lib/UI/scene.joyeer"
+        "${CMAKE_CURRENT_SOURCE_DIR}/lib/UI/window.joyeer")
 endif()
 add_custom_command(
     OUTPUT "${JOYEER_STDLIB_STAMP}"
@@ -358,6 +375,7 @@ add_custom_command(
         "-DLIBRARY_SOURCE=${CMAKE_CURRENT_SOURCE_DIR}/lib"
         "-DBENCHMARK_SOURCE=${CMAKE_CURRENT_SOURCE_DIR}/benchmark/Benchmark"
         "-DCOMPRESSION_PACKAGE=${JOYEER_STDLIB_COMPRESSION}"
+        "-DUI_PACKAGE=${JOYEER_STDLIB_UI_PACKAGE}"
         "-DVERSION=${JOYEER_TOOLCHAIN_VERSION}"
         "-DTARGET=${JOYEER_TOOLCHAIN_TARGET}"
         "-DCONFIG=$<CONFIG>"

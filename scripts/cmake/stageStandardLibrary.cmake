@@ -10,7 +10,13 @@ foreach(name IN ITEMS DESTINATION LIBRARY_SOURCE VERSION TARGET CONFIG)
 endforeach()
 
 # Remove stale module sources without touching the runtime archive staged in lib/.
-file(REMOVE_RECURSE "${DESTINATION}/Foundation" "${DESTINATION}/System" "${DESTINATION}/Benchmark" "${DESTINATION}/Compression")
+file(REMOVE_RECURSE
+    "${DESTINATION}/Foundation"
+    "${DESTINATION}/System"
+    "${DESTINATION}/Benchmark"
+    "${DESTINATION}/Compression"
+    "${DESTINATION}/UI.PlatformHAL"
+    "${DESTINATION}/UI")
 file(MAKE_DIRECTORY "${DESTINATION}")
 
 set(modules "")
@@ -33,6 +39,12 @@ endif()
 if(DEFINED COMPRESSION_PACKAGE AND NOT COMPRESSION_PACKAGE STREQUAL "")
     file(COPY "${COMPRESSION_PACKAGE}/" DESTINATION "${DESTINATION}/Compression")
     list(APPEND modules Compression)
+endif()
+
+if(DEFINED UI_PACKAGE AND NOT UI_PACKAGE STREQUAL "")
+    file(COPY "${UI_PACKAGE}/UI.PlatformHAL/" DESTINATION "${DESTINATION}/UI.PlatformHAL")
+    file(COPY "${UI_PACKAGE}/UI/" DESTINATION "${DESTINATION}/UI")
+    list(APPEND modules UI.PlatformHAL UI)
 endif()
 
 list(TRANSFORM modules PREPEND "\"")

@@ -1,0 +1,183 @@
+import UI.PlatformHAL
+
+public enum WindowError {
+    InvalidArgument,
+    InvalidHandle,
+    PlatformFailure,
+    Unsupported,
+    Unknown(Int32),
+}
+
+func mapHalError(error: UI.PlatformHAL.HalError): WindowError {
+    return match error {
+        .InvalidArgument => .InvalidArgument,
+        .InvalidHandle => .InvalidHandle,
+        .PlatformFailure => .PlatformFailure,
+        .Unsupported => .Unsupported,
+        .Unknown(code) => .Unknown(code),
+    }
+}
+
+public struct WindowOptions {
+    public let title: String
+    public let logicalWidth: Int32
+    public let logicalHeight: Int32
+    public let resizable: Bool
+    public let hidden: Bool
+    public let softwareAdapter: Bool
+}
+
+public func defaultWindowOptions(title: String, width: Int32, height: Int32): WindowOptions {
+    return WindowOptions(
+        title: title,
+        logicalWidth: width,
+        logicalHeight: height,
+        resizable: true,
+        hidden: false,
+        softwareAdapter: false)
+}
+
+public struct WindowMetrics {
+    public let logicalWidth: UInt32
+    public let logicalHeight: UInt32
+    public let physicalWidth: UInt32
+    public let physicalHeight: UInt32
+    public let dpiScale: Float
+}
+
+public struct Modifiers {
+    public let shift: Bool
+    public let ctrl: Bool
+    public let alt: Bool
+    public let meta: Bool
+}
+
+public enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    Other(UInt32),
+}
+
+public enum WindowEvent {
+    CloseRequested(timestampNs: UInt64),
+    Resized(physicalWidth: UInt32, physicalHeight: UInt32, timestampNs: UInt64),
+    DpiChanged(dpiScale: Float, physicalWidth: UInt32, physicalHeight: UInt32, timestampNs: UInt64),
+    MouseMove(x: Float, y: Float, modifiers: Modifiers, timestampNs: UInt64),
+    MouseDown(x: Float, y: Float, button: MouseButton, modifiers: Modifiers, timestampNs: UInt64),
+    MouseUp(x: Float, y: Float, button: MouseButton, modifiers: Modifiers, timestampNs: UInt64),
+    MouseWheel(deltaX: Float, deltaY: Float, modifiers: Modifiers, timestampNs: UInt64),
+    KeyDown(keyCode: UInt32, isRepeat: Bool, modifiers: Modifiers, timestampNs: UInt64),
+    KeyUp(keyCode: UInt32, modifiers: Modifiers, timestampNs: UInt64),
+    TextInput(codepoint: UInt32, modifiers: Modifiers, timestampNs: UInt64),
+    WakeUp(timestampNs: UInt64),
+    FocusChanged(focused: Bool, timestampNs: UInt64),
+}
+
+private func decodeModifiers(bits: UInt32): Modifiers {
+    return Modifiers(
+        shift: (bits & UI.PlatformHAL.modFlagShift) != 0,
+        ctrl: (bits & UI.PlatformHAL.modFlagCtrl) != 0,
+        alt: (bits & UI.PlatformHAL.modFlagAlt) != 0,
+        meta: (bits & UI.PlatformHAL.modFlagMeta) != 0)
+}
+
+private func decodeMouseButton(code: UInt32): MouseButton {
+    return match code {
+        0 => .Left,
+        1 => .Right,
+        2 => .Middle,
+        _ => .Other(code),
+    }
+}
+
+private func decodeWindowEvent(raw: UI.PlatformHAL.HalRawEvent): WindowEvent? {
+    let mods = decodeModifiers(bits: raw.modifiers)
+    return match raw.kind {
+        1 => .Some(.CloseRequested(timestampNs: raw.timestampNs)),
+        2 => .Some(.Resized(physicalWidth: raw.a, physicalHeight: raw.b, timestampNs: raw.timestampNs)),
+        3 => .Some(.DpiChanged(dpiScale: raw.x, physicalWidth: raw.a, physicalHeight: raw.b, timestampNs: raw.timestampNs)),
+        4 => .Some(.MouseMove(x: raw.x, y: raw.y, modifiers: mods, timestampNs: raw.timestampNs)),
+        5 => .Some(.MouseDown(x: raw.x, y: raw.y, button: decodeMouseButton(code: raw.a), modifiers: mods, timestampNs: raw.timestampNs)),
+        6 => .Some(.MouseUp(x: raw.x, y: raw.y, button: decodeMouseButton(code: raw.a), modifiers: mods, timestampNs: raw.timestampNs)),
+        7 => .Some(.MouseWheel(deltaX: raw.x, deltaY: raw.y, modifiers: mods, timestampNs: raw.timestampNs)),
+        8 => .Some(.KeyDown(keyCode: raw.a, isRepeat: raw.b != 0, modifiers: mods, timestampNs: raw.timestampNs)),
+        9 => .Some(.KeyUp(keyCode: raw.a, modifiers: mods, timestampNs: raw.timestampNs)),
+        10 => .Some(.TextInput(codepoint: raw.a, modifiers: mods, timestampNs: raw.timestampNs)),
+        11 => .Some(.WakeUp(timestampNs: raw.timestampNs)),
+        12 => .Some(.FocusChanged(focused: raw.b != 0, timestampNs: raw.timestampNs)),
+        _ => nil,
+    }
+}
+
+public struct WakeHandle {
+    let hal: UI.PlatformHAL.HalWakeHandle
+
+    public func wakeUp(): Result<Void, WindowError> {
+        return match self.hal.wakeUp() {
+            .Ok(()) => .Ok(()),
+            .Err(err) => .Err(mapHalError(error: err)),
+        }
+    }
+}
+
+// Pure-Joyeer noncopyable window facade owning the underlying NativeWindow.
+public struct Window {
+    let native: UI.PlatformHAL.NativeWindow
+
+    public func isOpen(): Bool {
+        return self.native.isOpen()
+    }
+
+    public func wakeHandle(): WakeHandle {
+        return WakeHandle(hal: self.native.wakeHandle())
+    }
+
+    public func metrics(): Result<WindowMetrics, WindowError> {
+        return match self.native.metrics() {
+            .Ok(m) => .Ok(WindowMetrics(
+                logicalWidth: m.logicalWidth,
+                logicalHeight: m.logicalHeight,
+                physicalWidth: m.physicalWidth,
+                physicalHeight: m.physicalHeight,
+                dpiScale: m.dpiScale)),
+            .Err(err) => .Err(mapHalError(error: err)),
+        }
+    }
+
+    public func waitEvents(timeoutMs: Int32): Result<Bool, WindowError> {
+        return match self.native.waitEvents(timeoutMs: timeoutMs) {
+            .Ok(ready) => .Ok(ready),
+            .Err(err) => .Err(mapHalError(error: err)),
+        }
+    }
+
+    public func pollEvent(): Result<WindowEvent?, WindowError> {
+        return match self.native.pollEvent() {
+            .Ok(maybeRaw) => match maybeRaw {
+                .Some(raw) => .Ok(decodeWindowEvent(raw: raw)),
+                .None => .Ok(nil),
+            },
+            .Err(err) => .Err(mapHalError(error: err)),
+        }
+    }
+
+    public consuming func close(): Void {
+        consume self.native.close()
+    }
+}
+
+public func openWindow(options: WindowOptions): Result<Window, WindowError> {
+    var flags: UInt32 = 0
+    if options.resizable { flags = flags | UI.PlatformHAL.windowFlagResizable }
+    if options.hidden { flags = flags | UI.PlatformHAL.windowFlagHidden }
+    if options.softwareAdapter { flags = flags | UI.PlatformHAL.windowFlagSoftwareAdapter }
+    return match UI.PlatformHAL.createNativeWindow(
+        title: options.title,
+        logicalWidth: options.logicalWidth,
+        logicalHeight: options.logicalHeight,
+        flags: flags) {
+        .Ok(native) => .Ok(Window(native: consume native)),
+        .Err(err) => .Err(mapHalError(error: err)),
+    }
+}
