@@ -137,6 +137,11 @@ void ModuleVerifier::computeNonConcreteTypes() {
 
 void ModuleVerifier::verifyConstants() {
     for (const auto& constant : module.constants) {
+        if (!types.contains(constant.type)) {
+            report(VerificationErrorId::invalidReference, std::nullopt, std::nullopt, std::nullopt,
+                   "constant references unknown type " + std::to_string(constant.type));
+            continue;
+        }
         verifyConcreteType(constant.type, std::nullopt, std::nullopt, std::nullopt, "constant");
     }
 }

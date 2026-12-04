@@ -1,0 +1,398 @@
+import UI.PlatformHAL
+
+// Unidirectional data flow (TEA) runtime, Command<Action>, and async task bridge (docs/impl/ui.md §6.1 & §6.4).
+
+public enum Command<A: Copyable> {
+    None,
+    Emit(A),
+    Batch([Command<A>]),
+}
+
+public func commandNone<A: Copyable>(): Command<A> {
+    return .None
+}
+
+public func commandEmit<A: Copyable>(action: A): Command<A> {
+    return .Emit(action)
+}
+
+public func commandBatch<A: Copyable>(commands: [Command<A>]): Command<A> {
+    return .Batch(commands)
+}
+
+// Noncopyable reply handle moved into a background `spawn` task.
+// Sends one Action over the SPSC Channel and notifies the UI thread via WakeHandle.
+public struct TaskReply<A> {
+    let taskId: Int
+    var sender: ChannelSender<A>
+    let wake: WakeHandle
+
+    public consuming func send(action: consuming A): Bool {
+        let sent = match self.sender.send(value: consume action) {
+            .Ok(()) => true,
+            .Err(_) => false,
+        }
+        consume self.sender.close()
+        if sent {
+            let _res = self.wake.completeTask(taskId: self.taskId)
+        }
+        return sent
+    }
+}
+
+// Linear record tracking one in-flight background task until joined on completion or shutdown.
+struct PendingTask<A> {
+    let id: Int
+    var receiver: ChannelReceiver<A>
+    var handle: JoinHandle<Void>
+}
+
+// Linear task coordinator owned by `runApp`, ensuring every spawned background task is joined
+// immediately on completion (never exhausting the 256-task limit) and drained cleanly on exit.
+public struct AppTasks<A> {
+    let wake: WakeHandle
+    var nextId: Int
+    var pending: [PendingTask<A>]
+
+    public func wakeHandle(): WakeHandle {
+        return self.wake
+    }
+
+    public mutating func allocateTaskId(): Int {
+        let id = self.nextId
+        &self.nextId += 1
+        return id
+    }
+
+    public mutating func track(
+        taskId: Int,
+        receiver: consuming ChannelReceiver<A>,
+        handle: consuming JoinHandle<Void>): Void {
+        &self.pending.append(element: consume PendingTask(
+            id: taskId,
+            receiver: consume receiver,
+            handle: consume handle))
+    }
+
+    public func activeCount(): Int {
+        return self.pending.count
+    }
+
+    // Extracts and joins the finished task with `taskId`, returning its delivered Action.
+    public mutating func finishTask(taskId: Int): A? {
+        var kept: [PendingTask<A>] = []
+        var delivered: A? = nil
+        var draining = true
+        while draining {
+            let popped = &self.pending.removeLast()
+            match consume popped {
+                .Some(task) => {
+                    if task.id == taskId {
+                        let received = task.receiver.receive()
+                        consume task.receiver.close()
+                        consume task.handle.join()
+                        match consume received {
+                            .Ok(act) => { delivered = consume act },
+                            .Err(_) => {},
+                        }
+                    } else {
+                        &kept.append(element: consume task)
+                    }
+                },
+                .None => { draining = false },
+            }
+        }
+        // Restore remaining tasks in original order.
+        var restoring = true
+        while restoring {
+            let popped = &kept.removeLast()
+            match consume popped {
+                .Some(task) => { &self.pending.append(element: consume task) },
+                .None => { restoring = false },
+            }
+        }
+        consume kept.consumeEmpty()
+        return delivered
+    }
+
+    // Joins every still-running background task and frees storage cleanly on app shutdown.
+    public consuming func shutdown(): Void {
+        var draining = true
+        while draining {
+            let popped = &self.pending.removeLast()
+            match consume popped {
+                .Some(task) => {
+                    consume task.receiver.close()
+                    consume task.handle.join()
+                },
+                .None => { draining = false },
+            }
+        }
+        consume self.pending.consumeEmpty()
+    }
+}
+
+public func newAppTasks<A>(wake: WakeHandle): AppTasks<A> {
+    return AppTasks(wake: wake, nextId: 1, pending: [])
+}
+
+// Opens a 1-slot SPSC Channel and returns a fresh `taskId` alongside `(receiver, reply)` for `spawn`.
+public func openTaskReply<A>(
+    tasks: inout AppTasks<A>,
+    receiver: initializing ChannelReceiver<A>,
+    reply: initializing TaskReply<A>): Int {
+    let taskId = &tasks.allocateTaskId()
+    var sender: ChannelSender<A>
+    var rx: ChannelReceiver<A>
+    channel(capacity: 1, sender: &sender, receiver: &rx)
+    &receiver = consume rx
+    &reply = TaskReply(taskId: taskId, sender: consume sender, wake: tasks.wakeHandle())
+    return taskId
+}
+
+public struct AppOptions {
+    public let title: String
+    public let width: Int32 = 960
+    public let height: Int32 = 640
+    public let resizable: Bool = true
+    public let hidden: Bool = false
+    public let softwareAdapter: Bool = false
+    public let clearColor: Color = colorRgb8(r: 15, g: 19, b: 28)
+    public let closeOnEscape: Bool = true
+}
+
+func enqueueCommand<A: Copyable>(command: Command<A>, queue: inout [A]): Void {
+    match command {
+        .None => {},
+        .Emit(action) => { &queue.append(element: action) },
+        .Batch(list) => {
+            var i = 0
+            while i < list.count {
+                enqueueCommand(command: list[i], queue: &queue)
+                i += 1
+            }
+        },
+    }
+}
+
+// Runs a TEA desktop application with async `Command<Action>` and `AppTasks<Action>` support.
+// Uses 0%-CPU idle waiting (`timeoutMs = -1`) when quiescent and ~120fps ticks only while
+// retained hover transitions are actively interpolating.
+public func runApp<S, A: Copyable>(
+    options: AppOptions,
+    initialState: consuming S,
+    initialCommand: Command<A> = .None,
+    update: (inout S, A, inout AppTasks<A>): Command<A>,
+    view: (S): Element<A>): Result<Void, WindowError> {
+    var window = openWindow(options: WindowOptions(
+        title: options.title,
+        logicalWidth: options.width,
+        logicalHeight: options.height,
+        resizable: options.resizable,
+        hidden: options.hidden,
+        softwareAdapter: options.softwareAdapter))?
+
+    var textSys: TextSystem
+    match createTextSystem() {
+        .Ok(ts) => { textSys = consume ts },
+        .Err(err) => {
+            consume window.close()
+            return .Err(err)
+        },
+    }
+
+    let fonts = match resolveDefaultFontPalette(textSys: textSys) {
+        .Ok(p) => p,
+        .Err(err) => {
+            consume textSys.close()
+            consume window.close()
+            return .Err(err)
+        },
+    }
+
+    var state = consume initialState
+    var tasks: AppTasks<A> = newAppTasks(wake: window.wakeHandle())
+    var retained = newRetainedTree()
+    var actions: [A] = []
+    var pendingActions: [A] = []
+    enqueueCommand(command: initialCommand, queue: &pendingActions)
+
+    var scene = newScene()
+    var needsViewRebuild = true
+    var needsLayout = true
+    var needsPaint = true
+    var animating = false
+    var lastFrameNs = UI.PlatformHAL.monotonicNanoseconds()
+    var running = true
+
+    while running {
+        // 1. Drain any completed background tasks without blocking.
+        var drainingTasks = true
+        while drainingTasks {
+            match window.pollCompletedTask() {
+                .Ok(.Some(taskId)) => {
+                    match &tasks.finishTask(taskId: taskId) {
+                        .Some(act) => { &pendingActions.append(element: act) },
+                        .None => {},
+                    }
+                },
+                .Ok(.None) => { drainingTasks = false },
+                .Err(_) => {
+                    drainingTasks = false
+                    running = false
+                },
+            }
+        }
+
+        // 2. Process queued TEA actions until quiescent.
+        var actIdx = 0
+        while actIdx < pendingActions.count {
+            let cmd = update(&state, pendingActions[actIdx], &tasks)
+            enqueueCommand(command: cmd, queue: &pendingActions)
+            needsViewRebuild = true
+            actIdx += 1
+        }
+        if pendingActions.count > 0 {
+            pendingActions = []
+        }
+
+        // 3. Reconcile declarative view tree against retained arena when state changed.
+        if needsViewRebuild {
+            let element = view(state)
+            reconcile(tree: &retained, root: element, actions: &actions)
+            needsViewRebuild = false
+            needsLayout = true
+            needsPaint = true
+        }
+
+        // 4. Advance 120fps hover transitions when animating.
+        let nowNs = UI.PlatformHAL.monotonicNanoseconds()
+        let dtNs: UInt64 = if nowNs >= lastFrameNs { nowNs - lastFrameNs } else { 0 }
+        let dtMs = ((dtNs as Float) / 1000000.0)
+        lastFrameNs = nowNs
+        if animating {
+            let stillAnimating = stepTransitions(tree: &retained, dtMs: dtMs)
+            animating = stillAnimating
+            needsPaint = true
+        }
+
+        // 5. Layout and paint when dirty.
+        if needsLayout || needsPaint {
+            match window.metrics() {
+                .Ok(m) => {
+                    let lw = m.logicalWidth as Float
+                    let lh = m.logicalHeight as Float
+                    let dpi = m.dpiScale
+                    if needsLayout {
+                        layoutRetainedTree(
+                            tree: &retained,
+                            textSys: &textSys,
+                            fonts: fonts,
+                            availableWidth: lw,
+                            availableHeight: lh,
+                            dpiScale: dpi)
+                        needsLayout = false
+                    }
+                    &scene.clear()
+                    paintRetainedTree(
+                        tree: retained,
+                        window: window,
+                        textSys: &textSys,
+                        fonts: fonts,
+                        scene: &scene,
+                        dpiScale: dpi)
+                    let _sub = scene.submit(window: window, clearColor: options.clearColor)
+                    needsPaint = false
+                },
+                .Err(_) => { running = false },
+            }
+        }
+
+        if !running { break }
+
+        // 6. Block at 0% CPU when idle, or ~8ms (~120fps) while transitions are interpolating.
+        let timeoutMs: Int32 = if animating { 8 } else { -1 }
+        match window.waitEvents(timeoutMs: timeoutMs) {
+            .Ok(_) => {},
+            .Err(_) => { break },
+        }
+
+        // 7. Drain OS events.
+        var polling = true
+        while polling {
+            match window.pollEvent() {
+                .Ok(.Some(ev)) => {
+                    match ev {
+                        .CloseRequested(timestampNs: _) => { running = false },
+                        .Resized(physicalWidth: _, physicalHeight: _, timestampNs: _) => {
+                            needsLayout = true
+                            needsPaint = true
+                        },
+                        .DpiChanged(dpiScale: _, physicalWidth: _, physicalHeight: _, timestampNs: _) => {
+                            needsLayout = true
+                            needsPaint = true
+                        },
+                        .MouseMove(x: mx, y: my, modifiers: _, timestampNs: _) => {
+                            if updateHover(tree: &retained, x: mx, y: my) {
+                                let still = stepTransitions(tree: &retained, dtMs: 0.0)
+                                animating = still
+                                needsPaint = true
+                            }
+                        },
+                        .MouseDown(x: mx, y: my, button: btn, modifiers: _, timestampNs: _) => {
+                            match btn {
+                                .Left => {
+                                    let hit = hitTest(tree: retained, x: mx, y: my)
+                                    if hit.actionIndex >= 0 && hit.actionIndex < actions.count {
+                                        &pendingActions.append(element: actions[hit.actionIndex])
+                                    }
+                                },
+                                _ => {},
+                            }
+                        },
+                        .MouseWheel(deltaX: _, deltaY: dy, modifiers: _, timestampNs: _) => {
+                            // Wheel scrolls the ScrollView currently under the hovered cursor or root scroll.
+                            var scrollIdx = -1
+                            if retained.hoveredNode >= 0 && retained.hoveredNode < retained.nodes.count {
+                                var cur = retained.hoveredNode
+                                while cur >= 0 {
+                                    if retained.nodes[cur].isScrollView {
+                                        scrollIdx = cur
+                                        break
+                                    }
+                                    cur = retained.nodes[cur].parentIdx
+                                }
+                            }
+                            if scrollIdx >= 0 {
+                                let r = retained.nodes[scrollIdx].paintRect
+                                if scrollAt(tree: &retained, x: r.x + 1.0, y: r.y + 1.0, deltaY: dy) {
+                                    needsPaint = true
+                                }
+                            }
+                        },
+                        .KeyDown(keyCode: kc, isRepeat: _, modifiers: _, timestampNs: _) => {
+                            if options.closeOnEscape && kc == 27 {
+                                running = false
+                            }
+                        },
+                        .WakeUp(timestampNs: _) => {},
+                        .MouseUp(x: _, y: _, button: _, modifiers: _, timestampNs: _) => {},
+                        .KeyUp(keyCode: _, modifiers: _, timestampNs: _) => {},
+                        .TextInput(codepoint: _, modifiers: _, timestampNs: _) => {},
+                        .FocusChanged(focused: _, timestampNs: _) => {},
+                    }
+                },
+                .Ok(.None) => { polling = false },
+                .Err(_) => {
+                    polling = false
+                    running = false
+                },
+            }
+        }
+    }
+
+    consume tasks.shutdown()
+    consume textSys.close()
+    consume window.close()
+    return .Ok(())
+}

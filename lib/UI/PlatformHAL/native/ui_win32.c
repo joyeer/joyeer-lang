@@ -19,8 +19,9 @@ static const GUID JOYEER_IID_IDXGIFactory =
 static const GUID JOYEER_IID_ID3D11Texture2D =
     { 0x6f15aaf2, 0xd208, 0x4e89, { 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c } };
 
-#define JOYEER_UI_MAX_WINDOWS 64u
-#define JOYEER_WM_WAKE_UP     (WM_APP + 1)
+#define JOYEER_UI_MAX_WINDOWS    64u
+#define JOYEER_UI_TASK_QUEUE_CAP 256u
+#define JOYEER_WM_WAKE_UP        (WM_APP + 1)
 
 typedef BOOL(WINAPI* JoyeerSetProcessDpiAwarenessContextFn)(DPI_AWARENESS_CONTEXT);
 typedef UINT(WINAPI* JoyeerGetDpiForWindowFn)(HWND);
@@ -32,6 +33,9 @@ typedef struct JoyeerUiSlot {
     HWND hwnd;
     volatile LONG wake_pending;
     JoyeerUiWindow* window;
+    int64_t completed_tasks[JOYEER_UI_TASK_QUEUE_CAP];
+    uint32_t completed_head;
+    uint32_t completed_count;
 } JoyeerUiSlot;
 
 static SRWLOCK g_table_lock = SRWLOCK_INIT;
@@ -673,6 +677,8 @@ int64_t joyeer_ui_window_create(
             g_slots[i].hwnd = NULL;
             g_slots[i].wake_pending = 0;
             g_slots[i].window = NULL;
+            g_slots[i].completed_head = 0;
+            g_slots[i].completed_count = 0;
             slot_index = i;
             generation = g_slots[i].generation;
             break;
@@ -810,6 +816,8 @@ void joyeer_ui_window_destroy(int64_t handle) {
         g_slots[slot].hwnd = NULL;
         g_slots[slot].window = NULL;
         g_slots[slot].wake_pending = 0;
+        g_slots[slot].completed_head = 0;
+        g_slots[slot].completed_count = 0;
         g_slots[slot].generation++;
         if (g_slots[slot].generation == 0) g_slots[slot].generation = 1u;
     }
@@ -924,6 +932,64 @@ int32_t joyeer_ui_window_wake_up(int64_t handle) {
     }
     ReleaseSRWLockShared(&g_table_lock);
     return status;
+}
+
+int32_t joyeer_ui_window_complete_task(int64_t handle, int64_t task_id) {
+    if (task_id <= 0) return JOYEER_UI_ERR_INVALID_ARGUMENT;
+    uint32_t slot = 0;
+    uint32_t gen = 0;
+    if (!decode_handle(handle, &slot, &gen)) return JOYEER_UI_ERR_INVALID_HANDLE;
+
+    int32_t status = JOYEER_UI_ERR_INVALID_HANDLE;
+    HWND target_hwnd = NULL;
+    bool need_post = false;
+    AcquireSRWLockExclusive(&g_table_lock);
+    if (g_slots[slot].occupied && g_slots[slot].generation == gen && g_slots[slot].hwnd != NULL) {
+        if (g_slots[slot].completed_count < JOYEER_UI_TASK_QUEUE_CAP) {
+            uint32_t tail = (g_slots[slot].completed_head + g_slots[slot].completed_count) % JOYEER_UI_TASK_QUEUE_CAP;
+            g_slots[slot].completed_tasks[tail] = task_id;
+            g_slots[slot].completed_count++;
+            status = JOYEER_UI_OK;
+            if (InterlockedCompareExchange(&g_slots[slot].wake_pending, 1, 0) == 0) {
+                target_hwnd = g_slots[slot].hwnd;
+                need_post = true;
+            }
+        } else {
+            status = JOYEER_UI_ERR_PLATFORM;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_table_lock);
+
+    if (need_post && target_hwnd != NULL) {
+        if (!PostMessageW(target_hwnd, JOYEER_WM_WAKE_UP, 0, 0)) {
+            InterlockedExchange(&g_slots[slot].wake_pending, 0);
+        }
+    }
+    return status;
+}
+
+int64_t joyeer_ui_window_poll_completed_task(int64_t handle) {
+    uint32_t slot = 0;
+    uint32_t gen = 0;
+    if (!decode_handle(handle, &slot, &gen)) return JOYEER_UI_ERR_INVALID_HANDLE;
+
+    int64_t result = JOYEER_UI_ERR_INVALID_HANDLE;
+    AcquireSRWLockExclusive(&g_table_lock);
+    if (g_slots[slot].occupied && g_slots[slot].generation == gen) {
+        if (g_slots[slot].completed_count > 0) {
+            result = g_slots[slot].completed_tasks[g_slots[slot].completed_head];
+            g_slots[slot].completed_head = (g_slots[slot].completed_head + 1u) % JOYEER_UI_TASK_QUEUE_CAP;
+            g_slots[slot].completed_count--;
+        } else {
+            result = 0;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_table_lock);
+    return result;
+}
+
+uint64_t joyeer_ui_monotonic_ns(void) {
+    return monotonic_ns();
 }
 
 int32_t joyeer_ui_atlas_create(

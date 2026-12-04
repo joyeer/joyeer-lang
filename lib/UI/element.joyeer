@@ -1,0 +1,166 @@
+// Declarative Element<A> value tree and core pure-function UI primitives (docs/impl/ui.md §6).
+
+public enum ElementKind<A: Copyable> {
+    Box,
+    Text(content: String),
+    Button(label: String, onClick: A?),
+    Checkbox(label: String, checked: Bool, onToggle: A?),
+    ScrollView,
+}
+
+public struct Element<A: Copyable> {
+    public let key: String?
+    public let kind: ElementKind<A>
+    public let styles: [Style]
+    public let onClick: A?
+    public let children: [Element<A>]
+}
+
+// Generic styled container (defaults to Column direction).
+public func View<A: Copyable>(
+    styles: [Style] = [],
+    key: String? = nil,
+    onClick: A? = nil,
+    children: [Element<A>] = []): Element<A> {
+    return Element(
+        key: key,
+        kind: .Box,
+        styles: styles,
+        onClick: onClick,
+        children: children)
+}
+
+// Vertical stack container.
+public func VStack<A: Copyable>(
+    gap: Float = 8.0,
+    styles: [Style] = [],
+    key: String? = nil,
+    children: [Element<A>] = []): Element<A> {
+    var combined: [Style] = [.FlexDirection(.Column), .Gap(gap)]
+    var i = 0
+    while i < styles.count {
+        &combined.append(element: styles[i])
+        i += 1
+    }
+    return Element(
+        key: key,
+        kind: .Box,
+        styles: combined,
+        onClick: nil,
+        children: children)
+}
+
+// Horizontal stack container.
+public func HStack<A: Copyable>(
+    gap: Float = 8.0,
+    styles: [Style] = [],
+    key: String? = nil,
+    children: [Element<A>] = []): Element<A> {
+    var combined: [Style] = [.FlexDirection(.Row), .Gap(gap)]
+    var i = 0
+    while i < styles.count {
+        &combined.append(element: styles[i])
+        i += 1
+    }
+    return Element(
+        key: key,
+        kind: .Box,
+        styles: combined,
+        onClick: nil,
+        children: children)
+}
+
+// Single-line text leaf measured by DirectWrite during Flexbox layout.
+public func Text<A: Copyable>(
+    value: String,
+    styles: [Style] = [],
+    key: String? = nil): Element<A> {
+    return Element(
+        key: key,
+        kind: .Text(content: value),
+        styles: styles,
+        onClick: nil,
+        children: [])
+}
+
+// Interactive button with default styling, hover transition, and click action.
+public func Button<A: Copyable>(
+    label: String,
+    onClick: A,
+    styles: [Style] = [],
+    key: String? = nil): Element<A> {
+    var combined: [Style] = [
+        .PaddingXY(horizontal: 14.0, vertical: 8.0),
+        .CornerRadius(8.0),
+        .Background(colorRgb8(r: 45, g: 108, b: 223)),
+        .Color(colorRgb8(r: 255, g: 255, b: 255)),
+        .FontSize(14.0),
+        .FontWeight(.SemiBold),
+        .AlignSelf(.Start),
+        .Transition(ms: 140),
+        .Hover([
+            .Background(colorRgb8(r: 68, g: 132, b: 245)),
+        ]),
+    ]
+    var i = 0
+    while i < styles.count {
+        &combined.append(element: styles[i])
+        i += 1
+    }
+    return Element(
+        key: key,
+        kind: .Button(label: label, onClick: onClick),
+        styles: combined,
+        onClick: nil,
+        children: [])
+}
+
+// Interactive checkbox with retained hover transition and toggle action.
+public func Checkbox<A: Copyable>(
+    label: String,
+    checked: Bool,
+    onToggle: A,
+    styles: [Style] = [],
+    key: String? = nil): Element<A> {
+    var combined: [Style] = [
+        .PaddingXY(horizontal: 6.0, vertical: 6.0),
+        .CornerRadius(6.0),
+        .Color(colorRgb8(r: 226, g: 232, b: 240)),
+        .FontSize(14.0),
+        .AlignSelf(.Start),
+        .Transition(ms: 120),
+        .Hover([
+            .Background(colorRgba8(r: 255, g: 255, b: 255, a: 18)),
+        ]),
+    ]
+    var i = 0
+    while i < styles.count {
+        &combined.append(element: styles[i])
+        i += 1
+    }
+    return Element(
+        key: key,
+        kind: .Checkbox(label: label, checked: checked, onToggle: onToggle),
+        styles: combined,
+        onClick: nil,
+        children: [])
+}
+
+// Vertically scrollable clipped viewport preserving scroll offset in the retained arena.
+public func ScrollView<A: Copyable>(
+    styles: [Style] = [],
+    key: String? = nil,
+    children: [Element<A>] = []): Element<A> {
+    var combined: [Style] = [.FlexDirection(.Column)]
+    var i = 0
+    while i < styles.count {
+        &combined.append(element: styles[i])
+        i += 1
+    }
+    return Element(
+        key: key,
+        kind: .ScrollView,
+        styles: combined,
+        onClick: nil,
+        children: children)
+}

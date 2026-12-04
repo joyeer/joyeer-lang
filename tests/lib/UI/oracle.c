@@ -158,9 +158,11 @@ int main(void) {
         joyeer_ui_window_destroy(win);
         return fail("out-of-bounds atlas_upload must be rejected");
     }
-    if (joyeer_ui_atlas_upload(win, 1, 4, 4, 16, 16, tile_r8, (int64_t)sizeof(tile_r8)) != JOYEER_UI_OK) {
+    if (joyeer_ui_atlas_upload(win, 1, 4, 4, 16, 16, tile_r8, (int64_t)sizeof(tile_r8)) != JOYEER_UI_OK ||
+        joyeer_ui_atlas_upload(win, 1, 48, 24, 16, 16, tile_r8, (int64_t)sizeof(tile_r8)) != JOYEER_UI_OK ||
+        joyeer_ui_atlas_upload(win, 1, 0, 0, 8, 8, tile_r8, 64) != JOYEER_UI_OK) {
         joyeer_ui_window_destroy(win);
-        return fail("R8 atlas_upload failed");
+        return fail("R8 batched atlas_upload failed");
     }
     if (joyeer_ui_atlas_create(win, 2, 128, 128, JOYEER_UI_ATLAS_FORMAT_BGRA8) != JOYEER_UI_OK) {
         joyeer_ui_window_destroy(win);
@@ -196,6 +198,8 @@ int main(void) {
     write_f32_le(poly + 44, 10.0f / 128.0f);
 
     if (joyeer_ui_frame_submit(win, 0.08f, 0.09f, 0.12f, 1.0f,
+            quad, 1, shadow, 1, mono, 1, poly, 1) != JOYEER_UI_OK ||
+        joyeer_ui_frame_submit(win, 0.08f, 0.09f, 0.12f, 1.0f,
             quad, 1, shadow, 1, mono, 1, poly, 1) != JOYEER_UI_OK) {
         joyeer_ui_window_destroy(win);
         return fail("frame_submit with Mono/Poly sprites failed on hidden WARP window");
@@ -228,6 +232,27 @@ int main(void) {
     if (!saw_wake) {
         joyeer_ui_window_destroy(win);
         return fail("WakeUp event was not delivered to ring buffer");
+    }
+
+    // 6b. Async completed-task queue FIFO + invalid handle safety.
+    if (joyeer_ui_window_poll_completed_task(win) != 0) {
+        joyeer_ui_window_destroy(win);
+        return fail("completed task queue should initially be empty");
+    }
+    if (joyeer_ui_window_complete_task(win, 0) != JOYEER_UI_ERR_INVALID_ARGUMENT) {
+        joyeer_ui_window_destroy(win);
+        return fail("task_id 0 must be rejected");
+    }
+    if (joyeer_ui_window_complete_task(win, 101) != JOYEER_UI_OK ||
+        joyeer_ui_window_complete_task(win, 202) != JOYEER_UI_OK) {
+        joyeer_ui_window_destroy(win);
+        return fail("complete_task failed");
+    }
+    if (joyeer_ui_window_poll_completed_task(win) != 101 ||
+        joyeer_ui_window_poll_completed_task(win) != 202 ||
+        joyeer_ui_window_poll_completed_task(win) != 0) {
+        joyeer_ui_window_destroy(win);
+        return fail("completed task queue FIFO mismatch");
     }
 
     // 7. Generational handle invalidation: double destroy + stale wake_up.

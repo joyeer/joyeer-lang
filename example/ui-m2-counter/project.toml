@@ -1,0 +1,8 @@
+schema-version = 1
+
+[module]
+name = "ui_m2_counter"
+kind = "bin"
+output = "ui-m2-counter"
+sources = ["src/main.joyeer"]
+dependencies = ["UI"]

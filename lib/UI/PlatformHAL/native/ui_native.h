@@ -77,6 +77,15 @@ int32_t joyeer_ui_window_poll_event(int64_t window, uint8_t* out_event_32b);
 
 int32_t joyeer_ui_window_wake_up(int64_t window);
 
+// Thread-safe async task completion notification: enqueues `task_id` (> 0) and wakes the UI thread.
+int32_t joyeer_ui_window_complete_task(int64_t window, int64_t task_id);
+
+// Pops the next completed task ID (> 0), or returns 0 if none are ready, or < 0 on invalid handle.
+int64_t joyeer_ui_window_poll_completed_task(int64_t window);
+
+// Monotonic clock in nanoseconds for 120fps transition timing.
+uint64_t joyeer_ui_monotonic_ns(void);
+
 int32_t joyeer_ui_atlas_create(
     int64_t window, uint32_t atlas_id,
     uint32_t width, uint32_t height, uint32_t format);

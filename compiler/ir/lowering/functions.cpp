@@ -163,12 +163,13 @@ void Builder::linkDeinitializers(const syntax::SourceFileSyntax& root) {
                         module->functions[instanceFunctions[*elementIndex]].elementAddressor = true;
                     }
                 }
+                const auto typeArguments = record->arguments;
                 if (!ir::isInertZero(instance.role) || !model->isCopyable(instance.type)) continue;
                 // A copyable library array or dictionary is copied by its `array_copy` or `dict_copy` method.
                 const auto copySymbol = model->collectionRoleMethod(instance.type,
                         isDict ? semantic::LibraryRole::dictCopy : semantic::LibraryRole::arrayCopy);
                 const auto copyIndex = copySymbol.has_value()
-                        ? model->instanceIndex(*copySymbol, record->arguments) : std::nullopt;
+                        ? model->instanceIndex(*copySymbol, typeArguments) : std::nullopt;
                 if (!copyIndex.has_value() || *copyIndex >= instanceFunctions.size() ||
                     instanceFunctions[*copyIndex] == ir::invalidFunctionId) {
                     report(DiagnosticId::missingSymbol, declaration->deinitializer->span,

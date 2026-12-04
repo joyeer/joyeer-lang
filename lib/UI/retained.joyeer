@@ -1,0 +1,876 @@
+// Xilem-style Retained Arena, structural/keyed reconciliation, Equatable MemoCache,
+// reverse-paint-order clipped hit testing, 120fps hover transitions, and painting (docs/impl/ui.md §6.3).
+
+public struct EphemeralState {
+    public var scrollOffsetY: Float
+    public var hoverProgress: Float
+    public var focused: Bool
+}
+
+public struct RetainedNode {
+    public let identity: String
+    public let layoutId: NodeId
+    public let parentIdx: Int
+    public var firstChild: Int
+    public var lastChild: Int
+    public var nextSibling: Int
+    public let style: ResolvedStyle
+    public let text: String
+    public let isText: Bool
+    public let isButton: Bool
+    public let isCheckbox: Bool
+    public let isChecked: Bool
+    public let isScrollView: Bool
+    public let actionIndex: Int
+    public var scrollOffsetY: Float
+    public var contentHeight: Float
+    public var hoverProgress: Float
+    public var hovered: Bool
+    public var focused: Bool
+    public var paintRect: Rect
+    public var clipRect: Rect
+}
+
+public struct HitResult {
+    public let nodeIndex: Int
+    public let actionIndex: Int
+    public let scrollNodeIndex: Int
+}
+
+public func emptyHitResult(): HitResult {
+    return HitResult(nodeIndex: -1, actionIndex: -1, scrollNodeIndex: -1)
+}
+
+public struct RetainedTree {
+    public var nodes: [RetainedNode]
+    public var layoutTree: LayoutTree
+    var ephemeral: [String: EphemeralState]
+    public var rootIdx: Int
+    public var hoveredNode: Int
+    public var focusedNode: Int
+
+    public func nodeCount(): Int {
+        return self.nodes.count
+    }
+
+    public func findByIdentity(identity: String): Int {
+        var i = 0
+        while i < self.nodes.count {
+            if self.nodes[i].identity == identity {
+                return i
+            }
+            i += 1
+        }
+        return -1
+    }
+}
+
+public func newRetainedTree(): RetainedTree {
+    return RetainedTree(
+        nodes: [],
+        layoutTree: newLayoutTree(),
+        ephemeral: [:],
+        rootIdx: -1,
+        hoveredNode: -1,
+        focusedNode: -1)
+}
+
+func formatChildIndex(value: Int): String {
+    if value == 0 { return "0" }
+    var v = value
+    var out = ""
+    if v < 0 {
+        out = "-"
+        v = 0 - v
+    }
+    let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+    var rev: [String] = []
+    while v > 0 {
+        &rev.append(element: digits[v % 10])
+        v = v / 10
+    }
+    var i = rev.count - 1
+    while i >= 0 {
+        out = out + rev[i]
+        i -= 1
+    }
+    return out
+}
+
+func childIdentity(parentPath: String, key: String?, index: Int): String {
+    return match key {
+        .Some(k) => parentPath + "/k:" + k,
+        .None => parentPath + "/" + formatChildIndex(value: index),
+    }
+}
+
+func intersectClipRect(a: Rect, b: Rect): Rect {
+    let aActive = a.width > 0.0 && a.height > 0.0
+    let bActive = b.width > 0.0 && b.height > 0.0
+    if !aActive { return b }
+    if !bActive { return a }
+    let x0 = if a.x > b.x { a.x } else { b.x }
+    let y0 = if a.y > b.y { a.y } else { b.y }
+    let ax1 = a.x + a.width
+    let bx1 = b.x + b.width
+    let ay1 = a.y + a.height
+    let by1 = b.y + b.height
+    let x1 = if ax1 < bx1 { ax1 } else { bx1 }
+    let y1 = if ay1 < by1 { ay1 } else { by1 }
+    let w: Float = if x1 > x0 { x1 - x0 } else { 0.0 }
+    let h: Float = if y1 > y0 { y1 - y0 } else { 0.0 }
+    return Rect(x: x0, y: y0, width: w, height: h)
+}
+
+func reconcileElement<A: Copyable>(
+    tree: inout RetainedTree,
+    previousEphemeral: [String: EphemeralState],
+    nextEphemeral: inout [String: EphemeralState],
+    actions: inout [A],
+    element: Element<A>,
+    identity: String,
+    parentIdx: Int): Int {
+    var resolved = resolveStyles(styles: element.styles)
+    // Direct children of a ScrollView should not shrink to fit the viewport along the scroll axis.
+    if parentIdx >= 0 && tree.nodes[parentIdx].isScrollView {
+        resolved.flex = FlexStyle(
+            direction: resolved.flex.direction,
+            position: resolved.flex.position,
+            width: resolved.flex.width,
+            height: resolved.flex.height,
+            minWidth: resolved.flex.minWidth,
+            minHeight: resolved.flex.minHeight,
+            maxWidth: resolved.flex.maxWidth,
+            maxHeight: resolved.flex.maxHeight,
+            flexGrow: resolved.flex.flexGrow,
+            flexShrink: 0.0,
+            flexBasis: resolved.flex.flexBasis,
+            gap: resolved.flex.gap,
+            padding: resolved.flex.padding,
+            margin: resolved.flex.margin,
+            inset: resolved.flex.inset,
+            justify: resolved.flex.justify,
+            alignItems: resolved.flex.alignItems,
+            alignSelf: resolved.flex.alignSelf)
+    }
+    let layoutId = &tree.layoutTree.addNode(style: resolved.flex)
+    if parentIdx >= 0 {
+        let parentLayoutId = tree.nodes[parentIdx].layoutId
+        &tree.layoutTree.addChild(parent: parentLayoutId, child: layoutId)
+    }
+
+    var text = ""
+    var isText = false
+    var isButton = false
+    var isCheckbox = false
+    var isChecked = false
+    var isScrollView = false
+    var actionIdx: Int = -1
+
+    match element.kind {
+        .Box => {},
+        .Text(content: c) => {
+            text = c
+            isText = true
+        },
+        .Button(label: lbl, onClick: clickOpt) => {
+            text = lbl
+            isButton = true
+            match clickOpt {
+                .Some(act) => {
+                    actionIdx = actions.count
+                    &actions.append(element: act)
+                },
+                .None => {},
+            }
+        },
+        .Checkbox(label: lbl, checked: chk, onToggle: toggleOpt) => {
+            text = lbl
+            isCheckbox = true
+            isChecked = chk
+            match toggleOpt {
+                .Some(act) => {
+                    actionIdx = actions.count
+                    &actions.append(element: act)
+                },
+                .None => {},
+            }
+        },
+        .ScrollView => {
+            isScrollView = true
+        },
+    }
+
+    if actionIdx < 0 {
+        match element.onClick {
+            .Some(act) => {
+                actionIdx = actions.count
+                &actions.append(element: act)
+            },
+            .None => {},
+        }
+    }
+
+    let preserved = previousEphemeral.get(key: identity) ??
+        EphemeralState(scrollOffsetY: 0.0, hoverProgress: 0.0, focused: false)
+    &nextEphemeral[identity] = preserved
+
+    let nodeIdx = tree.nodes.count
+    &tree.nodes.append(element: RetainedNode(
+        identity: identity,
+        layoutId: layoutId,
+        parentIdx: parentIdx,
+        firstChild: -1,
+        lastChild: -1,
+        nextSibling: -1,
+        style: resolved,
+        text: text,
+        isText: isText,
+        isButton: isButton,
+        isCheckbox: isCheckbox,
+        isChecked: isChecked,
+        isScrollView: isScrollView,
+        actionIndex: actionIdx,
+        scrollOffsetY: preserved.scrollOffsetY,
+        contentHeight: 0.0,
+        hoverProgress: preserved.hoverProgress,
+        hovered: false,
+        focused: preserved.focused,
+        paintRect: unclippedRect(),
+        clipRect: unclippedRect()))
+
+    if preserved.focused {
+        &tree.focusedNode = nodeIdx
+    }
+
+    if parentIdx >= 0 {
+        let tail = tree.nodes[parentIdx].lastChild
+        if tail < 0 {
+            &tree.nodes[parentIdx].firstChild = nodeIdx
+            &tree.nodes[parentIdx].lastChild = nodeIdx
+        } else {
+            &tree.nodes[tail].nextSibling = nodeIdx
+            &tree.nodes[parentIdx].lastChild = nodeIdx
+        }
+    }
+
+    var i = 0
+    while i < element.children.count {
+        let child = element.children[i]
+        let cId = childIdentity(parentPath: identity, key: child.key, index: i)
+        let _childIdx = reconcileElement(
+            tree: &tree,
+            previousEphemeral: previousEphemeral,
+            nextEphemeral: &nextEphemeral,
+            actions: &actions,
+            element: child,
+            identity: cId,
+            parentIdx: nodeIdx)
+        i += 1
+    }
+
+    return nodeIdx
+}
+
+// Reconciles a new declarative `Element<A>` tree against `tree`, preserving ephemeral widget
+// state (scroll offset, focus, hover transition progress) for nodes matched by structural path
+// or explicit `key:` and pruning stale identities.
+public func reconcile<A: Copyable>(
+    tree: inout RetainedTree,
+    root: Element<A>,
+    actions: inout [A]): Void {
+    // Snapshot live ephemeral state from current nodes before rebuilding arena.
+    var previous = tree.ephemeral
+    var i = 0
+    while i < tree.nodes.count {
+        let n = tree.nodes[i]
+        &previous[n.identity] = EphemeralState(
+            scrollOffsetY: n.scrollOffsetY,
+            hoverProgress: n.hoverProgress,
+            focused: n.focused)
+        i += 1
+    }
+
+    &tree.nodes = []
+    &tree.layoutTree.clear()
+    &tree.hoveredNode = -1
+    &tree.focusedNode = -1
+    &actions = []
+
+    var nextEphemeral: [String: EphemeralState] = [:]
+    let rootId = match root.key {
+        .Some(k) => "root/k:" + k,
+        .None => "root",
+    }
+    let rootIdx = reconcileElement(
+        tree: &tree,
+        previousEphemeral: previous,
+        nextEphemeral: &nextEphemeral,
+        actions: &actions,
+        element: root,
+        identity: rootId,
+        parentIdx: -1)
+    &tree.rootIdx = rootIdx
+    &tree.ephemeral = nextEphemeral
+}
+
+// Equatable-backed subtree memoization cache (docs/impl/ui.md §6.3).
+public struct MemoCache<K: Equatable & Copyable, A: Copyable> {
+    var lookup: [String: Int]
+    var keys: [K]
+    var elements: [Element<A>]
+    public var hits: Int
+    public var misses: Int
+
+    public func entryCount(): Int {
+        return self.keys.count
+    }
+
+    public mutating func clear(): Void {
+        &self.lookup = [:]
+        &self.keys = []
+        &self.elements = []
+    }
+}
+
+public func newMemoCache<K: Equatable & Copyable, A: Copyable>(): MemoCache<K, A> {
+    return MemoCache(lookup: [:], keys: [], elements: [], hits: 0, misses: 0)
+}
+
+public func memo<K: Equatable & Copyable, A: Copyable>(
+    cache: inout MemoCache<K, A>,
+    id: String,
+    value: K,
+    build: (K): Element<A>): Element<A> {
+    match cache.lookup.get(key: id) {
+        .Some(idx) => {
+            if cache.keys[idx] == value {
+                &cache.hits += 1
+                return cache.elements[idx]
+            }
+            let built = build(value)
+            &cache.keys[idx] = value
+            &cache.elements[idx] = built
+            &cache.misses += 1
+            return built
+        },
+        .None => {
+            let built = build(value)
+            let idx = cache.keys.count
+            &cache.keys.append(element: value)
+            &cache.elements.append(element: built)
+            &cache.lookup[id] = idx
+            &cache.misses += 1
+            return built
+        },
+    }
+}
+
+// Font palette for regular/medium/semibold/bold weights.
+public struct FontPalette {
+    public let regular: FontId
+    public let medium: FontId
+    public let semiBold: FontId
+    public let bold: FontId
+
+    public func forWeight(weight: FontWeight): FontId {
+        return match weight {
+            .Regular => self.regular,
+            .Medium => self.medium,
+            .SemiBold => self.semiBold,
+            .Bold => self.bold,
+        }
+    }
+}
+
+public func resolveDefaultFontPalette(textSys: borrowing TextSystem): Result<FontPalette, WindowError> {
+    let regular = textSys.resolveFont(weight: fontWeightRegular)?
+    let medium = textSys.resolveFont(weight: fontWeightMedium)?
+    let semiBold = textSys.resolveFont(weight: fontWeightSemiBold)?
+    let bold = textSys.resolveFont(weight: fontWeightBold)?
+    return .Ok(FontPalette(regular: regular, medium: medium, semiBold: semiBold, bold: bold))
+}
+
+// Headless approximate leaf measurer for tests without a native TextSystem.
+struct HeadlessLeafMeasurer {
+    var nodes: [RetainedNode]
+}
+
+extension HeadlessLeafMeasurer: LayoutMeasurer {
+    public mutating func measure(node: NodeId, availableWidth: Float?, availableHeight: Float?): Size? {
+        if node.index < 0 || node.index >= self.nodes.count { return nil }
+        let n = self.nodes[node.index]
+        if n.isText || n.isButton {
+            let charW = n.style.fontSize * 0.58
+            let w = (n.text.count as Float) * charW
+            let h = n.style.fontSize * 1.35
+            return Size(width: w, height: h)
+        }
+        if n.isCheckbox {
+            let charW = n.style.fontSize * 0.58
+            let w = 26.0 + (n.text.count as Float) * charW
+            let h = maxFloat(a: 20.0, b: n.style.fontSize * 1.35)
+            return Size(width: w, height: h)
+        }
+        return nil
+    }
+}
+
+// Pre-measured leaf sizes computed via DirectWrite before running Flexbox.
+struct PrecomputedMeasurer {
+    var widths: [Int: Float]
+    var heights: [Int: Float]
+}
+
+extension PrecomputedMeasurer: LayoutMeasurer {
+    public mutating func measure(node: NodeId, availableWidth: Float?, availableHeight: Float?): Size? {
+        return match self.widths.get(key: node.index) {
+            .Some(w) => Size(width: w, height: self.heights.get(key: node.index) ?? 18.0),
+            .None => nil,
+        }
+    }
+}
+
+func updatePaintGeometry(
+    tree: inout RetainedTree,
+    nodeIdx: Int,
+    scrollOffsetY: Float,
+    clipRect: Rect): Void {
+    let raw = tree.layoutTree.layoutOf(node: tree.nodes[nodeIdx].layoutId).toRect()
+    let shifted = Rect(
+        x: raw.x,
+        y: raw.y - scrollOffsetY,
+        width: raw.width,
+        height: raw.height)
+    &tree.nodes[nodeIdx].paintRect = shifted
+    &tree.nodes[nodeIdx].clipRect = clipRect
+
+    var childClip = clipRect
+    var childScrollY = scrollOffsetY
+    if tree.nodes[nodeIdx].isScrollView {
+        // Compute total content height from children before clamping scroll offset.
+        var maxBottom: Float = raw.y + tree.nodes[nodeIdx].style.flex.padding.top
+        var c = tree.nodes[nodeIdx].firstChild
+        while c >= 0 {
+            let cr = tree.layoutTree.layoutOf(node: tree.nodes[c].layoutId)
+            let cb = cr.y + cr.height + tree.nodes[c].style.flex.margin.bottom
+            if cb > maxBottom { maxBottom = cb }
+            c = tree.nodes[c].nextSibling
+        }
+        let contentH = (maxBottom - raw.y) + tree.nodes[nodeIdx].style.flex.padding.bottom
+        &tree.nodes[nodeIdx].contentHeight = contentH
+        let maxScroll = maxFloat(a: 0.0, b: contentH - raw.height)
+        var offset = tree.nodes[nodeIdx].scrollOffsetY
+        if offset < 0.0 { offset = 0.0 }
+        if offset > maxScroll { offset = maxScroll }
+        &tree.nodes[nodeIdx].scrollOffsetY = offset
+        childScrollY = scrollOffsetY + offset
+        childClip = intersectClipRect(a: clipRect, b: shifted)
+    }
+
+    var child = tree.nodes[nodeIdx].firstChild
+    while child >= 0 {
+        updatePaintGeometry(
+            tree: &tree,
+            nodeIdx: child,
+            scrollOffsetY: childScrollY,
+            clipRect: childClip)
+        child = tree.nodes[child].nextSibling
+    }
+}
+
+// Computes Flexbox layout and ScrollView paint/clip geometry headlessly (no GPU/DirectWrite needed).
+public func layoutRetainedTreeHeadless(
+    tree: inout RetainedTree,
+    availableWidth: Float,
+    availableHeight: Float,
+    dpiScale: Float = 1.0): Void {
+    if tree.rootIdx < 0 { return }
+    var measurer = HeadlessLeafMeasurer(nodes: tree.nodes)
+    computeLayout(
+        tree: &tree.layoutTree,
+        root: tree.nodes[tree.rootIdx].layoutId,
+        availableWidth: availableWidth,
+        availableHeight: availableHeight,
+        dpiScale: dpiScale,
+        measurer: &measurer)
+    let rootIdx = tree.rootIdx
+    updatePaintGeometry(
+        tree: &tree,
+        nodeIdx: rootIdx,
+        scrollOffsetY: 0.0,
+        clipRect: unclippedRect())
+}
+
+// Computes Flexbox layout using native DirectWrite text measurement for Text/Button/Checkbox leaves.
+public func layoutRetainedTree(
+    tree: inout RetainedTree,
+    textSys: inout TextSystem,
+    fonts: FontPalette,
+    availableWidth: Float,
+    availableHeight: Float,
+    dpiScale: Float = 1.0): Void {
+    if tree.rootIdx < 0 { return }
+    var measurer = PrecomputedMeasurer(widths: [:], heights: [:])
+    var i = 0
+    while i < tree.nodes.count {
+        let n = tree.nodes[i]
+        if n.isText || n.isButton || n.isCheckbox {
+            let font = fonts.forWeight(weight: n.style.fontWeight)
+            let measured = match &textSys.measureLine(
+                font: font,
+                fontSizePx: n.style.fontSize,
+                dpiScale: dpiScale,
+                text: n.text) {
+                .Ok(sz) => sz,
+                .Err(_) => Size(
+                    width: (n.text.count as Float) * n.style.fontSize * 0.58,
+                    height: n.style.fontSize * 1.35),
+            }
+            if n.isCheckbox {
+                &measurer.widths[n.layoutId.index] = 26.0 + measured.width
+                &measurer.heights[n.layoutId.index] = maxFloat(a: 20.0, b: measured.height)
+            } else {
+                &measurer.widths[n.layoutId.index] = measured.width
+                &measurer.heights[n.layoutId.index] = measured.height
+            }
+        }
+        i += 1
+    }
+    let rootIdx = tree.rootIdx
+    computeLayout(
+        tree: &tree.layoutTree,
+        root: tree.nodes[rootIdx].layoutId,
+        availableWidth: availableWidth,
+        availableHeight: availableHeight,
+        dpiScale: dpiScale,
+        measurer: &measurer)
+    updatePaintGeometry(
+        tree: &tree,
+        nodeIdx: rootIdx,
+        scrollOffsetY: 0.0,
+        clipRect: unclippedRect())
+}
+
+func pointInClip(clip: Rect, x: Float, y: Float): Bool {
+    if clip.width <= 0.0 || clip.height <= 0.0 {
+        return true
+    }
+    return clip.contains(px: x, py: y)
+}
+
+func hitTestNode(
+    tree: RetainedTree,
+    nodeIdx: Int,
+    x: Float,
+    y: Float,
+    ancestorScroll: Int): HitResult {
+    let n = tree.nodes[nodeIdx]
+    if !pointInClip(clip: n.clipRect, x: x, y: y) {
+        return emptyHitResult()
+    }
+    let insideSelf = n.paintRect.contains(px: x, py: y)
+    // A ScrollView clips all descendants to its viewport.
+    if n.isScrollView && !insideSelf {
+        return emptyHitResult()
+    }
+    let nextScroll = if n.isScrollView && insideSelf { nodeIdx } else { ancestorScroll }
+
+    // Collect children and test in reverse paint order (topmost visual child first).
+    var children: [Int] = []
+    var c = n.firstChild
+    while c >= 0 {
+        &children.append(element: c)
+        c = tree.nodes[c].nextSibling
+    }
+    var i = children.count - 1
+    while i >= 0 {
+        let hit = hitTestNode(
+            tree: tree,
+            nodeIdx: children[i],
+            x: x,
+            y: y,
+            ancestorScroll: nextScroll)
+        if hit.nodeIndex >= 0 {
+            return hit
+        }
+        i -= 1
+    }
+
+    if insideSelf {
+        return HitResult(
+            nodeIndex: nodeIdx,
+            actionIndex: n.actionIndex,
+            scrollNodeIndex: nextScroll)
+    }
+    return emptyHitResult()
+}
+
+// Performs reverse-paint-order clipped hit testing against `tree`.
+public func hitTest(tree: RetainedTree, x: Float, y: Float): HitResult {
+    if tree.rootIdx < 0 { return emptyHitResult() }
+    return hitTestNode(tree: tree, nodeIdx: tree.rootIdx, x: x, y: y, ancestorScroll: -1)
+}
+
+// Updates hovered flags on nodes along the hit chain without firing application Actions.
+// Returns true if hovered node identity changed.
+public func updateHover(tree: inout RetainedTree, x: Float, y: Float): Bool {
+    let hit = hitTest(tree: tree, x: x, y: y)
+    let prevHovered = tree.hoveredNode
+    var i = 0
+    while i < tree.nodes.count {
+        &tree.nodes[i].hovered = false
+        i += 1
+    }
+    var cursor = hit.nodeIndex
+    while cursor >= 0 {
+        &tree.nodes[cursor].hovered = true
+        cursor = tree.nodes[cursor].parentIdx
+    }
+    &tree.hoveredNode = hit.nodeIndex
+    return hit.nodeIndex != prevHovered
+}
+
+// Applies a vertical mouse-wheel delta to the innermost ScrollView under `(x, y)`.
+// Returns true if the scroll offset changed.
+public func scrollAt(tree: inout RetainedTree, x: Float, y: Float, deltaY: Float): Bool {
+    let hit = hitTest(tree: tree, x: x, y: y)
+    if hit.scrollNodeIndex < 0 { return false }
+    let idx = hit.scrollNodeIndex
+    let viewportH = tree.nodes[idx].paintRect.height
+    let maxScroll = maxFloat(a: 0.0, b: tree.nodes[idx].contentHeight - viewportH)
+    let prev = tree.nodes[idx].scrollOffsetY
+    var next = prev - deltaY * 40.0
+    if next < 0.0 { next = 0.0 }
+    if next > maxScroll { next = maxScroll }
+    let diff = next - prev
+    if diff > -0.01 && diff < 0.01 {
+        return false
+    }
+    &tree.nodes[idx].scrollOffsetY = next
+    &tree.ephemeral[tree.nodes[idx].identity] = EphemeralState(
+        scrollOffsetY: next,
+        hoverProgress: tree.nodes[idx].hoverProgress,
+        focused: tree.nodes[idx].focused)
+    let rootIdx = tree.rootIdx
+    updatePaintGeometry(
+        tree: &tree,
+        nodeIdx: rootIdx,
+        scrollOffsetY: 0.0,
+        clipRect: unclippedRect())
+    return true
+}
+
+// Advances all retained hover transitions by `dtMs` milliseconds.
+// Returns true if any transition is still active (caller keeps animating at ~120fps).
+public func stepTransitions(tree: inout RetainedTree, dtMs: Float): Bool {
+    var active = false
+    var i = 0
+    while i < tree.nodes.count {
+        let n = tree.nodes[i]
+        if n.style.hover.hasAny {
+            let target: Float = if n.hovered { 1.0 } else { 0.0 }
+            let cur = n.hoverProgress
+            if cur != target {
+                var next = target
+                if n.style.transitionMs > 0 && dtMs > 0.0 {
+                    let step = dtMs / (n.style.transitionMs as Float)
+                    if target > cur {
+                        next = cur + step
+                        if next >= target { next = target }
+                    } else {
+                        next = cur - step
+                        if next <= target { next = target }
+                    }
+                }
+                &tree.nodes[i].hoverProgress = next
+                if next != target {
+                    active = true
+                }
+            }
+        }
+        i += 1
+    }
+    return active
+}
+
+func paintNode(
+    tree: RetainedTree,
+    nodeIdx: Int,
+    window: borrowing Window,
+    textSys: inout TextSystem,
+    fonts: FontPalette,
+    scene: inout Scene,
+    dpiScale: Float): Void {
+    let n = tree.nodes[nodeIdx]
+    let rect = n.paintRect
+    let clip = n.clipRect
+
+    // Cull nodes completely outside ancestor clip rect.
+    if clip.width > 0.0 && clip.height > 0.0 {
+        if rect.x + rect.width <= clip.x || rect.x >= clip.x + clip.width ||
+           rect.y + rect.height <= clip.y || rect.y >= clip.y + clip.height {
+            return
+        }
+    }
+
+    let style = evaluateHoverStyle(style: n.style, t: n.hoverProgress)
+
+    if style.hasShadow && rect.width > 0.0 && rect.height > 0.0 {
+        &scene.pushLogicalShadow(
+            shadow: Shadow(
+                bounds: rect,
+                clip: clip,
+                color: style.shadowColor,
+                cornerRadius: style.cornerRadii.topLeft,
+                blurRadius: style.shadowBlur,
+                offsetX: 0.0,
+                offsetY: style.shadowOffsetY),
+            dpiScale: dpiScale)
+    }
+
+    if (style.hasBackground || style.borderWidth > 0.0) && rect.width > 0.0 && rect.height > 0.0 {
+        &scene.pushLogicalQuad(
+            quad: Quad(
+                bounds: rect,
+                clip: clip,
+                background: style.background,
+                borderColor: style.borderColor,
+                cornerRadii: style.cornerRadii,
+                borderWidths: uniformEdges(width: style.borderWidth)),
+            dpiScale: dpiScale)
+    }
+
+    if n.isText && n.text.count > 0 {
+        let font = fonts.forWeight(weight: style.fontWeight)
+        let tx = rect.x + style.flex.padding.left
+        let ty = rect.y + style.flex.padding.top
+        let _drawRes = &textSys.drawLine(
+            window: window,
+            scene: &scene,
+            font: font,
+            fontSizePx: style.fontSize,
+            dpiScale: dpiScale,
+            x: tx,
+            y: ty,
+            text: n.text,
+            color: style.textColor,
+            clip: clip)
+    } else if n.isButton && n.text.count > 0 {
+        let font = fonts.forWeight(weight: style.fontWeight)
+        let tx = rect.x + style.flex.padding.left
+        let ty = rect.y + style.flex.padding.top
+        let textClip = intersectClipRect(a: clip, b: rect)
+        let _drawRes = &textSys.drawLine(
+            window: window,
+            scene: &scene,
+            font: font,
+            fontSizePx: style.fontSize,
+            dpiScale: dpiScale,
+            x: tx,
+            y: ty,
+            text: n.text,
+            color: style.textColor,
+            clip: textClip)
+    } else if n.isCheckbox {
+        let boxSize: Float = 18.0
+        let boxX = rect.x + style.flex.padding.left
+        let boxY = rect.y + (rect.height - boxSize) * 0.5
+        let boxBg = if n.isChecked {
+            colorRgb8(r: 45, g: 108, b: 223)
+        } else {
+            colorRgb8(r: 30, g: 38, b: 52)
+        }
+        let boxBorder = if n.isChecked {
+            colorRgb8(r: 96, g: 165, b: 250)
+        } else {
+            colorRgba8(r: 255, g: 255, b: 255, a: 72)
+        }
+        &scene.pushLogicalQuad(
+            quad: Quad(
+                bounds: Rect(x: boxX, y: boxY, width: boxSize, height: boxSize),
+                clip: clip,
+                background: boxBg,
+                borderColor: boxBorder,
+                cornerRadii: uniformCorners(radius: 4.0),
+                borderWidths: uniformEdges(width: 1.5)),
+            dpiScale: dpiScale)
+        if n.isChecked {
+            &scene.pushLogicalQuad(
+                quad: Quad(
+                    bounds: Rect(x: boxX + 5.0, y: boxY + 5.0, width: boxSize - 10.0, height: boxSize - 10.0),
+                    clip: clip,
+                    background: colorRgb8(r: 255, g: 255, b: 255),
+                    borderColor: colorTransparent(),
+                    cornerRadii: uniformCorners(radius: 2.0),
+                    borderWidths: zeroEdges()),
+                dpiScale: dpiScale)
+        }
+        if n.text.count > 0 {
+            let font = fonts.forWeight(weight: style.fontWeight)
+            let tx = boxX + boxSize + 8.0
+            let ty = rect.y + style.flex.padding.top
+            &textSys.drawLine(
+                window: window,
+                scene: &scene,
+                font: font,
+                fontSizePx: style.fontSize,
+                dpiScale: dpiScale,
+                x: tx,
+                y: ty,
+                text: n.text,
+                color: style.textColor,
+                clip: clip)
+        }
+    }
+
+    var child = n.firstChild
+    while child >= 0 {
+        paintNode(
+            tree: tree,
+            nodeIdx: child,
+            window: window,
+            textSys: &textSys,
+            fonts: fonts,
+            scene: &scene,
+            dpiScale: dpiScale)
+        child = tree.nodes[child].nextSibling
+    }
+
+    // Draw subtle vertical scrollbar thumb when ScrollView content overflows.
+    if n.isScrollView && n.contentHeight > rect.height + 1.0 && rect.height > 16.0 {
+        let trackH = rect.height - 8.0
+        let ratio = rect.height / n.contentHeight
+        let thumbH = maxFloat(a: 24.0, b: trackH * ratio)
+        let maxScroll = n.contentHeight - rect.height
+        let scrollFrac: Float = if maxScroll > 0.0 { n.scrollOffsetY / maxScroll } else { 0.0 }
+        let thumbY = rect.y + 4.0 + (trackH - thumbH) * scrollFrac
+        &scene.pushLogicalQuad(
+            quad: Quad(
+                bounds: Rect(x: rect.x + rect.width - 7.0, y: thumbY, width: 4.0, height: thumbH),
+                clip: intersectClipRect(a: clip, b: rect),
+                background: colorRgba8(r: 203, g: 213, b: 225, a: 110),
+                borderColor: colorTransparent(),
+                cornerRadii: uniformCorners(radius: 2.0),
+                borderWidths: zeroEdges()),
+            dpiScale: dpiScale)
+    }
+}
+
+public func paintRetainedTree(
+    tree: RetainedTree,
+    window: borrowing Window,
+    textSys: inout TextSystem,
+    fonts: FontPalette,
+    scene: inout Scene,
+    dpiScale: Float): Void {
+    if tree.rootIdx < 0 { return }
+    paintNode(
+        tree: tree,
+        nodeIdx: tree.rootIdx,
+        window: window,
+        textSys: &textSys,
+        fonts: fonts,
+        scene: &scene,
+        dpiScale: dpiScale)
+}

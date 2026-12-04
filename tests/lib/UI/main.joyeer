@@ -455,11 +455,234 @@ func testFlexboxEngine(): Result<Void, String> {
     return .Ok(())
 }
 
+enum M2TestAction {
+    UnderClick,
+    OverlayClick,
+    ItemClick(Int),
+    AsyncLoaded(Int),
+}
+
+extension M2TestAction: Equatable {}
+
+struct MemoKey {
+    let title: String
+    let count: Int
+}
+
+extension MemoKey: Equatable {}
+
+func buildMemoBanner(key: MemoKey): UI.Element<M2TestAction> {
+    return UI.VStack(gap: 4.0, styles: [.Padding(8.0)], children: [
+        UI.Text(value: key.title, styles: [.FontSize(16.0)]),
+    ])
+}
+
+struct AsyncJob {
+    let value: Int
+    let reply: UI.TaskReply<M2TestAction>
+}
+
+func asyncWorker(job: consuming AsyncJob): Void {
+    let _ok = consume job.reply.send(action: consume .AsyncLoaded(job.value * 2))
+}
+
+func testStylesAndTransitions(): Result<Void, String> {
+    let cardGroup: [UI.Style] = [
+        .Padding(12.0),
+        .CornerRadius(10.0),
+        .Background(UI.colorRgb(r: 0.2, g: 0.2, b: 0.2)),
+    ]
+    let resolved = UI.resolveStyles(styles: [
+        .Group(cardGroup),
+        .Background(UI.colorRgb(r: 0.4, g: 0.2, b: 0.2)),
+        .Transition(ms: 200),
+        .Hover([
+            .Background(UI.colorRgb(r: 0.8, g: 0.6, b: 0.4)),
+            .Border(width: 2.0, color: UI.colorRgb(r: 1.0, g: 1.0, b: 1.0)),
+        ]),
+    ])
+    checkNear(actual: resolved.flex.padding.left, expected: 12.0, label: "group padding")?
+    checkNear(actual: resolved.background.r, expected: 0.4, label: "later style overrides group")?
+    if resolved.transitionMs != 200 || !resolved.hover.hasAny {
+        return .Err("transition/hover metadata missing")
+    }
+    let mid = UI.evaluateHoverStyle(style: resolved, t: 0.5)
+    checkNear(actual: mid.background.r, expected: 0.6, label: "hover lerp r@0.5")?
+    checkNear(actual: mid.background.g, expected: 0.4, label: "hover lerp g@0.5")?
+    checkNear(actual: mid.borderWidth, expected: 1.0, label: "hover lerp border@0.5")?
+    return .Ok(())
+}
+
+func testReconcileMemoAndHitTest(): Result<Void, String> {
+    // 1. Equatable-backed MemoCache skips rebuild on identical key and rebuilds on change.
+    var cache: UI.MemoCache<MemoKey, M2TestAction> = UI.newMemoCache()
+    let k1 = MemoKey(title: "Header", count: 1)
+    let _e1 = UI.memo(cache: &cache, id: "banner", value: k1, build: buildMemoBanner)
+    let _e2 = UI.memo(cache: &cache, id: "banner", value: k1, build: buildMemoBanner)
+    let _e3 = UI.memo(cache: &cache, id: "banner", value: MemoKey(title: "Header", count: 2), build: buildMemoBanner)
+    if cache.hits != 1 || cache.misses != 2 {
+        return .Err("MemoCache expected 1 hit and 2 misses")
+    }
+
+    // 2. Reverse-paint-order hit testing (overlay beats underlying button).
+    var tree = UI.newRetainedTree()
+    var actions: [M2TestAction] = []
+    let overlapView: UI.Element<M2TestAction> = UI.View(
+        styles: [.Width(.Px(400.0)), .Height(.Px(300.0))],
+        children: [
+            UI.Button(
+                label: "Under",
+                onClick: .UnderClick,
+                styles: [.Position(.Absolute), .Width(.Px(120.0)), .Height(.Px(40.0)), .Inset(UI.Inset(top: 20.0, left: 20.0))]),
+            UI.Button(
+                label: "Top",
+                onClick: .OverlayClick,
+                styles: [.Position(.Absolute), .Width(.Px(120.0)), .Height(.Px(40.0)), .Inset(UI.Inset(top: 20.0, left: 20.0))]),
+        ])
+    UI.reconcile(tree: &tree, root: overlapView, actions: &actions)
+    UI.layoutRetainedTreeHeadless(tree: &tree, availableWidth: 400.0, availableHeight: 300.0)
+
+    let hitTop = UI.hitTest(tree: tree, x: 50.0, y: 35.0)
+    if hitTop.actionIndex < 0 || actions[hitTop.actionIndex] != .OverlayClick {
+        return .Err("reverse-paint-order hit test must select topmost overlay button")
+    }
+
+    // Hover transition stepping advances smoothly and settles to inactive.
+    let changed = UI.updateHover(tree: &tree, x: 50.0, y: 35.0)
+    if !changed {
+        return .Err("updateHover should detect hover onto overlay button")
+    }
+    let active1 = UI.stepTransitions(tree: &tree, dtMs: 70.0)
+    if !active1 {
+        return .Err("transition should still be active halfway through 140ms")
+    }
+    checkNear(actual: tree.nodes[hitTop.nodeIndex].hoverProgress, expected: 0.5, label: "hover@70ms")?
+    let active2 = UI.stepTransitions(tree: &tree, dtMs: 100.0)
+    if active2 {
+        return .Err("transition should settle once elapsed >= 140ms")
+    }
+    checkNear(actual: tree.nodes[hitTop.nodeIndex].hoverProgress, expected: 1.0, label: "hover@170ms")?
+
+    // 3. Keyed ScrollView reconciliation preserves scrollOffsetY across sibling reorder, and clips hit tests.
+    let scrollList: UI.Element<M2TestAction> = UI.View(
+        styles: [.Width(.Px(300.0)), .Height(.Px(120.0))],
+        children: [
+            UI.Text(value: "Banner", styles: [.Height(.Px(20.0))], key: "banner"),
+            UI.ScrollView(
+                styles: [.Width(.Px(300.0)), .Height(.Px(100.0))],
+                key: "scroller",
+                children: [
+                    UI.Button(label: "Row 0", onClick: .ItemClick(0), styles: [.Width(.Px(200.0)), .Height(.Px(50.0))]),
+                    UI.Button(label: "Row 1", onClick: .ItemClick(1), styles: [.Width(.Px(200.0)), .Height(.Px(50.0))]),
+                    UI.Button(label: "Row 2", onClick: .ItemClick(2), styles: [.Width(.Px(200.0)), .Height(.Px(50.0))]),
+                    UI.Button(label: "Row 3", onClick: .ItemClick(3), styles: [.Width(.Px(200.0)), .Height(.Px(50.0))]),
+                ]),
+        ])
+    UI.reconcile(tree: &tree, root: scrollList, actions: &actions)
+    UI.layoutRetainedTreeHeadless(tree: &tree, availableWidth: 300.0, availableHeight: 120.0)
+
+    // Scroll down by 2 wheel ticks (80px).
+    if !UI.scrollAt(tree: &tree, x: 50.0, y: 50.0, deltaY: -2.0) {
+        return .Err("scrollAt should scroll overflowing ScrollView")
+    }
+    let scrollerIdx = tree.findByIdentity(identity: "root/k:scroller")
+    if scrollerIdx < 0 {
+        return .Err("could not locate keyed ScrollView")
+    }
+    checkNear(actual: tree.nodes[scrollerIdx].scrollOffsetY, expected: 80.0, label: "scrollOffsetY")?
+
+    // After scrolling 80px down: Row 0 (y=20-80=-60..-10) is clipped above viewport (y=20..120).
+    // At y=30 (10px into viewport), content y = 10 + 80 = 90 -> hits Row 1 (50..100).
+    let hitScrolled = UI.hitTest(tree: tree, x: 50.0, y: 30.0)
+    if hitScrolled.actionIndex < 0 || actions[hitScrolled.actionIndex] != .ItemClick(1) {
+        return .Err("scrolled hit test expected Row 1")
+    }
+    // Above the ScrollView viewport (y=10) must NOT hit scrolled-out Row 0.
+    let hitAbove = UI.hitTest(tree: tree, x: 50.0, y: 10.0)
+    if hitAbove.actionIndex >= 0 {
+        return .Err("clipped Row 0 above ScrollView viewport must not be hit")
+    }
+
+    // Reorder children: move keyed "scroller" before "banner" and verify scrollOffsetY survives!
+    let reordered: UI.Element<M2TestAction> = UI.View(
+        styles: [.Width(.Px(300.0)), .Height(.Px(120.0))],
+        children: [
+            UI.ScrollView(
+                styles: [.Width(.Px(300.0)), .Height(.Px(100.0))],
+                key: "scroller",
+                children: [
+                    UI.Button(label: "Row 0", onClick: .ItemClick(0), styles: [.Width(.Px(200.0)), .Height(.Px(50.0))]),
+                    UI.Button(label: "Row 1", onClick: .ItemClick(1), styles: [.Width(.Px(200.0)), .Height(.Px(50.0))]),
+                    UI.Button(label: "Row 2", onClick: .ItemClick(2), styles: [.Width(.Px(200.0)), .Height(.Px(50.0))]),
+                    UI.Button(label: "Row 3", onClick: .ItemClick(3), styles: [.Width(.Px(200.0)), .Height(.Px(50.0))]),
+                ]),
+            UI.Text(value: "Banner", styles: [.Height(.Px(20.0))], key: "banner"),
+        ])
+    UI.reconcile(tree: &tree, root: reordered, actions: &actions)
+    UI.layoutRetainedTreeHeadless(tree: &tree, availableWidth: 300.0, availableHeight: 120.0)
+    let scrollerAfter = tree.findByIdentity(identity: "root/k:scroller")
+    if scrollerAfter < 0 {
+        return .Err("keyed ScrollView missing after reorder")
+    }
+    checkNear(actual: tree.nodes[scrollerAfter].scrollOffsetY, expected: 80.0, label: "preserved scrollOffsetY")?
+    return .Ok(())
+}
+
+func testAsyncCommandTasks(): Result<Void, String> {
+    var window: UI.Window
+    match UI.openWindow(options: UI.WindowOptions(
+        title: "Joyeer UI M2 Async Test",
+        logicalWidth: 240,
+        logicalHeight: 160,
+        resizable: false,
+        hidden: true,
+        softwareAdapter: true)) {
+        .Ok(w) => { window = consume w },
+        .Err(_) => { return .Err("failed to open hidden window for async test") },
+    }
+
+    var tasks: UI.AppTasks<M2TestAction> = UI.newAppTasks(wake: window.wakeHandle())
+    var rx: ChannelReceiver<M2TestAction>
+    var reply: UI.TaskReply<M2TestAction>
+    let taskId = UI.openTaskReply(tasks: &tasks, receiver: &rx, reply: &reply)
+    let handle = spawn(function: asyncWorker, input: consume AsyncJob(value: 21, reply: consume reply))
+    &tasks.track(taskId: taskId, receiver: consume rx, handle: consume handle)
+
+    var delivered: M2TestAction? = nil
+    var attempts = 0
+    while delivered == nil && attempts < 20 {
+        let _w = window.waitEvents(timeoutMs: 250)
+        match window.pollCompletedTask() {
+            .Ok(.Some(doneId)) => {
+                delivered = &tasks.finishTask(taskId: doneId)
+            },
+            .Ok(.None) => {},
+            .Err(_) => { break },
+        }
+        attempts += 1
+    }
+
+    let remaining = tasks.activeCount()
+    consume tasks.shutdown()
+    consume window.close()
+
+    if remaining != 0 {
+        return .Err("expected 0 active tasks after completion")
+    }
+    match delivered {
+        .Some(.AsyncLoaded(42)) => { return .Ok(()) },
+        _ => { return .Err("expected .AsyncLoaded(42) from background task") },
+    }
+}
+
 func runAll(): Result<Void, String> {
     testWireLayouts()?
     testWindowAndGpuSubmit()?
     testGlyphAtlasAndTextGpu()?
     testFlexboxEngine()?
+    testStylesAndTransitions()?
+    testReconcileMemoAndHitTest()?
+    testAsyncCommandTasks()?
     return .Ok(())
 }
 
@@ -467,7 +690,7 @@ func main(args: [String]): Int {
     if args.count < 0 { return 1 }
     return match runAll() {
         .Ok(()) => {
-            print(value: "UI M1 tests passed")
+            print(value: "UI M2 tests passed")
             0
         },
         .Err(message) => {

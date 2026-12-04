@@ -39,9 +39,20 @@ Result Builder::build(
     collectFunctions();
     lowerFunctions();
 
-    if (model->types().size() != module->types.size()) {
+    bool uninternedConcrete = false;
+    std::string extra;
+    for (typing::TypeId id = static_cast<typing::TypeId>(module->types.size());
+         id < model->types().size(); ++id) {
+        // Parameterized types never enter IR; `noncopyableSpans` and `copyableInBody` may intern
+        // them while inspecting a generic struct's fields via `isCopyable`.
+        if (model->types().mentionsTypeParameter(id)) continue;
+        uninternedConcrete = true;
+        if (!extra.empty()) extra += ", ";
+        extra += model->types().displayName(id);
+    }
+    if (uninternedConcrete) {
         report(DiagnosticId::missingType, {},
-               "an instance needed a type the type checker did not intern before lowering");
+               "an instance needed a type the type checker did not intern before lowering: " + extra);
     }
     if (diagnostics.empty()) {
         const auto verification = ir::Verifier().verify(*module);

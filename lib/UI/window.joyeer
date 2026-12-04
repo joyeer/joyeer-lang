@@ -119,6 +119,13 @@ public struct WakeHandle {
             .Err(err) => .Err(mapHalError(error: err)),
         }
     }
+
+    public func completeTask(taskId: Int): Result<Void, WindowError> {
+        return match self.hal.completeTask(taskId: taskId) {
+            .Ok(()) => .Ok(()),
+            .Err(err) => .Err(mapHalError(error: err)),
+        }
+    }
 }
 
 // Pure-Joyeer noncopyable window facade owning the underlying NativeWindow.
@@ -158,6 +165,13 @@ public struct Window {
                 .Some(raw) => .Ok(decodeWindowEvent(raw: raw)),
                 .None => .Ok(nil),
             },
+            .Err(err) => .Err(mapHalError(error: err)),
+        }
+    }
+
+    public func pollCompletedTask(): Result<Int?, WindowError> {
+        return match self.native.pollCompletedTask() {
+            .Ok(id) => .Ok(id),
             .Err(err) => .Err(mapHalError(error: err)),
         }
     }

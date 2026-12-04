@@ -1,0 +1,265 @@
+import Foundation
+import System
+import UI
+
+struct FileViewerState {
+    var files: [String]
+    var selectedPath: String
+    var loading: Bool
+    var statusText: String
+    var lines: [String]
+}
+
+enum FileViewerAction {
+    SelectFile(String),
+    FileLoaded(path: String, lines: [String], byteCount: Int),
+    FileFailed(path: String, error: String),
+}
+
+struct ReadFileJob {
+    let path: String
+    let reply: UI.TaskReply<FileViewerAction>
+}
+
+func splitLinesBounded(content: String, maxLines: Int): [String] {
+    var resultLines: [String] = []
+    let bytes = content.utf8()
+    var lineStart = 0
+    var i = 0
+    while i < bytes.count && resultLines.count < maxLines {
+        if bytes[i] == 10 {
+            var lineEnd = i
+            if lineEnd > lineStart && bytes[lineEnd - 1] == 13 {
+                lineEnd -= 1
+            }
+            let slice = Foundation.substring(text: content, start: lineStart, end: lineEnd)
+            &resultLines.append(element: slice)
+            lineStart = i + 1
+        }
+        i += 1
+    }
+    if lineStart <= bytes.count && resultLines.count < maxLines {
+        let slice = Foundation.substring(text: content, start: lineStart, end: bytes.count)
+        if slice.count > 0 || resultLines.count == 0 {
+            &resultLines.append(element: slice)
+        }
+    }
+    return resultLines
+}
+
+func readFileWorker(job: consuming ReadFileJob): Void {
+    let readRes = System.readFileUtf8(path: job.path)
+    match readRes {
+        .Ok(text) => {
+            let parsed = splitLinesBounded(content: text, maxLines: 140)
+            let _ok = consume job.reply.send(
+                action: consume .FileLoaded(path: job.path, lines: parsed, byteCount: text.count))
+        },
+        .Err(_) => {
+            let _ok = consume job.reply.send(
+                action: consume .FileFailed(path: job.path, error: "Could not read file from current working directory"))
+        },
+    }
+}
+
+func formatInt(value: Int): String {
+    if value == 0 { return "0" }
+    var v = value
+    var out = ""
+    if v < 0 {
+        out = "-"
+        v = 0 - v
+    }
+    let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+    var rev: [String] = []
+    while v > 0 {
+        &rev.append(element: digits[v % 10])
+        v = v / 10
+    }
+    var i = rev.count - 1
+    while i >= 0 {
+        out = out + rev[i]
+        i -= 1
+    }
+    return out
+}
+
+func update(
+    state: inout FileViewerState,
+    action: FileViewerAction,
+    tasks: inout UI.AppTasks<FileViewerAction>): UI.Command<FileViewerAction> {
+    match action {
+        .SelectFile(path) => {
+            &state.selectedPath = path
+            &state.loading = true
+            &state.statusText = "Loading " + path + " on background thread..."
+            var rx: ChannelReceiver<FileViewerAction>
+            var reply: UI.TaskReply<FileViewerAction>
+            let taskId = UI.openTaskReply(tasks: &tasks, receiver: &rx, reply: &reply)
+            let handle = spawn(
+                function: readFileWorker,
+                input: consume ReadFileJob(path: path, reply: consume reply))
+            &tasks.track(taskId: taskId, receiver: consume rx, handle: consume handle)
+            return UI.commandNone()
+        },
+        .FileLoaded(path: p, lines: loaded, byteCount: bytes) => {
+            if p == state.selectedPath {
+                &state.loading = false
+                &state.lines = loaded
+                &state.statusText = p + "  (" + formatInt(value: bytes) + " bytes, showing " +
+                    formatInt(value: loaded.count) + " lines)"
+            }
+            return UI.commandNone()
+        },
+        .FileFailed(path: p, error: msg) => {
+            if p == state.selectedPath {
+                &state.loading = false
+                &state.lines = [msg]
+                &state.statusText = "Error: " + p
+            }
+            return UI.commandNone()
+        },
+    }
+}
+
+func view(state: FileViewerState): UI.Element<FileViewerAction> {
+    var navButtons: [UI.Element<FileViewerAction>] = [
+        UI.Text(
+            value: "Repository Files",
+            styles: [
+                .FontSize(16.0),
+                .FontWeight(.Bold),
+                .Color(UI.colorRgb8(r: 241, g: 245, b: 249)),
+                .MarginEdges(UI.Edges(top: 0.0, right: 0.0, bottom: 8.0, left: 4.0)),
+            ]),
+    ]
+    var i = 0
+    while i < state.files.count {
+        let path = state.files[i]
+        let isSelected = path == state.selectedPath
+        let btnBg = if isSelected {
+            UI.colorRgb8(r: 45, g: 108, b: 223)
+        } else {
+            UI.colorRgb8(r: 30, g: 37, b: 50)
+        }
+        let hoverBg = if isSelected {
+            UI.colorRgb8(r: 68, g: 132, b: 245)
+        } else {
+            UI.colorRgb8(r: 42, g: 51, b: 68)
+        }
+        &navButtons.append(element: UI.Button(
+            label: path,
+            onClick: .SelectFile(path),
+            styles: [
+                .Width(.Percent(100.0)),
+                .AlignSelf(.Stretch),
+                .Background(btnBg),
+                .FontSize(13.0),
+                .FontWeight(if isSelected { .SemiBold } else { .Regular }),
+                .Hover([.Background(hoverBg)]),
+            ],
+            key: path))
+        i += 1
+    }
+
+    var contentLines: [UI.Element<FileViewerAction>] = []
+    i = 0
+    while i < state.lines.count {
+        let line = state.lines[i]
+        let display = if line.count == 0 { " " } else { line }
+        &contentLines.append(element: UI.Text(
+            value: display,
+            styles: [
+                .FontSize(13.0),
+                .Color(UI.colorRgb8(r: 203, g: 213, b: 225)),
+            ]))
+        i += 1
+    }
+
+    return UI.HStack(
+        gap: 0.0,
+        styles: [
+            .Width(.Percent(100.0)),
+            .Height(.Percent(100.0)),
+        ],
+        children: [
+            UI.VStack(
+                gap: 8.0,
+                styles: [
+                    .Width(.Px(280.0)),
+                    .Padding(16.0),
+                    .Background(UI.colorRgb8(r: 20, g: 24, b: 34)),
+                    .Border(width: 1.0, color: UI.colorRgba8(r: 255, g: 255, b: 255, a: 20)),
+                ],
+                children: navButtons),
+            UI.VStack(
+                gap: 12.0,
+                styles: [
+                    .FlexGrow(1.0),
+                    .Padding(20.0),
+                ],
+                children: [
+                    UI.View(
+                        styles: [
+                            .PaddingXY(horizontal: 16.0, vertical: 12.0),
+                            .CornerRadius(10.0),
+                            .Background(UI.colorRgb8(r: 26, g: 32, b: 44)),
+                            .Border(width: 1.0, color: UI.colorRgba8(r: 255, g: 255, b: 255, a: 24)),
+                        ],
+                        children: [
+                            UI.Text(
+                                value: state.statusText,
+                                styles: [
+                                    .FontSize(14.0),
+                                    .FontWeight(.SemiBold),
+                                    .Color(if state.loading {
+                                        UI.colorRgb8(r: 250, g: 204, b: 21)
+                                    } else {
+                                        UI.colorRgb8(r: 134, g: 239, b: 172)
+                                    }),
+                                ]),
+                        ]),
+                    UI.ScrollView(
+                        styles: [
+                            .FlexGrow(1.0),
+                            .Padding(16.0),
+                            .Gap(4.0),
+                            .CornerRadius(10.0),
+                            .Background(UI.colorRgb8(r: 18, g: 22, b: 32)),
+                            .Border(width: 1.0, color: UI.colorRgba8(r: 255, g: 255, b: 255, a: 24)),
+                        ],
+                        key: state.selectedPath,
+                        children: contentLines),
+                ]),
+        ])
+}
+
+func main(args: [String]): Int {
+    if args.count < 0 { return 1 }
+    let fileList = [
+        "README.md",
+        "AGENTS.md",
+        "docs/impl/ui.md",
+        "docs/plan/0017-desktop-ui-framework.md",
+        "specs/00-preamble.md",
+    ]
+    let initial = FileViewerState(
+        files: fileList,
+        selectedPath: fileList[0],
+        loading: true,
+        statusText: "Loading " + fileList[0] + "...",
+        lines: [])
+    let res = UI.runApp(
+        options: UI.AppOptions(
+            title: "Joyeer UI M2 — Async File Viewer",
+            width: 1080,
+            height: 700),
+        initialState: consume initial,
+        initialCommand: UI.commandEmit(action: .SelectFile(fileList[0])),
+        update: update,
+        view: view)
+    return match res {
+        .Ok(()) => 0,
+        .Err(_) => 1,
+    }
+}

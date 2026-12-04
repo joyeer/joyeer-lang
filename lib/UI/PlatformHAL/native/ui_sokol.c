@@ -297,6 +297,12 @@ typedef struct JoyeerAtlasSlot {
     uint32_t width;
     uint32_t height;
     uint32_t format;
+    uint8_t* shadow;
+    bool dirty;
+    uint32_t dirty_x0;
+    uint32_t dirty_y0;
+    uint32_t dirty_x1;
+    uint32_t dirty_y1;
     ID3D11Texture2D* tex;
     sg_image img;
     sg_view view;
@@ -623,7 +629,39 @@ static void destroy_atlas_slot(JoyeerAtlasSlot* slot) {
     if (slot->tex) {
         slot->tex->lpVtbl->Release(slot->tex);
     }
+    free(slot->shadow);
     memset(slot, 0, sizeof(*slot));
+}
+
+// Coalesces all CPU shadow writes for an atlas into at most one D3D11 UpdateSubresource per frame.
+static void flush_dirty_atlas(JoyeerAtlasSlot* slot) {
+    if (!slot || !slot->active || !slot->dirty || !slot->tex || !slot->shadow || !g_sg.d3d_context) {
+        return;
+    }
+    if (slot->dirty_x1 <= slot->dirty_x0 || slot->dirty_y1 <= slot->dirty_y0) {
+        slot->dirty = false;
+        return;
+    }
+    const uint32_t bpp = (slot->format == JOYEER_UI_ATLAS_FORMAT_R8) ? 1u : 4u;
+    const size_t row_pitch = (size_t)slot->width * (size_t)bpp;
+    D3D11_BOX box;
+    box.left = slot->dirty_x0;
+    box.top = slot->dirty_y0;
+    box.front = 0;
+    box.right = slot->dirty_x1;
+    box.bottom = slot->dirty_y1;
+    box.back = 1;
+    const uint8_t* src = slot->shadow +
+        ((size_t)slot->dirty_y0 * (size_t)slot->width + (size_t)slot->dirty_x0) * (size_t)bpp;
+    g_sg.d3d_context->lpVtbl->UpdateSubresource(
+        g_sg.d3d_context,
+        (ID3D11Resource*)slot->tex,
+        0,
+        &box,
+        src,
+        (UINT)row_pitch,
+        0);
+    slot->dirty = false;
 }
 
 void joyeer_ui_internal_renderer_release(void) {
@@ -651,8 +689,8 @@ int32_t joyeer_ui_internal_atlas_create(
 
     const uint32_t bpp = (format == JOYEER_UI_ATLAS_FORMAT_R8) ? 1u : 4u;
     const size_t total_bytes = (size_t)width * (size_t)height * (size_t)bpp;
-    uint8_t* zeros = (uint8_t*)calloc(1, total_bytes);
-    if (!zeros) {
+    uint8_t* shadow = (uint8_t*)calloc(1, total_bytes);
+    if (!shadow) {
         return JOYEER_UI_ERR_PLATFORM;
     }
 
@@ -672,14 +710,14 @@ int32_t joyeer_ui_internal_atlas_create(
 
     D3D11_SUBRESOURCE_DATA init_data;
     memset(&init_data, 0, sizeof(init_data));
-    init_data.pSysMem = zeros;
+    init_data.pSysMem = shadow;
     init_data.SysMemPitch = width * bpp;
 
     ID3D11Texture2D* tex = NULL;
     HRESULT hr = g_sg.d3d_device->lpVtbl->CreateTexture2D(
         g_sg.d3d_device, &tdesc, &init_data, &tex);
-    free(zeros);
     if (FAILED(hr) || !tex) {
+        free(shadow);
         return JOYEER_UI_ERR_PLATFORM;
     }
 
@@ -697,6 +735,7 @@ int32_t joyeer_ui_internal_atlas_create(
     sg_image img = sg_make_image(&idesc);
     if (sg_query_image_state(img) != SG_RESOURCESTATE_VALID) {
         tex->lpVtbl->Release(tex);
+        free(shadow);
         return JOYEER_UI_ERR_PLATFORM;
     }
 
@@ -708,6 +747,7 @@ int32_t joyeer_ui_internal_atlas_create(
     if (sg_query_view_state(view) != SG_RESOURCESTATE_VALID) {
         sg_destroy_image(img);
         tex->lpVtbl->Release(tex);
+        free(shadow);
         return JOYEER_UI_ERR_PLATFORM;
     }
 
@@ -715,6 +755,12 @@ int32_t joyeer_ui_internal_atlas_create(
     slot->width = width;
     slot->height = height;
     slot->format = format;
+    slot->shadow = shadow;
+    slot->dirty = false;
+    slot->dirty_x0 = 0;
+    slot->dirty_y0 = 0;
+    slot->dirty_x1 = 0;
+    slot->dirty_y1 = 0;
     slot->tex = tex;
     slot->img = img;
     slot->view = view;
@@ -734,7 +780,7 @@ int32_t joyeer_ui_internal_atlas_upload(
     }
 
     JoyeerAtlasSlot* slot = &g_sg.atlases[atlas_id - 1u];
-    if (!slot->active || !slot->tex) {
+    if (!slot->active || !slot->tex || !slot->shadow) {
         return JOYEER_UI_ERR_INVALID_HANDLE;
     }
     if (x > slot->width || y > slot->height ||
@@ -748,21 +794,27 @@ int32_t joyeer_ui_internal_atlas_upload(
         return JOYEER_UI_ERR_INVALID_ARGUMENT;
     }
 
-    D3D11_BOX box;
-    box.left = x;
-    box.top = y;
-    box.front = 0;
-    box.right = x + width;
-    box.bottom = y + height;
-    box.back = 1;
-    g_sg.d3d_context->lpVtbl->UpdateSubresource(
-        g_sg.d3d_context,
-        (ID3D11Resource*)slot->tex,
-        0,
-        &box,
-        pixels,
-        width * bpp,
-        0);
+    const size_t src_row_bytes = (size_t)width * (size_t)bpp;
+    const size_t dst_row_bytes = (size_t)slot->width * (size_t)bpp;
+    for (uint32_t row = 0; row < height; ++row) {
+        uint8_t* dst = slot->shadow + ((size_t)(y + row) * dst_row_bytes) + ((size_t)x * (size_t)bpp);
+        memcpy(dst, pixels + (size_t)row * src_row_bytes, src_row_bytes);
+    }
+
+    const uint32_t rx1 = x + width;
+    const uint32_t ry1 = y + height;
+    if (!slot->dirty) {
+        slot->dirty = true;
+        slot->dirty_x0 = x;
+        slot->dirty_y0 = y;
+        slot->dirty_x1 = rx1;
+        slot->dirty_y1 = ry1;
+    } else {
+        if (x < slot->dirty_x0) slot->dirty_x0 = x;
+        if (y < slot->dirty_y0) slot->dirty_y0 = y;
+        if (rx1 > slot->dirty_x1) slot->dirty_x1 = rx1;
+        if (ry1 > slot->dirty_y1) slot->dirty_y1 = ry1;
+    }
     return JOYEER_UI_OK;
 }
 
@@ -864,6 +916,13 @@ int32_t joyeer_ui_internal_renderer_submit(
         wb.dst.buffer = g_sg.poly_inst_buf;
         wb.dst.offset = 0;
         sg_write_buffer_transient(&wb);
+    }
+
+    if (mono_count > 0) {
+        flush_dirty_atlas(&g_sg.atlases[0]);
+    }
+    if (poly_count > 0) {
+        flush_dirty_atlas(&g_sg.atlases[1]);
     }
 
     sg_pass pass;

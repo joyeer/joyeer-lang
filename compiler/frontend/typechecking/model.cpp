@@ -400,8 +400,9 @@ std::optional<std::string> TypeCheckedModel::noncopyableReason(
         }
         case TypeKind::enumeration: {
             if (typeContext.isOptional(type) || typeContext.isResult(type)) {
-                // Role-bound enums keep their wording: the instance holds the noncopyable argument.
-                for (const auto argument : type->arguments) {
+                // Copy arguments first: recursive calls can intern types and invalidate `type`.
+                const auto arguments = type->arguments;
+                for (const auto argument : arguments) {
                     if (noncopyableReason(argument, visiting, clean).has_value()) {
                         reason = name + " holds the noncopyable type '" +
                                 typeContext.displayName(argument) + "'";

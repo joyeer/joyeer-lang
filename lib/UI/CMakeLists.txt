@@ -63,8 +63,16 @@ file(GENERATE OUTPUT "${package}/UI/text.joyeer"
     INPUT "${CMAKE_CURRENT_SOURCE_DIR}/text.joyeer")
 file(GENERATE OUTPUT "${package}/UI/layout.joyeer"
     INPUT "${CMAKE_CURRENT_SOURCE_DIR}/layout.joyeer")
+file(GENERATE OUTPUT "${package}/UI/style.joyeer"
+    INPUT "${CMAKE_CURRENT_SOURCE_DIR}/style.joyeer")
+file(GENERATE OUTPUT "${package}/UI/element.joyeer"
+    INPUT "${CMAKE_CURRENT_SOURCE_DIR}/element.joyeer")
+file(GENERATE OUTPUT "${package}/UI/retained.joyeer"
+    INPUT "${CMAKE_CURRENT_SOURCE_DIR}/retained.joyeer")
+file(GENERATE OUTPUT "${package}/UI/app.joyeer"
+    INPUT "${CMAKE_CURRENT_SOURCE_DIR}/app.joyeer")
 file(GENERATE OUTPUT "${package}/UI/project.toml"
-    CONTENT "schema-version = 1\n[module]\nname = 'UI'\nkind = 'source'\nsources = ['primitives.joyeer', 'scene.joyeer', 'window.joyeer', 'atlas.joyeer', 'text.joyeer', 'layout.joyeer']\ndependencies = ['UI.PlatformHAL']\n")
+    CONTENT "schema-version = 1\n[module]\nname = 'UI'\nkind = 'source'\nsources = ['primitives.joyeer', 'scene.joyeer', 'window.joyeer', 'atlas.joyeer', 'text.joyeer', 'layout.joyeer', 'style.joyeer', 'element.joyeer', 'retained.joyeer', 'app.joyeer']\ndependencies = ['UI.PlatformHAL']\n")
 
 file(GENERATE OUTPUT "${package}/UITests/main.joyeer"
     INPUT "${JOYEER_TESTS_DIR}/lib/UI/main.joyeer")

@@ -307,22 +307,44 @@ implementation, and area reviewer sign-off.
 - [ ] **Language — `Hashable` + hashed `Dict` and `StringView`/`Span<T>`.**
   Track completion via [plan 0014](0014-systems-language-readiness.md) Phase 2
   (required for O(1) atlas/layout/retained-node lookups and zero-copy text/draw
-  slicing).
-- [ ] **UI core — `Element<A>` and React-style `styles: [Style]`.** Define the
+  slicing; M2 UI code already uses `Dict` keys so upgrading `Dict` in Plan 0014
+  Phase 2 gives O(1) lookups with no UI API changes).
+- [x] **UI core — `Element<A>` and React-style `styles: [Style]`.** Define the
   declarative element tree, `Style` enum (including `.Group([Style])`,
   `.Hover([Style])`, `.Transition(ms:)`), and core pure-function primitives
   (`View`, `VStack`, `HStack`, `Text`, `Button`, `Checkbox`, `ScrollView`).
-- [ ] **UI core — Xilem-style Retained Arena, reconciliation, and `Memo`.**
+  Evidence: `lib/UI/style.joyeer` (`FontWeight`, `Style` enum, `ResolvedStyle`,
+  `resolveStyles`, `evaluateHoverStyle`) and `lib/UI/element.joyeer` (`Element<A>`,
+  `ElementKind<A>`, `View`, `VStack`, `HStack`, `Text`, `Button`, `Checkbox`,
+  `ScrollView`); verified by `UI.TestsDebug`, `UI.TestsOptimized`, and `UI.Fern`.
+- [x] **UI core — Xilem-style Retained Arena, reconciliation, and `Memo`.**
   Implement persistent node reconciliation keyed by structural path and
   explicit `.id`/`.key`, storing scroll offsets, focus state, and 120fps hover
   interpolation in the arena; add `Memo` backed by derived `Equatable`.
-- [ ] **UI core — Hit testing, event dispatch, and async `Command<Action>`.**
+  Evidence: `lib/UI/retained.joyeer` (`RetainedTree`, structural + `key:`
+  `reconcile` preserving `scrollOffsetY`/`hoverProgress`/`focused` across
+  keyed reorders and pruning stale keys, `MemoCache<K: Equatable & Copyable, A>`
+  + `memo`, `stepTransitions`, `layoutRetainedTree`, `paintRetainedTree`);
+  verified by `testStylesAndTransitions` and `testReconcileMemoAndHitTest` in
+  `tests/lib/UI/main.joyeer`.
+- [x] **UI core — Hit testing, event dispatch, and async `Command<Action>`.**
   Implement reverse-paint-order clipped hit testing, TEA `runApp` loop, and
   `Command<Action>` bridging `spawn` + `Channel` + `windowWakeUp`.
-- [ ] **M2 verification demos.** Build and verify an interactive Counter and an
+  Evidence: `lib/UI/retained.joyeer` (`hitTest`, `updateHover`, `scrollAt`),
+  `lib/UI/PlatformHAL/native/ui_win32.c` (`joyeer_ui_window_complete_task` /
+  `joyeer_ui_window_poll_completed_task` / `joyeer_ui_monotonic_ns`),
+  `lib/UI/app.joyeer` (`Command<A>`, `TaskReply<A>`, linear `AppTasks<A>`,
+  `openTaskReply`, `runApp`); verified by `UI.NativeOracle` and
+  `testAsyncCommandTasks` in `tests/lib/UI/main.joyeer`.
+- [x] **M2 verification demos.** Build and verify an interactive Counter and an
   async file viewer (background file read via `System.readFileUtf8` without
   blocking the UI thread), plus headless `fern test` coverage for reconcile and
   hit-test logic.
+  Evidence: `example/ui-m2-counter/` and `example/ui-m2-file-viewer/` built in
+  Debug and Release via `fern build`; both launched on Windows ARM64 (`HWND`
+  created, `0.00 ms` idle CPU delta across 1.5 s wait, clean `WM_CLOSE` exit
+  with status `0` and zero runtime leaks); headless & async tests pass under
+  `UI.TestsDebug`, `UI.TestsOptimized`, and `UI.Fern`.
 
 ### Phase 3 (M3): Declarative SwiftUI + React authoring ergonomics
 
@@ -413,6 +435,35 @@ None currently open. Settled choices:
 
 ## Progress log
 
+- 2026-12-04: Completed Phase 2 (M2) declarative UI core, Retained Arena, TEA
+  runtime, and interactive demos on Windows ARM64 (with Plan 0014 Phase 2's
+  `Hashable` + hashed `Dict` + views remaining tracked in Plan 0014):
+  - Added `lib/UI/style.joyeer` (`Style` with `.Group`/`.Hover`/`.Transition`,
+    `ResolvedStyle`, smooth interpolation) and `lib/UI/element.joyeer`
+    (`Element<A>`, `View`, `VStack`, `HStack`, `Text`, `Button`, `Checkbox`,
+    `ScrollView`).
+  - Added `lib/UI/retained.joyeer` (Xilem-style `RetainedTree` arena with
+    structural + explicit `key:` reconciliation preserving scroll offsets,
+    focus, and hover transitions; `Equatable`-backed `MemoCache`; reverse-paint-order
+    clipped `hitTest`; 120fps transition stepping; DirectWrite-measured layout
+    and `Scene` painting).
+  - Added thread-safe completed-task queue (`joyeer_ui_window_complete_task` /
+    `poll_completed_task` / `joyeer_ui_monotonic_ns`) in `UI.PlatformHAL` and
+    TEA runtime `lib/UI/app.joyeer` (`Command<A>`, `TaskReply<A>`, linear
+    `AppTasks<A>` bridging `spawn` + SPSC `Channel` + `WakeHandle`, `runApp`).
+  - Fixed a compiler lowering check in `compiler/ir/lowering/module.cpp` so
+    parameterized types interned by `noncopyableSpans` do not trigger false
+    `ir-lowering.missing-type` errors on generic structs containing generic
+    arrays (`AppTasks<A>`).
+  - Coalesced glyph atlas uploads through a CPU shadow buffer and dirty rect
+    in `lib/UI/PlatformHAL/native/ui_sokol.c` (at most one D3D11
+    `UpdateSubresource` per frame instead of per glyph), cutting ARM64 D3D11
+    private memory from ~262 MB to ~37 MB on `ui-m2-counter` and ~355 MB to
+    ~102 MB on `ui-m2-file-viewer`.
+  - Verified `UI.NativeOracle`, `UI.TestsDebug`, `UI.TestsOptimized`, `UI.Fern`,
+    `example/ui-m2-counter/` (`0.00 ms` idle CPU, exit `0`), and
+    `example/ui-m2-file-viewer/` (async `System.readFileUtf8` via `spawn`,
+    `0.00 ms` idle CPU, exit `0`).
 - 2026-12-04: Completed Phase 1 (M1) on Windows ARM64:
   - Language prerequisites accepted and implemented with `language-designer`,
     `type-system-reviewer`, and `ir-backend-reviewer` reviews:
