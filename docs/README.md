@@ -62,6 +62,7 @@ The compiler lowers typed Joyeer IR through LLVM to native executables.
 | [runtime.md](impl/runtime.md) | Process entry, the Joyeer runtime (`lib/Runtime/`), ownership, collections, and where the host operations live |
 | [fern.md](impl/fern.md) | Joyeer-written module/workspace workflow, manifest rules, and bootstrap/self-build |
 | [string.md](impl/string.md) | String representation and operations |
+| [ui.md](impl/ui.md) | Proposed desktop UI framework specification: Platform HAL C ABI, GPU primitives, Glyph Atlas, Flexbox, and TEA/`Style` contract |
 
 ## Plans
 
@@ -75,6 +76,7 @@ iteration, a progress log, and deletion once every item is done. Start from the
 | [0001](plan/0001-package-manager.md) | Package manager: native and release gates, cache publication and cleanup, remote packages |
 | [0014](plan/0014-systems-language-readiness.md) | Language review follow-up: views, explicit copies, hashing, closures, the `unsafe` tier, backend optimizations, AI tooling |
 | [0016](plan/0016-swift-style-benchmarks.md) | Swift-style benchmark runner and reporting: in-process Joyeer timing over `stdout` + unified Python driver and Markdown reports |
+| [0017](plan/0017-desktop-ui-framework.md) | Desktop UI framework: GPUI-style GPU rendering, native text to Glyph Atlas, pure-Joyeer Flexbox, TEA pure-function components, and staged language/toolchain changes |
 
 ## Decisions
 
@@ -123,6 +125,8 @@ in the spec.
 | [0037](decisions/0037-fern-cache-publication.md) | Cache input identity, generation publication, and anchored cleanup (proposed) |
 | [0038](decisions/0038-scoped-native-memory.md) | Scoped native byte extents, explicit adapters, and resource ownership |
 | [0039](decisions/0039-non-escaping-views.md) | Non-escaping `StringView` and `Span<T>` views with compiler-tracked dependencies (proposed) |
+| [0041](decisions/0041-numeric-float-integer-conversions.md) | Explicit `Int <-> Float/Double` and `Float <-> Double` conversions with exact IEEE 754 bounds checks (accepted, implemented) |
+| [0042](decisions/0042-trailing-collection-blocks.md) | Expected-return-type generic inference and fixed-rule `@collect` trailing blocks for declarative tree building (proposed) |
 
 ## Conventions
 

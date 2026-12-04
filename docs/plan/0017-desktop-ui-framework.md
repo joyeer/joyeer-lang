@@ -1,0 +1,372 @@
+# 0017: Desktop UI framework
+
+- Status: in progress (updated 2026-12-03)
+- Decisions: builds on
+  [0015](../decisions/0015-noncopyable-and-linear-types.md) (noncopyable
+  `deinit` resource owners),
+  [0020](../decisions/0020-function-values.md) (function values),
+  [0021](../decisions/0021-protocols-and-generic-functions.md) and
+  [0022](../decisions/0022-generic-types-and-layout-intrinsics.md) (generics
+  and protocols),
+  [0031](../decisions/0031-equatable.md) (`Equatable` derivation),
+  [0033](../decisions/0033-native-library-names.md) (logical native libraries),
+  [0038](../decisions/0038-scoped-native-memory.md) (scoped native memory), and
+  [0039](../decisions/0039-non-escaping-views.md) (proposed views). Shares
+  language prerequisites with
+  [plan 0014](0014-systems-language-readiness.md). Proposed records and
+  contracts produced by this plan:
+  [0041](../decisions/0041-numeric-float-integer-conversions.md) (`Int <->
+  Float/Double` conversions),
+  [0042](../decisions/0042-trailing-collection-blocks.md) (expected-type
+  generic inference and `@collect` trailing blocks), and the proposed subsystem
+  specification [impl/ui.md](../impl/ui.md). Remaining decision records to
+  draft: default parameter values, event payload ergonomics, GUI linker options,
+  and the finalized Platform HAL/Scene ABI.
+- Spec: [§3.2](../../specs/03-declarations.md#32-functions),
+  [§5.2](../../specs/05-expressions.md#52-arithmetic-comparison-logical-bitwise),
+  [§5.11](../../specs/05-expressions.md#511-closures),
+  [§5.12](../../specs/05-expressions.md#512-nil-coalescing-),
+  [§19](../../specs/19-c-interop.md),
+  [§20](../../specs/20-protocols.md),
+  [Appendix A](../../specs/appendix-a-reserved.md)
+
+## Goal
+
+Build a modern, GPU-rendered desktop UI framework in Joyeer that delivers a
+declarative SwiftUI/React-like authoring experience without ARC, garbage
+collection, or reference types. The architecture combines:
+
+- **Unidirectional data flow (Elm / TEA) with pure-function components**:
+  business state lives in plain `struct`s, interactions flow through typed
+  `enum` actions (`update(state: inout State, action: Action)`), and views are
+  pure functions (`view(state: State): Element<Action>`).
+- **React-like typed style lists**: strongly typed `styles: [Style]` arrays
+  (including `.Group`, `.Hover`, and `.Transition`) paired with thin semantic
+  containers (`View`, `VStack`, `HStack`).
+- **Xilem-style dual-tree architecture**: lightweight value `Element<A>` trees
+  reconciled against a flat, framework-managed retained arena (`NodeId`-indexed)
+  that owns ephemeral widget state (focus, scroll offsets, text caret, hover
+  transitions) and supports `Equatable`-backed `Memo` subtree skipping.
+- **Pure-Joyeer streamlined Flexbox layout engine**: flat SoA arena
+  (`styles`, `firstChild`, `nextSibling`, `results`) with leaf measurement
+  callbacks and DPI pixel rounding.
+- **GPUI-style GPU rendering and native text shaping**: an optional staged
+  module under `lib/UI/` (built like `lib/Compression/`, gated by a CMake
+  option so non-UI programs never link UI/graphics libraries) with a thin
+  native platform shim using **`sokol_gfx`** (pinned via CMake `FetchContent`,
+  backed by D3D11 on Windows, Metal on macOS, and OpenGL/Vulkan on Linux) for
+  GPU rendering, paired with our own thin native window/event loop (Win32 /
+  AppKit / Wayland-X11 for Per-Monitor DPI, 0%-CPU on-demand wake-up, and IME)
+  and native text shaping (DirectWrite / CoreText / HarfBuzz+FreeType). Renders
+  a small instanced primitive set (`Quad`, `Shadow`, `MonochromeSprite`,
+  `PolychromeSprite`, with per-primitive `ContentMask` clipping) backed by a
+  pure-Joyeer GPU Glyph Atlas.
+
+```text
+[Application code]  Pure-function components + TEA (State struct + Action enum)
+       |            styles: [Style] + Element<Action> value tree
+       v
+[lib/UI (Joyeer)]   Reconcile -> Retained Arena (ephemeral state, focus, Memo)
+       |            Pure-Joyeer Flexbox (flat SoA arena) -> Scene DrawList
+       |            Pure-Joyeer GPU Glyph Atlas (Shelf/Skyline packing + cache)
+       v            Flat [UInt8] buffers + scalar C ABI (poll events, submit frame)
+[lib/UI/native (C)] Native window/events + sokol_gfx (D3D11/Metal/GL) + DirectWrite/CoreText
+```
+
+Language and toolchain additions are staged strictly by milestone so each phase
+produces a runnable, verifiable desktop artifact rather than blocking on the
+entire language roadmap up front.
+
+## Definition of done
+
+- All language and toolchain prerequisites introduced by this plan have
+  `accepted` decision records, `language-designer` review, spec amendments,
+  failing-first tests, implementation, and `type-system-reviewer` or
+  `ir-backend-reviewer` sign-off per [AGENTS.md](../../AGENTS.md).
+- A Windows desktop demo opens a Per-Monitor DPI-aware window, runs an
+  event-driven loop (idle when quiescent, wakeable from background tasks),
+  renders instanced `Quad`, `Shadow`, and `MonochromeSprite` primitives via GPU,
+  and closes cleanly with zero runtime allocation leaks.
+- The pure-Joyeer Flexbox engine passes a headless `fern test` suite covering
+  row/column flow, gaps, padding/margin, `Auto`/`Px`/`Percent`, min/max
+  clamping, `FlexGrow`/`FlexShrink`, alignment, `Absolute` positioning, text
+  measurement, and DPI pixel rounding.
+- The native text pipeline shapes mixed-script (including CJK) UTF-8 strings via
+  DirectWrite (and later CoreText), caches glyphs in the pure-Joyeer GPU Atlas,
+  and renders crisp text at 100% and high-DPI scales.
+- Interactive sample applications (Counter, async file viewer using `spawn` +
+  `Command<Action>`, Todo list with `TextField` and keyed scrolling, and a
+  multi-section settings app) build and run with the declarative component
+  surface (`View(styles: [...]) { ... }`).
+- Cross-platform linking supports Windows GUI subsystem output and macOS system
+  frameworks, and `scripts/validate.py` passes in Debug and Release on supported
+  platforms for every compiler/toolchain change.
+
+## Current state
+
+What exists today (see [supported-features.md](../impl/supported-features.md)):
+
+- **Ready foundations**: value semantics with deterministic `deinit`
+  noncopyable resource owners; `protocol`s, generic top-level functions, generic
+  `struct`/`enum` types, and derived `Equatable`; `@platform(windows, linux,
+  macos, posix)` selection; authorized C interop (`@c_extern`, `@c_export`,
+  `pointer:` `[UInt8]` buffers, memory intrinsics); `fern` `native-bindings`,
+  `native-libraries`, and per-platform `[native.<os>] libs` (as used by
+  [Compression](../impl/compression.md)); `spawn`, `Channel`, and
+  `System.monotonicNanoseconds`.
+
+What is missing for the UI framework:
+
+- **Language gaps (not in plan 0014)**:
+  - Explicit `Int <-> Float/Double` conversions (`as` currently supports integer
+    conversions only).
+  - Generic function type-argument inference from expected return types (needed
+    for `Text(value: "Count")` and contextual `.Increment` inside
+    `Element<CounterAction>`).
+  - Function parameter default values (present in
+    [§3.2](../../specs/03-declarations.md#32-functions) grammar, not implemented).
+  - Trailing block syntax (`f(...) { ... }`, reserved in
+    [Appendix A](../../specs/appendix-a-reserved.md)) and minimal list-collection
+    block desugaring (`@collect`) for declarative child lists with `if`/`match`/
+    `for`.
+- **Language gaps (shared with [plan 0014](0014-systems-language-readiness.md))**:
+  - `??` nil-coalescing operator (0014 Phase 3).
+  - `Hashable` + hashed `Dict` replacing linear scans (0014 Phase 2).
+  - Non-escaping views `StringView` / `Span<T>` (decision 0039, 0014 Phase 2).
+  - Non-escaping closures (0014 Phase 3), string interpolation (0014 Phase 3),
+    generic methods (0014 Phase 3), and rvalue `consume` elision (0014 Phase 3).
+- **Toolchain gaps**:
+  - Windows linking hardcodes `/SUBSYSTEM:CONSOLE` in
+    [compiler/codegen/linker.cpp](../../compiler/codegen/linker.cpp).
+  - macOS linking translates `--link-lib` to `-l<name>` and does not support
+    `-framework <Name>`.
+- **UI runtime/library**: no platform window HAL, GPU renderer, native text
+  bridge, Glyph Atlas, Flexbox engine, or `UI` module exists yet.
+
+## Todo
+
+Each language or toolchain rule follows the
+[feature workflow](../decisions/README.md#workflow-for-a-user-visible-feature):
+decision record, `language-designer` review, spec amendment, failing tests,
+implementation, and area reviewer sign-off.
+
+### Phase 0 (M0): First GPU window and core primitives (Windows)
+
+- [x] **Language — `Int <-> Float/Double` explicit conversions.** Write a
+  decision record specifying `as` (and `as?` if needed) between integer and
+  floating-point types, including NaN, infinity, and out-of-range trap/rounding
+  rules; get `language-designer` review and amend
+  [§5.2](../../specs/05-expressions.md#52-arithmetic-comparison-logical-bitwise).
+  Evidence: [decision 0041](../decisions/0041-numeric-float-integer-conversions.md)
+  approved by `language-designer` after resolving B1–B5 and R1–R4; amended
+  `specs/01-lexical.md` §1.4, `specs/03-declarations.md` §3.1.1,
+  `specs/05-expressions.md` §5.1 & §5.2.1, `specs/appendix-a-reserved.md`, and
+  `specs/appendix-c-grammar.md`.
+- [x] Implement `Int <-> Float/Double` conversions across frontend, Joyeer IR,
+  and LLVM backend with failing-first unit and e2e tests (`-O0` and `-O2`); get
+  `type-system-reviewer` and `ir-backend-reviewer` reviews.
+  Evidence: `TypeCheckingTest.AcceptsNumericFloatConversions`,
+  `TypeCheckingTest.RejectsWrappingCastOnFloatsWithTargetedHelp`,
+  `IRModelTest.VerifiesNumericFloatConversionsAndFits`,
+  `IRLoweringTest.{EvaluatesNumericFloatConstantConversions,RejectsInvalidFloatConstantConversions,LowersTotalTryConversionsWithoutFitsCheck}`,
+  `E2EFloatConversionsO0..O3`, `E2EFloatConversionNaNO0..O3`,
+  `E2EFloatConversionOverflowO0..O3`,
+  `E2EFloatConversionNegativeUnsignedO0..O3`, and
+  `DiagnosticsRejectsDeferred.non_numeric_cast` all pass on Windows ARM64
+  Debug; reviewed by `type-system-reviewer` and `ir-backend-reviewer`.
+  (Unrelated pre-existing `Fern.Installed` failure due to `Benchmark` inventory
+  and Release/other-OS full validation remain outside this step.)
+- [ ] **UI design — Platform HAL & Scene ABI.** Write a decision record defining
+  the poll-based window C ABI, event wire layout, wake-up contract, and
+  instanced GPU primitive layouts (`Quad`, `Shadow`, `MonochromeSprite`,
+  `PolychromeSprite`, embedded `ContentMask`).
+- [ ] **Platform HAL — `lib/UI/` skeleton, `sokol_gfx` pin, and Win32 window/event queue.**
+  Add optional `lib/UI/` (gated by `JOYEER_BUILD_UI`, staged like
+  `lib/Compression/`, pinning `sokol` via CMake `FetchContent` with third-party
+  license staging). Implement the thin native Win32 window + DXGI/D3D11
+  swapchain wrapper providing Per-Monitor DPI awareness, ring-buffered event
+  polling (no C callbacks into Joyeer), `windowWakeUp`, and deterministic
+  cleanup; wrap it in a noncopyable Joyeer `Window` struct with `deinit`.
+- [ ] **Platform HAL — `sokol_gfx` renderer (`Quad` + `Shadow`).** Implement
+  the `sokol_gfx` (`SOKOL_D3D11` on Windows) pipeline, swapchain resize
+  handling, and hand-written instanced shaders (HLSL on Windows, avoiding any
+  build-time `sokol-shdc` dependency) for rounded anti-aliased `Quad` (fill,
+  border, `ContentMask`) and analytical rounded `Shadow`; drive submission from
+  a Joyeer `Scene` packing `[UInt8]` instance buffers.
+- [ ] **M0 verification demo.** Build and manually verify a Windows GPU demo
+  rendering rounded cards and shadows with hover highlight, DPI scaling, resize,
+  idle CPU near 0%, and clean close.
+
+### Phase 1 (M1): Native text shaping, GPU Glyph Atlas, and pure-Joyeer Flexbox
+
+- [ ] **Language — Expected-return-type generic inference.** Write a decision
+  record extending generic function call inference to use the expected result
+  type (mirroring generic struct construction), get `language-designer` review,
+  amend [§20.4.1](../../specs/20-protocols.md), implement with failing-first
+  tests, and get `type-system-reviewer` review.
+- [ ] **Language — Function parameter default values.** Write a decision record
+  settling evaluation order, scope, and generic/protocol interaction for
+  [§3.2](../../specs/03-declarations.md#32-functions) parameter defaults; get
+  `language-designer` review, implement with failing-first tests, and get
+  `type-system-reviewer` review.
+- [ ] **Language — `??` nil-coalescing operator.** Track completion via
+  [plan 0014](0014-systems-language-readiness.md) Phase 3 (needed heavily for
+  optional layout constraints).
+- [ ] **Platform HAL — DirectWrite text bridge.** Implement the 2-function C/C++
+  text shim (`shape_line` returning glyph IDs, positions, UTF-8 clusters, and
+  line metrics; `rasterize_glyph` returning 8-bit grayscale bitmaps at physical
+  pixel size).
+- [ ] **UI core — Pure-Joyeer GPU Glyph Atlas + `MonochromeSprite`.** Implement
+  a 2D Shelf/Skyline packer and line-shaping cache in pure Joyeer backing an
+  `R8_UNORM` `sokol_gfx` texture (`SG_PIXELFORMAT_R8`); add the
+  `MonochromeSprite` shader/pass to the `sokol_gfx` renderer (plus
+  `PolychromeSprite` hook for future images/color emoji).
+- [ ] **UI core — Pure-Joyeer streamlined Flexbox engine.** Implement the flat
+  SoA `LayoutTree` (`styles`, `firstChild`, `nextSibling`, `results`) supporting
+  `Row`/`Column`, `Gap`, `Padding`/`Margin`, `Auto`/`Px`/`Percent`, `Min`/`Max`,
+  `FlexGrow`/`FlexShrink`/`FlexBasis`, `JustifyContent`, `AlignItems`/
+  `AlignSelf`, `Absolute` positioning, leaf measure callbacks, and DPI pixel
+  rounding.
+- [ ] **Flexbox unit tests & M1 demo.** Add a comprehensive headless `fern test`
+  suite for the Flexbox engine and a Windows demo rendering a responsive
+  sidebar + card layout with crisp mixed Latin/CJK text.
+
+### Phase 2 (M2): Unidirectional data flow, Retained Arena, and interactive controls
+
+- [ ] **Language — `Hashable` + hashed `Dict` and `StringView`/`Span<T>`.**
+  Track completion via [plan 0014](0014-systems-language-readiness.md) Phase 2
+  (required for O(1) atlas/layout/retained-node lookups and zero-copy text/draw
+  slicing).
+- [ ] **UI core — `Element<A>` and React-style `styles: [Style]`.** Define the
+  declarative element tree, `Style` enum (including `.Group([Style])`,
+  `.Hover([Style])`, `.Transition(ms:)`), and core pure-function primitives
+  (`View`, `VStack`, `HStack`, `Text`, `Button`, `Checkbox`, `ScrollView`).
+- [ ] **UI core — Xilem-style Retained Arena, reconciliation, and `Memo`.**
+  Implement persistent node reconciliation keyed by structural path and
+  explicit `.id`/`.key`, storing scroll offsets, focus state, and 120fps hover
+  interpolation in the arena; add `Memo` backed by derived `Equatable`.
+- [ ] **UI core — Hit testing, event dispatch, and async `Command<Action>`.**
+  Implement reverse-paint-order clipped hit testing, TEA `runApp` loop, and
+  `Command<Action>` bridging `spawn` + `Channel` + `windowWakeUp`.
+- [ ] **M2 verification demos.** Build and verify an interactive Counter and an
+  async file viewer (background file read via `System.readFileUtf8` without
+  blocking the UI thread), plus headless `fern test` coverage for reconcile and
+  hit-test logic.
+
+### Phase 3 (M3): Declarative SwiftUI + React authoring ergonomics
+
+- [ ] **Language — Non-escaping closures.** Track completion via
+  [plan 0014](0014-systems-language-readiness.md) Phase 3 (stack-allocated,
+  zero-ARC borrowed captures).
+- [ ] **Language — Trailing block syntax and minimal `@collect` blocks.** Write
+  a decision record specifying `f(...) { ... }` trailing blocks and a single,
+  transparent collection-block desugaring (collecting element expressions across
+  straight-line statements, `if`/`else`, `match`, and `for` into `[T]`, without
+  general `@resultBuilder` overloading); get `language-designer` review, amend
+  the spec, implement with failing-first tests, and get `type-system-reviewer`
+  and `ir-backend-reviewer` reviews.
+- [ ] **Language — Value-capturing escaping closures for parameterized events.**
+  Track completion via [plan 0014](0014-systems-language-readiness.md) Phase 3
+  ("escaping closures that take ownership of their captures"), ensuring
+  non-capturing closures such as `{ text in .DraftChanged(text) }` lower to a
+  zero-allocation static function pointer and capturing closures such as
+  `{ text in .EditTitle(id: item.id, text: text) }` own captured values without
+  ARC. Do not add a separate enum-case-constructor-as-function-value rule.
+- [ ] **Language — String interpolation, generic methods, and rvalue `consume`
+  elision.** Track completion via
+  [plan 0014](0014-systems-language-readiness.md) Phase 3 (`"\(state.count)"`,
+  `.mapAction(...)`, and ergonomic helper chaining).
+- [ ] **UI ergonomics migration & M3 demos.** Upgrade container components to
+  trailing `@collect` blocks and build Todo and multi-tab Settings apps to audit
+  AI authoring reliability and human review clarity.
+
+### Phase 4 (M4): Desktop production capabilities and cross-platform delivery
+
+- [ ] **Toolchain — Windows GUI subsystem option.** Write a decision record and
+  add opt-in `/SUBSYSTEM:WINDOWS` support in
+  [compiler/codegen/linker.cpp](../../compiler/codegen/linker.cpp) and `fern`'s
+  `project.toml` so release GUI apps launch without a console window.
+- [ ] **Toolchain — macOS `-framework` link support.** Write a decision record
+  and add framework linking in
+  [compiler/codegen/linker.cpp](../../compiler/codegen/linker.cpp) and `fern`
+  (`[native.macos] frameworks = [...]`) for `Cocoa`, `Metal`, `QuartzCore`, and
+  `CoreText`.
+- [ ] **UI controls — `TextField`, IME, and clipboard.** Add Win32
+  `WM_IME_COMPOSITION` / candidate-window positioning, caret/selection/undo in
+  the retained arena, and system clipboard integration.
+- [ ] **macOS backend.** Implement `AppKit` window/CAMetalLayer + `CoreText`
+  text shim alongside `sokol_gfx` (`SOKOL_METAL`) behind the same
+  `PlatformHAL` C ABI, reusing 100% of the pure-Joyeer atlas, Flexbox,
+  retained arena, and component layers.
+- [ ] **Linux backend.** Implement `Wayland`/`X11` window + `HarfBuzz`/`FreeType`
+  text shim alongside `sokol_gfx` (`SOKOL_GLCORE` / `SOKOL_VULKAN`) behind
+  `PlatformHAL`.
+- [ ] **Desktop polish.** Custom frameless titlebars, keyboard shortcuts, drag
+  and drop, and baseline accessibility hooks.
+
+## Open questions
+
+None currently open. Settled choices:
+- **GPU renderer**: `sokol_gfx` first (paired with a thin native window/event
+  loop, no `sokol_app`), with the 4 core shaders (`Quad`, `Shadow`,
+  `MonochromeSprite`, `PolychromeSprite`) maintained directly as small native
+  backend shader strings (HLSL/MSL/GLSL) with zero build-time `sokol-shdc`
+  dependency.
+- **Repository placement**: optional CMake-staged module under `lib/UI/`
+  (including `lib/UI/PlatformHAL/`), following `lib/Compression/`.
+- **Parameterized event handlers**: use value-capturing escaping closures
+  (Plan 0014 Phase 3) as the single mechanism ("one way to do each thing"); do
+  not add enum-case constructors as bare function values.
+- **Explicit parameter labels**: preserve Joyeer's mandatory call-site labels
+  ([§3.2.1](../../specs/03-declarations.md#321-parameters-labels)) everywhere
+  with no UI exception.
+
+## Out of scope
+
+- ARC, garbage collection, reference types, or Swift-style `@State`/`@Binding`
+  property wrappers.
+- Wrapping native OS widgets (`HWND` buttons, `NSButton`, GTK widgets).
+- Using `sokol_app` for the desktop window/event loop (desktop apps need
+  on-demand 0%-CPU idle waiting, explicit wake-up, multi-window handles, and
+  native IME hooks; only `sokol_gfx` is used for GPU rendering).
+- Separate enum-case-constructor-as-function-value shorthand (closures cover
+  both non-capturing and context-capturing handlers uniformly).
+- General Swift `@resultBuilder` macro/overload machinery or arbitrary
+  compile-time DSLs.
+- Full CSS layout specification (CSS Grid, floats, complex multi-line
+  `flex-wrap` in V1).
+- Mobile (iOS/Android) and Web/WASM targets in this plan.
+- Subpixel ClearType dual-source blending in M1 (start with `R8_UNORM`
+  grayscale atlas at physical DPI; revisit only if low-DPI text quality
+  requires it).
+
+## Progress log
+
+- 2026-12-03: Completed Phase 0 language prerequisite (`Int <-> Float/Double`
+  and `Float <-> Double` conversions): `language-designer` approved decision
+  0041 and spec amendments; implemented across type checking, constant
+  evaluation, IR lowering, IR verifier, and LLVM backend; reviewed by
+  `type-system-reviewer` and `ir-backend-reviewer`; verified unit and E2E
+  suites (`-O0`..`-O3`) on Windows ARM64 Debug.
+- 2026-12-03: Settled all remaining open questions (hand-written native shaders
+  for `sokol_gfx`, value-capturing escaping closures as the single parameterized
+  event mechanism, mandatory parameter labels preserved) and moved status to
+  `in progress` to start Phase 0 (M0).
+- 2026-12-03: Settled two open questions per user direction: use `sokol_gfx`
+  first for the GPU renderer (paired with a thin native desktop window/event
+  loop) and place `UI`/`PlatformHAL` under `lib/UI/` as an optional
+  CMake-staged module following `lib/Compression/`. Updated `docs/impl/ui.md`
+  to match.
+- 2026-12-03: Drafted initial specifications and proposals for plan 0017:
+  [impl/ui.md](../impl/ui.md) (Platform HAL C ABI, GPU primitive binary
+  layouts, Glyph Atlas, Flexbox, and TEA/style contracts),
+  [decision 0041](../decisions/0041-numeric-float-integer-conversions.md)
+  (proposed `Int <-> Float/Double` conversions), and
+  [decision 0042](../decisions/0042-trailing-collection-blocks.md) (proposed
+  expected-return-type generic inference and `@collect` trailing blocks). All
+  items remain open pending `language-designer` review and implementation.
+- 2026-12-03: Created plan 0017 capturing the full GPU-rendered desktop UI
+  framework roadmap (M0–M4), locked architectural choices (TEA + pure-function
+  components, React-style `styles: [Style]`, pure-Joyeer Flexbox, native text
+  shaping to GPU Glyph Atlas), and aligned language/toolchain prerequisites with
+  plan 0014.

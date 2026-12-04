@@ -628,11 +628,17 @@ void FunctionVerifier::verifyConversion(const InstructionSite& site) {
         if (operands[0]->category != ValueCategory::value ||
             instruction.result->category != ValueCategory::value ||
             source == nullptr || target == nullptr ||
-            !typing::isInteger(source->kind) || !typing::isInteger(target->kind)) {
+            !typing::isNumeric(source->kind) || !typing::isNumeric(target->kind)) {
             report(
                     VerificationErrorId::typeMismatch,
                     functionId, block.id, location,
-                    "integer conversion requires integer operand and result values");
+                    "numeric conversion requires numeric operand and result values");
+        } else if (conversionMode(instruction) == ConversionMode::wrapping &&
+                   (!typing::isInteger(source->kind) || !typing::isInteger(target->kind))) {
+            report(
+                    VerificationErrorId::typeMismatch,
+                    functionId, block.id, location,
+                    "wrapping conversion requires integer operand and result values");
         }
     }
 }
@@ -646,19 +652,21 @@ void FunctionVerifier::verifyIntegerFits(const InstructionSite& site) {
         instruction.result.has_value()) {
         const auto* source = types.contains(operands[0]->type)
                 ? types.at(operands[0]->type) : nullptr;
+        const bool targetInRange = instruction.integerValue >= 0 &&
+                instruction.integerValue <= static_cast<int64_t>(std::numeric_limits<TypeId>::max());
         const auto target = static_cast<TypeId>(instruction.integerValue);
-        const auto* targetType = types.contains(target) ? types.at(target) : nullptr;
+        const auto* targetType = targetInRange && types.contains(target) ? types.at(target) : nullptr;
         const auto* result = types.contains(instruction.result->type)
                 ? types.at(instruction.result->type) : nullptr;
         if (operands[0]->category != ValueCategory::value ||
             instruction.result->category != ValueCategory::value ||
             source == nullptr || targetType == nullptr || result == nullptr ||
-            !typing::isInteger(source->kind) || !typing::isInteger(targetType->kind) ||
+            !typing::isNumeric(source->kind) || !typing::isInteger(targetType->kind) ||
             result->kind != typing::TypeKind::boolean) {
             report(
                     VerificationErrorId::typeMismatch,
                     functionId, block.id, location,
-                    "integer range test requires integer operand and target types and a Boolean result");
+                    "range test requires numeric operand, integer target type, and a Boolean result");
         }
     }
 }

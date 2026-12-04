@@ -1749,6 +1749,10 @@ abcdabcd
             "true\ntrue\nfalse\nfalse\ntrue\ntrue\nfalse\nfalse\ntrue\ntrue\nfalse\nfalse\ntrue\ntrue\nfalse\nfalse\ntrue\ntrue\nfalse\nfalse\ntrue\ntrue\nfalse\nfalse\ntrue\ntrue\nfalse\ntrue\ntrue\nfalse\nfalse\nfalse\ntrue\ntrue\ntrue\ntrue\nfalse\nfalse\ntrue\nfalse\nfalse\ntrue\ntrue\ntrue\nfalse\n200\n-1\n-3\n"
             0 1 2 3)
     add_joyeer_native_regression(
+            E2EFloatConversions float_conversions
+            "42\n-2147483648\nok\n"
+            0 1 2 3)
+    add_joyeer_native_regression(
             E2EQualifiedBuiltinCases qualified_builtin_cases "7\nrange\n" 0 1 2 3)
     add_joyeer_native_regression(
             E2EConsumeQualifiedCase consume_qualified_case "end\nendend\n" 0 1 2 3)
@@ -1879,6 +1883,12 @@ abcdabcd
             E2EConversionNarrow conversion_narrow "integer conversion out of range")
     add_joyeer_native_checked_trap(
             E2EConversionUnsignedHigh conversion_unsigned_high "integer conversion out of range")
+    add_joyeer_native_checked_trap(
+            E2EFloatConversionNaN float_conversion_nan "float conversion out of range")
+    add_joyeer_native_checked_trap(
+            E2EFloatConversionOverflow float_conversion_overflow "float conversion out of range")
+    add_joyeer_native_checked_trap(
+            E2EFloatConversionNegativeUnsigned float_conversion_negative_unsigned "float conversion out of range")
     add_joyeer_native_checked_trap(
             E2ECompoundOverflow compound_overflow "integer addition overflow")
     add_joyeer_native_checked_trap(
@@ -2018,7 +2028,7 @@ add_joyeer_deferred_regression(extension_field parser "parser[.]unsupported-synt
 add_joyeer_deferred_regression(implicit_self name-resolution "name-resolution[.]undefined-name.*'count'")
 add_joyeer_deferred_regression(builtin_extension name-resolution "name-resolution[.]invalid-extension-target")
 add_joyeer_deferred_regression(foreign_extension name-resolution "name-resolution[.]invalid-extension-target.*same module")
-add_joyeer_deferred_regression(integer_to_float_cast type-checking "type-checking[.]invalid-operator-operands.*'as'.*'Double'")
+add_joyeer_deferred_regression(non_numeric_cast type-checking "type-checking[.]invalid-operator-operands.*'as'.*'Bool'")
 
 foreach(annotation IN ITEMS spec property)
     add_joyeer_rejected_regression(TypeRejectsDeferredAnnotation_${annotation} type-checking

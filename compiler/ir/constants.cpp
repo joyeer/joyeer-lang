@@ -42,6 +42,19 @@ bool fitsConversion(uint64_t bits, unsigned sourceWidth, bool sourceSigned,
     return targetWidth >= 64 || bits < (uint64_t{1} << targetWidth);
 }
 
+// Whether `value` (truncated toward zero) is representable in the target integer type
+// (decision 0041, exact IEEE 754 bounds for binary32 precision 24 and binary64 precision 53).
+bool floatFitsInteger(double value, Kind sourceKind, unsigned targetWidth, bool targetSigned) {
+    if (!std::isfinite(value)) return false;
+    const double upper = std::ldexp(1.0, targetSigned ? static_cast<int>(targetWidth - 1)
+                                                      : static_cast<int>(targetWidth));
+    if (!targetSigned) return value > -1.0 && value < upper;
+    const unsigned precision = sourceKind == Kind::float32 ? 24u : 53u;
+    return targetWidth - 1 < precision
+            ? (value > (-upper - 1.0) && value < upper)
+            : (value >= -upper && value < upper);
+}
+
 Value makeInteger(uint64_t bits, unsigned width) {
     Value result;
     result.kind = Value::Kind::integer;
@@ -182,10 +195,16 @@ std::optional<ConstantValue> ConstantEvaluator::evaluateLiteral(
                 double parsed = 0;
                 if (kind == Kind::float32) {
                     float narrow = 0;
-                    std::from_chars(text.data(), text.data() + text.size(), narrow);
+                    const auto status = std::from_chars(text.data(), text.data() + text.size(), narrow);
+                    if (status.ec != std::errc{} || status.ptr != text.data() + text.size() || !std::isfinite(narrow)) {
+                        return fail(expression->span, "floating-point constant is not finite");
+                    }
                     parsed = narrow;
                 } else {
-                    std::from_chars(text.data(), text.data() + text.size(), parsed);
+                    const auto status = std::from_chars(text.data(), text.data() + text.size(), parsed);
+                    if (status.ec != std::errc{} || status.ptr != text.data() + text.size() || !std::isfinite(parsed)) {
+                        return fail(expression->span, "floating-point constant is not finite");
+                    }
                 }
                 return makeFloating(parsed);
             }
@@ -231,6 +250,53 @@ std::optional<ConstantValue> ConstantEvaluator::evaluatePrefix(
         const auto sourceType = model->typeOf(expression->operand);
         if (!sourceType.has_value()) return fail(expression->span, "constant has no resolved type");
         const auto sourceKind = model->types().type(*sourceType)->kind;
+        if (expression->op->rawValue == "&as" &&
+            (typing::isFloating(sourceKind) || typing::isFloating(resultKind))) {
+            return fail(expression->span, "'&as' only supports integer types in a constant expression");
+        }
+        if (typing::isFloating(sourceKind) && typing::isFloating(resultKind)) {
+            if (!std::isfinite(operand->floating)) {
+                return fail(expression->span, "floating-point constant is not finite");
+            }
+            if (resultKind == Kind::float32) {
+                // Exact IEEE 754 round-to-nearest-even overflow boundary between FLT_MAX and +Inf:
+                // (2^25 - 1) * 2^103 is exact in binary64, avoiding C++ [conv.double] narrowing UB.
+                const double floatOverflowBoundary = std::ldexp(static_cast<double>((1u << 25) - 1), 103);
+                if (!(std::fabs(operand->floating) < floatOverflowBoundary)) {
+                    return fail(expression->span, "floating-point constant is not finite");
+                }
+                return makeFloating(static_cast<double>(static_cast<float>(operand->floating)));
+            }
+            return makeFloating(operand->floating);
+        }
+        if (typing::isInteger(sourceKind) && typing::isFloating(resultKind)) {
+            const auto sourceWidth = typing::scalarBitWidth(sourceKind);
+            double converted = 0.0;
+            if (typing::isSignedInteger(sourceKind)) {
+                const int64_t value = signedOf(operand->integer, sourceWidth);
+                converted = resultKind == Kind::float32
+                        ? static_cast<double>(static_cast<float>(value))
+                        : static_cast<double>(value);
+            } else {
+                const uint64_t value = operand->integer & widthMask(sourceWidth);
+                converted = resultKind == Kind::float32
+                        ? static_cast<double>(static_cast<float>(value))
+                        : static_cast<double>(value);
+            }
+            return makeFloating(converted);
+        }
+        if (typing::isFloating(sourceKind) && typing::isInteger(resultKind)) {
+            const auto targetWidth = typing::scalarBitWidth(resultKind);
+            const bool targetSigned = typing::isSignedInteger(resultKind);
+            if (!floatFitsInteger(operand->floating, sourceKind, targetWidth, targetSigned)) {
+                return fail(expression->span, "float conversion out of range in constant expression");
+            }
+            const double truncated = std::trunc(operand->floating);
+            const uint64_t bits = targetSigned
+                    ? std::bit_cast<uint64_t>(static_cast<int64_t>(truncated))
+                    : static_cast<uint64_t>(truncated);
+            return makeInteger(bits, targetWidth);
+        }
         const auto sourceWidth = typing::scalarBitWidth(sourceKind);
         const auto targetWidth = typing::scalarBitWidth(resultKind);
         const bool targetSigned = typing::isSignedInteger(resultKind);

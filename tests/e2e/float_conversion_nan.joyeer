@@ -1,0 +1,6 @@
+func main() {
+    let zero: Double = 0.0
+    let nan = zero / zero
+    let value = nan as Int
+    print(value: value)
+}

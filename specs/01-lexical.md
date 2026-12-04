@@ -53,7 +53,7 @@ performs binding and exhaustiveness checks (§7).
 > `struct` for aggregates. The other reserved words are also rejected in
 > v0.1 (Appendix A).
 
-> `as` introduces an integer conversion (`x as T`, `x &as T`, §5.2.1). It is not
+> `as` introduces a numeric conversion (`x as T`, `x as? T`, `x &as T`, §5.2.1). It is not
 > accepted in the module/import grammar (§12); import aliases remain reserved.
 > The `is` type-test operator is also deferred (Appendix A).
 

@@ -38,8 +38,11 @@ let table: [UInt32] = [0, 0x7707_3096, 0xEE0E_612C]
   literals, prefix and binary operators, `as` and `&as`, and other constants,
   in any declaration order. Function calls, `if` and `match` are not allowed.
   Cyclic references are an error.
-- Overflow, division by zero, a shift count out of range, or an out-of-range
-  `as` in a constant is a compile-time error, never a run-time trap.
+- Overflow, division by zero, a shift count out of range, an out-of-range
+  integer or floating-point `as` conversion, a `NaN` or infinite operand in a
+  float-to-integer `as`, or a `Double` to `Float` `as` that produces a
+  non-finite result in a constant is a compile-time error, never a run-time
+  trap.
 - Array data is limited to 1 MiB per constant (8-byte length prefixes and
   nested lengths included).
 - A use borrows the constant without copying. Binding it to a `var` or passing

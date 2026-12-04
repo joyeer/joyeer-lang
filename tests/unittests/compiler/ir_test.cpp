@@ -1399,4 +1399,79 @@ TEST(IRModelTest, VerificationErrorSpanIsTheFailingInstructionsSpan) {
     }
 }
 
+TEST(IRModelTest, VerifiesNumericFloatConversionsAndFits) {
+    const auto makeConversionModule = [](TypeId sourceType, TypeId targetType, ConversionMode mode) {
+        auto module = validAddModule();
+        module.types.push_back(TypeName { 3, "Float", joyeer::typing::TypeKind::float32 });
+        module.types.push_back(TypeName { 4, "Double", joyeer::typing::TypeKind::float64 });
+        module.types.push_back(TypeName { 5, "UInt8", joyeer::typing::TypeKind::uint8 });
+        Function fn;
+        fn.id = 1;
+        fn.name = "conv";
+        fn.parameters = { Parameter { Value { 0, sourceType, ValueCategory::value }, std::nullopt, "x", false, {} } };
+        fn.resultType = targetType;
+        fn.returnsValue = true;
+        fn.entry = 0;
+        Instruction conv { Opcode::convert, Value { 1, targetType, ValueCategory::value }, { 0 } };
+        conv.modifier = static_cast<uint8_t>(mode);
+        fn.blocks.push_back(BasicBlock { 0, "entry", { conv, Instruction { Opcode::ret, std::nullopt, { 1 } } } });
+        module.functions.push_back(std::move(fn));
+        return module;
+    };
+    const auto makeFitsModule = [](TypeId sourceType, TypeId targetType) {
+        auto module = validAddModule();
+        module.types.push_back(TypeName { 3, "Float", joyeer::typing::TypeKind::float32 });
+        module.types.push_back(TypeName { 4, "Double", joyeer::typing::TypeKind::float64 });
+        module.types.push_back(TypeName { 5, "UInt8", joyeer::typing::TypeKind::uint8 });
+        Function fn;
+        fn.id = 1;
+        fn.name = "check";
+        fn.parameters = { Parameter { Value { 0, sourceType, ValueCategory::value }, std::nullopt, "x", false, {} } };
+        fn.resultType = 2;
+        fn.returnsValue = true;
+        fn.entry = 0;
+        Instruction test { Opcode::integerFits, Value { 1, 2, ValueCategory::value }, { 0 } };
+        test.integerValue = static_cast<int64_t>(targetType);
+        fn.blocks.push_back(BasicBlock { 0, "entry", { test, Instruction { Opcode::ret, std::nullopt, { 1 } } } });
+        module.functions.push_back(std::move(fn));
+        return module;
+    };
+
+    // Checked numeric conversions involving floats are valid.
+    for (const auto& [src, dst] : std::vector<std::pair<TypeId, TypeId>> {
+            { 1, 3 }, { 1, 4 }, { 3, 4 }, { 4, 3 }, { 3, 3 }, { 4, 4 }, { 3, 1 }, { 4, 5 } }) {
+        const auto v = Verifier().verify(makeConversionModule(src, dst, ConversionMode::checked));
+        EXPECT_TRUE(v.succeeded()) << dump(v);
+    }
+    // Wrapping mode is rejected whenever source or target is floating-point.
+    for (const auto& [src, dst] : std::vector<std::pair<TypeId, TypeId>> {
+            { 1, 3 }, { 3, 1 }, { 3, 4 }, { 4, 3 }, { 3, 3 }, { 4, 4 } }) {
+        const auto v = Verifier().verify(makeConversionModule(src, dst, ConversionMode::wrapping));
+        EXPECT_TRUE(hasError(v, VerificationErrorId::typeMismatch)) << dump(v);
+    }
+    // `fits` accepts Float/Double -> Integer, rejects non-integer targets, Bool operands, and out-of-range TypeIds.
+    EXPECT_TRUE(Verifier().verify(makeFitsModule(3, 1)).succeeded());
+    EXPECT_TRUE(Verifier().verify(makeFitsModule(4, 5)).succeeded());
+    EXPECT_TRUE(hasError(Verifier().verify(makeFitsModule(1, 3)), VerificationErrorId::typeMismatch));
+    EXPECT_TRUE(hasError(Verifier().verify(makeFitsModule(3, 4)), VerificationErrorId::typeMismatch));
+    EXPECT_TRUE(hasError(Verifier().verify(makeFitsModule(2, 1)), VerificationErrorId::typeMismatch));
+    // Non-numeric convert with Float/Double.
+    EXPECT_TRUE(hasError(Verifier().verify(makeConversionModule(2, 3, ConversionMode::checked)),
+            VerificationErrorId::typeMismatch));
+    EXPECT_TRUE(hasError(Verifier().verify(makeConversionModule(3, 2, ConversionMode::checked)),
+            VerificationErrorId::typeMismatch));
+    // Address category rejected on convert.
+    auto addrConv = makeConversionModule(3, 1, ConversionMode::checked);
+    addrConv.functions[1].blocks[0].instructions[0].result->category = ValueCategory::address;
+    EXPECT_TRUE(hasError(Verifier().verify(addrConv), VerificationErrorId::typeMismatch));
+    // Out-of-uint32_t-range target TypeId rejected on fits (no silent 32-bit truncation).
+    auto badFits = makeFitsModule(3, 1);
+    badFits.functions[1].blocks[0].instructions[0].integerValue = (int64_t{1} << 32) | 1;
+    EXPECT_TRUE(hasError(Verifier().verify(badFits), VerificationErrorId::typeMismatch));
+    // Non-Bool result rejected on fits.
+    auto badFitsRes = makeFitsModule(3, 1);
+    badFitsRes.functions[1].blocks[0].instructions[0].result->type = 1;
+    EXPECT_TRUE(hasError(Verifier().verify(badFitsRes), VerificationErrorId::typeMismatch));
+}
+
 } // namespace

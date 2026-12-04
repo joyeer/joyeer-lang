@@ -367,21 +367,41 @@ TypeId TypeCheckingBuilder::checkPropagation(
 TypeId TypeCheckingBuilder::checkCast(const syntax::PrefixExprSyntax::Ptr& expression) {
     const auto target = resolveType(expression->castTarget).value_or(
             model->typeContext.errorType());
-    if (target == model->typeContext.errorType()) return target;
-    if (!isInteger(model->typeContext.type(target)->kind)) {
-        reportInvalidOperator(expression->op, { target }, expression->span);
+    const bool tryCast = expression->op->rawValue == "as?";
+    const bool wrappingCast = expression->op->rawValue == "&as";
+    const bool targetValid = target != model->typeContext.errorType() &&
+            (wrappingCast ? isInteger(model->typeContext.type(target)->kind)
+                          : isNumeric(model->typeContext.type(target)->kind));
+    if (!targetValid) {
+        std::optional<TypeId> operandType;
+        // Consume any deferred references inside non-literal operands (e.g. `xs[0].x &as Float`),
+        // while keeping numeric literals (`1 &as Float`, `1e40 &as Float`) free of spurious literal errors.
+        if (!isNumericLiteral(expression->operand)) {
+            operandType = checkExpression(expression->operand);
+        }
+        if (target != model->typeContext.errorType()) {
+            if (!operandType.has_value()) {
+                reportInvalidOperator(expression->op, { target }, expression->span);
+            } else if (*operandType != model->typeContext.errorType()) {
+                reportInvalidOperator(expression->op, { *operandType, target }, expression->span);
+            }
+        }
         return model->typeContext.errorType();
     }
-    const bool tryCast = expression->op->rawValue == "as?";
-    // A literal operand takes the target type, so out-of-range literals
-    // are compile-time errors rather than run-time traps. `as?` accepts any
-    // value and reports a range failure in its Result, so literals stay Int.
-    const auto operand = isNumericLiteral(expression->operand) && !tryCast
+    const auto targetKind = model->typeContext.type(target)->kind;
+    // With `as` and `&as`, an integer literal takes the target numeric type; with `as`, a
+    // floating literal takes `target` when `target` is floating, while a floating literal cast
+    // to an integer stays Double and converts via truncation and range checking (spec 5.2.1).
+    // With `as?`, literals keep their default Int/Double types so out-of-range values yield .Err.
+    const bool coerceLiteral = !tryCast && isNumericLiteral(expression->operand) &&
+            (!isFloatLiteral(expression->operand) || isFloating(targetKind));
+    const auto operand = coerceLiteral
             ? checkExpression(expression->operand, target)
             : checkExpression(expression->operand);
     const auto operandType = operand.value_or(model->typeContext.errorType());
     if (operandType == model->typeContext.errorType()) return operandType;
-    if (!isInteger(model->typeContext.type(operandType)->kind)) {
+    const auto operandKind = model->typeContext.type(operandType)->kind;
+    if (wrappingCast ? !isInteger(operandKind) : !isNumeric(operandKind)) {
         reportInvalidOperator(expression->op, { operandType, target }, expression->span);
         return model->typeContext.errorType();
     }
@@ -407,7 +427,18 @@ TypeId TypeCheckingBuilder::checkPrefix(const syntax::PrefixExprSyntax::Ptr& exp
             return result;
         }
     }
-    const auto operand = checkExpression(expression->operand, expected).value_or(
+    auto operandExpected = expected;
+    if (expression->op != nullptr && expression->op->kind == tilde && operandExpected.has_value()) {
+        const auto* expectedRecord = model->typeContext.type(*operandExpected);
+        if (model->typeContext.isOptional(expectedRecord) && !expectedRecord->arguments.empty()) {
+            operandExpected = expectedRecord->arguments.front();
+            expectedRecord = model->typeContext.type(*operandExpected);
+        }
+        if (expectedRecord == nullptr || !isInteger(expectedRecord->kind)) {
+            operandExpected = std::nullopt;
+        }
+    }
+    const auto operand = checkExpression(expression->operand, operandExpected).value_or(
             model->typeContext.errorType());
     if (operand == model->typeContext.errorType()) return operand;
     if (expression->op != nullptr && expression->op->kind == minus &&
@@ -428,16 +459,21 @@ TypeId TypeCheckingBuilder::checkPrefix(const syntax::PrefixExprSyntax::Ptr& exp
 }
 
 bool TypeCheckingBuilder::isNumericLiteral(const syntax::ExprPtr& expression) const {
+    if (expression == nullptr) return false;
     if (expression->kind == syntax::Kind::parenthesizedExpr) {
         return isNumericLiteral(
                 std::static_pointer_cast<syntax::ParenthesizedExprSyntax>(expression)->expression);
     }
     if (expression->kind == syntax::Kind::prefixExpr) {
-        return isNumericLiteral(std::static_pointer_cast<syntax::PrefixExprSyntax>(expression)->operand);
+        const auto prefix = std::static_pointer_cast<syntax::PrefixExprSyntax>(expression);
+        if (prefix->castTarget != nullptr || prefix->op == nullptr || prefix->op->kind != minus) {
+            return false;
+        }
+        return isNumericLiteral(prefix->operand);
     }
     if (expression->kind != syntax::Kind::literalExpr) return false;
-    const auto kind = std::static_pointer_cast<syntax::LiteralExprSyntax>(expression)->literal->kind;
-    return kind == decimalLiteral || kind == floatLiteral;
+    const auto literal = std::static_pointer_cast<syntax::LiteralExprSyntax>(expression)->literal;
+    return literal != nullptr && (literal->kind == decimalLiteral || literal->kind == floatLiteral);
 }
 
 // Whether `type` conforms to `Equatable` (spec 20.13.3). Without the prelude protocol only the builtin
@@ -668,14 +704,20 @@ int TypeCheckingBuilder::operandTypeStrength(const syntax::ExprPtr& expression) 
 }
 
 bool TypeCheckingBuilder::isFloatLiteral(const syntax::ExprPtr& expression) const {
+    if (expression == nullptr) return false;
     if (expression->kind == syntax::Kind::parenthesizedExpr) {
         return isFloatLiteral(std::static_pointer_cast<syntax::ParenthesizedExprSyntax>(expression)->expression);
     }
     if (expression->kind == syntax::Kind::prefixExpr) {
-        return isFloatLiteral(std::static_pointer_cast<syntax::PrefixExprSyntax>(expression)->operand);
+        const auto prefix = std::static_pointer_cast<syntax::PrefixExprSyntax>(expression);
+        if (prefix->castTarget != nullptr || prefix->op == nullptr || prefix->op->kind != minus) {
+            return false;
+        }
+        return isFloatLiteral(prefix->operand);
     }
-    return expression->kind == syntax::Kind::literalExpr &&
-            std::static_pointer_cast<syntax::LiteralExprSyntax>(expression)->literal->kind == floatLiteral;
+    if (expression->kind != syntax::Kind::literalExpr) return false;
+    const auto literal = std::static_pointer_cast<syntax::LiteralExprSyntax>(expression)->literal;
+    return literal != nullptr && literal->kind == floatLiteral;
 }
 
 // `a == b` reaches the witness as `a.equals(other: b)` would (decision 0031), so the witness's instance is
@@ -720,7 +762,18 @@ void TypeCheckingBuilder::reportInvalidOperator(
     }
     std::optional<std::string> help;
     const bool equality = op != nullptr && (op->rawValue == "==" || op->rawValue == "!=");
-    if (equality && operands.size() == 2 && operands[0] == operands[1]) {
+    const bool wrappingCast = op != nullptr && op->rawValue == "&as";
+    if (wrappingCast &&
+        std::all_of(operands.begin(), operands.end(), [this](TypeId id) {
+            const auto* record = model->typeContext.type(id);
+            return record != nullptr && isNumeric(record->kind);
+        }) &&
+        std::any_of(operands.begin(), operands.end(), [this](TypeId id) {
+            const auto* record = model->typeContext.type(id);
+            return record != nullptr && isFloating(record->kind);
+        })) {
+        help = "'&as' only supports integer types; use 'as' or 'as?' for floating-point conversions";
+    } else if (equality && operands.size() == 2 && operands[0] == operands[1]) {
         help = equatableHelp(operands[0], span);
     } else if (equality && operands.size() == 2) {
         // No wrapping between the operands (spec 20.13.2): `opt == 5` compares with `.Some(5)`.
