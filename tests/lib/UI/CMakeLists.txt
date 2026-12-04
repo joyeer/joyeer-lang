@@ -45,7 +45,7 @@ foreach(profile IN ITEMS Debug Optimized)
             "-DINPUT_FILE=${CMAKE_CURRENT_SOURCE_DIR}/main.joyeer"
             "-DOUTPUT_FILE=${CMAKE_CURRENT_BINARY_DIR}/ui-tests-${profile}${CMAKE_EXECUTABLE_SUFFIX}"
             "-DCOMPILER_ARGS=--no-stdlib;--module-name;UITests;${ui_module_args}${flags}"
-            "-DEXPECTED_OUTPUT=UI M2 tests passed\n"
+            "-DEXPECTED_OUTPUT=UI M3 tests passed\n"
             -P "${JOYEER_SOURCE_DIR}/scripts/cmake/verifyNativeExecutable.cmake")
     set_tests_properties("UI.Tests${profile}" PROPERTIES LABELS "ui;native" TIMEOUT 90)
 endforeach()

@@ -188,10 +188,35 @@ void TypeCheckingBuilder::checkArgumentAccess(syntax::AccessEffect required, con
             : argument.accessMarker->kind == kwConsume
                     ? syntax::AccessEffect::consuming
                     : syntax::AccessEffect::inout;
+    const auto rvalueConsumingElided = required == syntax::AccessEffect::consuming &&
+            marker == syntax::AccessEffect::borrowing && !isPlaceExpression(argument.value);
     const auto markerMatches = marker == required ||
+            rvalueConsumingElided ||
             (marker == syntax::AccessEffect::inout &&
              required == syntax::AccessEffect::initializing);
     if (!markerMatches) {
+        if (required == syntax::AccessEffect::consuming) {
+            if (marker == syntax::AccessEffect::inout && !isPlaceExpression(argument.value)) {
+                report(
+                        TypeCheckingDiagnosticId::invalidConsumeArgument,
+                        argument.span,
+                        "rvalue argument to a consuming parameter must not use '&'",
+                        "remove '&' (rvalue temporaries omit 'consume', spec 4.3)",
+                        argument.accessMarker != nullptr
+                                ? accessMarkerFix(syntax::AccessEffect::borrowing, argument)
+                                : std::nullopt);
+                return;
+            }
+            if (rejectConsumedStringByte(argument.value)) return;
+            if (!isConsumable(argument.value)) {
+                report(
+                        TypeCheckingDiagnosticId::invalidConsumeArgument,
+                        argument.value->span,
+                        "consuming argument must be an owning local, consuming parameter, or temporary",
+                        "bind or copy the value into a local variable first, or declare the parameter 'consuming'");
+                return;
+            }
+        }
         const auto consumeMismatch = marker == syntax::AccessEffect::consuming ||
                 required == syntax::AccessEffect::consuming;
         const auto fix = accessMarkerFix(required, argument);
@@ -469,11 +494,29 @@ bool TypeCheckingBuilder::isConsumable(const syntax::ExprPtr& expression) const 
     if (expression->kind == syntax::Kind::parenthesizedExpr) {
         return isConsumable(std::static_pointer_cast<syntax::ParenthesizedExprSyntax>(expression)->expression);
     }
+    // A consuming or mutating method call wrapped in an AccessExprSyntax evaluates to a call-result temporary.
+    if (expression->kind == syntax::Kind::accessExpr) {
+        const auto access = std::static_pointer_cast<syntax::AccessExprSyntax>(expression);
+        if (isMemberCall(access->operand)) return true;
+    }
     if (expression->kind == syntax::Kind::memberExpr) {
         const auto* declaration = referencedEnumCase(expression);
         if (declaration != nullptr &&
             declaration->callable.has_value() && declaration->callable->parameters.empty()) {
             return true;
+        }
+        if (const auto ref = model->referencedSymbol(expression)) {
+            const auto* sym = model->semanticModelValue->symbol(*ref);
+            if (sym != nullptr && sym->kind == semantic::SymbolKind::builtinMember &&
+                !sym->callable.has_value()) {
+                // Computed builtin property (such as String.count) produces a fresh rvalue temporary.
+                return true;
+            }
+            if (model->semanticModelValue->isModuleQualified(expression) && sym != nullptr &&
+                (sym->kind == semantic::SymbolKind::function ||
+                 sym->kind == semantic::SymbolKind::binding)) {
+                return true;
+            }
         }
     }
     const auto path = storagePath(expression);

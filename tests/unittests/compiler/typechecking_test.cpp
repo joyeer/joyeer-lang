@@ -3275,9 +3275,11 @@ TEST_F(TypeCheckingTest, SpawnRejectsATargetThatNeverReturns) {
 }
 
 TEST_F(TypeCheckingTest, SpawnNeedsConsumeOnTheInputAndTheRightLabels) {
-    check(std::string(taskPrelude) + "func f() { let h = spawn(function: square, input: 1) }\n");
+    check(std::string(taskPrelude) + "func f() {\n    let n = 1\n    let h = spawn(function: square, input: n)\n}\n");
     EXPECT_TRUE(hasMethodDiagnostic(joyeer::typing::TypeCheckingDiagnosticId::invalidConsumeArgument))
             << joyeer::typing::dump(checking.diagnostics);
+    check(std::string(taskPrelude) + "func f() { let h = spawn(function: square, input: 1) }\n");
+    EXPECT_TRUE(checking.succeeded()) << joyeer::typing::dump(checking.diagnostics);
 }
 
 TEST_F(TypeCheckingTest, SpawnInputMustMatchTheTargetsParameterType) {
@@ -3533,9 +3535,11 @@ TEST_F(TypeCheckingTest, ChannelEndsAreNoncopyableAndSendAndCloseNeedConsume) {
     check("func f(c: consuming ChannelSender<Int>) { let d = c }\n");
     EXPECT_TRUE(hasMethodDiagnostic(joyeer::typing::TypeCheckingDiagnosticId::copyOfNoncopyable))
             << joyeer::typing::dump(checking.diagnostics);
-    check("func f(c: ChannelSender<Int>) { c.send(value: 5) }\n");
+    check("func f(c: ChannelSender<Int>) {\n    let n = 5\n    c.send(value: n)\n}\n");
     EXPECT_TRUE(hasMethodDiagnostic(joyeer::typing::TypeCheckingDiagnosticId::invalidConsumeArgument))
             << joyeer::typing::dump(checking.diagnostics);
+    check("func f(c: ChannelSender<Int>) { c.send(value: 5) }\n");
+    EXPECT_TRUE(checking.succeeded()) << joyeer::typing::dump(checking.diagnostics);
     check("func f(c: consuming ChannelSender<Int>) { c.close() }\n");
     EXPECT_TRUE(hasMethodDiagnostic(joyeer::typing::TypeCheckingDiagnosticId::invalidConsumeArgument))
             << joyeer::typing::dump(checking.diagnostics);
@@ -5747,3 +5751,315 @@ TEST_F(TypeCheckingTest, AGenericStructInitializerIsTypedByTheOtherOperand) {
           "func f(b: Box<UInt8>): Bool { return Box(value: 1) == b && b == Box(value: 1) }\n");
     EXPECT_TRUE(checking.succeeded()) << joyeer::typing::dump(checking.diagnostics);
 }
+
+TEST_F(TypeCheckingTest, CollectParameterDeclarationAndCallRules) {
+    // Valid declarations: final borrowing/consuming [T], generic, method, with default = [].
+    check("struct Holder {\n"
+          "    var tag: Int\n"
+          "    func wrap(extra: Int = 0, @collect items: [Int] = []): Int { return items.count + extra }\n"
+          "}\n"
+          "func collectAll(@collect xs: consuming [String] = []): [String] { return xs }\n"
+          "protocol P { func build(xs: [Int]): Int }\n"
+          "extension Holder: P {\n"
+          "    func build(@collect xs: [Int]): Int { return xs.count }\n"
+          "}\n"
+          "func run(h: Holder): Int {\n"
+          "    let a = collectAll { \"hi\" }\n"
+          "    let b = collectAll()\n"
+          "    let c = collectAll(xs: consume [\"ok\"])\n"
+          "    let d = h.wrap {\n        1\n        2\n    }\n"
+          "    let e = h.wrap(extra: 3) {}\n"
+          "    return a.count + b.count + c.count + d + e\n"
+          "}\n");
+    EXPECT_TRUE(checking.succeeded()) << joyeer::typing::dump(checking.diagnostics);
+
+    // Reject non-final, non-[T], inout/initializing, Void element, linear element, protocol req.
+    for (const auto* bad : {
+            "func bad(@collect xs: [Int], y: Int) {}\n",
+            "func bad(@collect xs: Int) {}\n",
+            "func bad(@collect xs: [Int]?) {}\n",
+            "func bad(@collect xs: inout [Int]) {}\n",
+            "func bad(@collect xs: initializing [Int]) {}\n",
+            "func bad(@collect xs: [Void]) {}\n",
+            "func bad(@collect xs: [JoinHandle<Int>]) {}\n",
+            "func main(@collect args: [String]): Int { return 0 }\n",
+        }) {
+        SCOPED_TRACE(bad);
+        check(bad);
+        EXPECT_TRUE(hasDiagnosticNamed(checking, "type-checking.invalid-collect-parameter"))
+                << joyeer::typing::dump(checking.diagnostics);
+    }
+
+    check("protocol P { func bad(@collect xs: [Int]): Int }\n");
+    EXPECT_TRUE(hasDiagnosticNamed(checking, "type-checking.invalid-protocol-member"))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // Trailing block on non-@collect callee or function value -> unexpected-trailing-block.
+    check("func plain(xs: [Int]): Int { return xs.count }\n"
+          "func run(): Int { return plain { 1 } }\n");
+    EXPECT_TRUE(hasDiagnosticNamed(checking, "type-checking.unexpected-trailing-block"))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    check("func take(@collect xs: [Int]): Int { return xs.count }\n"
+          "func run(): Int {\n    let f = take\n    return f { 1 }\n}\n");
+    EXPECT_TRUE(hasDiagnosticNamed(checking, "type-checking.unexpected-trailing-block"))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // Duplicate collect argument: both explicit label and trailing block.
+    check("func take(@collect xs: [Int]): Int { return xs.count }\n"
+          "func run(): Int { return take(xs: [1]) { 2 } }\n");
+    EXPECT_TRUE(hasDiagnosticNamed(checking, "type-checking.duplicate-collect-argument"))
+            << joyeer::typing::dump(checking.diagnostics);
+}
+
+TEST_F(TypeCheckingTest, CollectBlockInferenceSpliceAndOwnershipRules) {
+    // Expected-return-type inference + contextual enum cases + generic splice + array literal splice.
+    check("enum Action { Inc, Reset }\n"
+          "struct Elem<A: Copyable> { var label: String\n var act: A?\n var kids: [Elem<A>] }\n"
+          "func Text<A: Copyable>(v: String): Elem<A> { return Elem(label: v, act: nil, kids: []) }\n"
+          "func Btn<A: Copyable>(v: String, on: A): Elem<A> { return Elem(label: v, act: on, kids: []) }\n"
+          "func VStack<A: Copyable>(@collect kids: [Elem<A>] = []): Elem<A> { return Elem(label: \"\", act: nil, kids: kids) }\n"
+          "func extras<A: Copyable>(): [Elem<A>] { return [Text(v: \"e\")] }\n"
+          "func render(flag: Bool): Elem<Action> {\n"
+          "    return VStack {\n"
+          "        Text(v: \"hello\")\n"
+          "        Btn(v: \"+\", on: .Inc)\n"
+          "        if flag { Btn(v: \"r\", on: .Reset) }\n"
+          "        extras()\n"
+          "        [Text(v: \"a\"), Text(v: \"b\")]\n"
+          "    }\n"
+          "}\n");
+    EXPECT_TRUE(checking.succeeded()) << joyeer::typing::dump(checking.diagnostics);
+
+    // Nested [[Int]]: [1, 2] is treated as element T=[Int], not splice.
+    check("func rows(@collect r: [[Int]]): Int { return r.count }\n"
+          "func run(): Int { return rows {\n    [1, 2]\n    [3, 4]\n} }\n");
+    EXPECT_TRUE(checking.succeeded()) << joyeer::typing::dump(checking.diagnostics);
+
+    // Invalid element type inside @collect block.
+    check("func take(@collect xs: [Int]): Int { return xs.count }\n"
+          "func run(): Int { return take { \"bad\" } }\n");
+    EXPECT_TRUE(hasDiagnosticNamed(checking, "type-checking.invalid-collect-element"))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // Generic call with no enclosing expected type and only trailing block cannot infer T.
+    check("func box<T>(@collect xs: [T]): [T] { return xs }\n"
+          "func run() { let a = box { 1 } }\n");
+    EXPECT_TRUE(hasDiagnosticNamed(checking, "type-checking.cannot-infer-type-parameter"))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // Generic instantiation to concrete Void rejected at trailing-block call site.
+    check("func box<T>(@collect xs: [T]): [T] { return xs }\n"
+          "func run() { let a: [Void] = box { () } }\n");
+    EXPECT_TRUE(hasDiagnosticNamed(checking, "type-checking.invalid-collect-parameter"))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // Noncopyable T: temporary and `consume` succeed; unmarked place is copy-of-noncopyable.
+    check("struct Ticket { var id: Int\n deinit() {} }\n"
+          "func pack(@collect xs: consuming [Ticket]): [Ticket] { return xs }\n"
+          "func ok(more: consuming [Ticket]): [Ticket] {\n"
+          "    var t = Ticket(id: 1)\n"
+          "    return pack {\n"
+          "        Ticket(id: 0)\n"
+          "        consume t\n"
+          "        consume more\n"
+          "    }\n"
+          "}\n");
+    EXPECT_TRUE(checking.succeeded()) << joyeer::typing::dump(checking.diagnostics);
+
+    check("struct Ticket { var id: Int\n deinit() {} }\n"
+          "func pack(@collect xs: consuming [Ticket]): [Ticket] { return xs }\n"
+          "func bad(t: Ticket): [Ticket] { return pack { t } }\n");
+    EXPECT_TRUE(hasDiagnosticNamed(checking, "type-checking.copy-of-noncopyable"))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    check("struct Ticket { var id: Int\n deinit() {} }\n"
+          "func pack(@collect xs: consuming [Ticket]): [Ticket] { return xs }\n"
+          "func bad(xs: [Ticket]): [Ticket] { return pack { xs } }\n");
+    EXPECT_TRUE(hasDiagnosticNamed(checking, "type-checking.copy-of-noncopyable"))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // Overlapping access between an earlier `inout` argument and the trailing @collect block.
+    check("func take(x: inout Int, @collect ys: [Int]): Int { return x + ys.count }\n"
+          "func bad(): Int {\n"
+          "    var n = 1\n"
+          "    return take(x: &n) { n }\n"
+          "}\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, joyeer::typing::TypeCheckingDiagnosticId::overlappingAccess))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // Review findings regressions:
+    // 1. Non-place expression returning a noncopyable place (`if flag { xs } else { xs }`) cannot bypass copy check.
+    check("struct Ticket { var id: Int\n deinit() {} }\n"
+          "func pack(@collect xs: consuming [Ticket]): [Ticket] { return xs }\n"
+          "func bad(flag: Bool, xs: [Ticket]): [Ticket] { return pack { if flag { xs } else { xs } } }\n");
+    EXPECT_TRUE(hasDiagnosticNamed(checking, "type-checking.copy-of-noncopyable"))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // 2. Generic caller instantiating @collect with Void is rejected.
+    check("func box<T: Copyable>(@collect xs: [T]): [T] { return xs }\n"
+          "func wrap<U: Copyable>(x: U): [U] { return box { x } }\n"
+          "func run() { let a = wrap(x: ()) }\n");
+    EXPECT_TRUE(hasDiagnosticNamed(checking, "type-checking.invalid-collect-parameter"))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // 3. `consume` on discarded Void item is rejected.
+    check("func take(@collect xs: [Int]): Int { return xs.count }\n"
+          "func bad(): Int {\n    let v: Void = ()\n    return take {\n        consume v\n        1\n    }\n}\n");
+    EXPECT_TRUE(hasDiagnosticNamed(checking, "type-checking.invalid-consume-argument"))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // 4. Payloadless enum case with trailing block reports unexpected-trailing-block cleanly.
+    check("enum Color { Red }\nfunc bad(): Color { return Color.Red { 1 } }\n");
+    EXPECT_TRUE(hasDiagnosticNamed(checking, "type-checking.unexpected-trailing-block"))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // 5. Rejected trailing block suppresses deferred references without bogus unresolved-reference.
+    check("struct S { var x: Int }\nfunc plain(xs: [Int]): Int { return xs.count }\n"
+          "func bad(s: S): Int { return plain { s.x } }\n");
+    EXPECT_TRUE(hasDiagnosticNamed(checking, "type-checking.unexpected-trailing-block"))
+            << joyeer::typing::dump(checking.diagnostics);
+    EXPECT_FALSE(hasDiagnosticNamed(checking, "type-checking.unresolved-reference"))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // 6. Default parameter calling @collect with trailing block does not falsely report a cycle.
+    check("func node(tag: Int = 0, @collect children: [Int] = node(tag: 1) { 2 }): [Int] {\n"
+          "    return children\n"
+          "}\n");
+    EXPECT_TRUE(checking.succeeded()) << joyeer::typing::dump(checking.diagnostics);
+
+    // 7. Generic struct field default calling @collect + wrapped array literal splice.
+    check("func makeList<E>(@collect items: consuming [E]): [E] { return items }\n"
+          "struct Box<T> {\n    var seed: T\n    var items: [T?] = makeList { nil }\n}\n"
+          "func run(): Int {\n    let b = Box(seed: 42)\n    return b.items.count\n}\n");
+    EXPECT_TRUE(checking.succeeded()) << joyeer::typing::dump(checking.diagnostics);
+
+    // 8. Diverging earlier argument on generic @collect does not crash or instantiate Never parameter.
+    check("func take<T>(x: T, y: T, @collect items: [Int]): Int { return items.count }\n"
+          "func run(): Int { return take(x: return 0, y: 1) { 2 } }\n");
+    EXPECT_TRUE(checking.succeeded()) << joyeer::typing::dump(checking.diagnostics);
+}
+
+TEST_F(TypeCheckingTest, StringInterpolationTypesRestrictionsAndOwnership) {
+    // All built-in printable types + Never static type String + cross-segment mutation.
+    check("func bump(n: inout Int): Int { &n += 1\n return n }\n"
+          "func id<T: Copyable>(x: T): T { return x }\n"
+          "func ok(s: String, i: Int, i8: Int8, u: UInt, b: UInt8, f: Float, d: Double, flag: Bool): String {\n"
+          "    var x = 1\n"
+          "    let a = \"\\(s) \\(i) \\(i8) \\(u) \\(b) \\(f) \\(d) \\(flag) \\(bump(n: &x)) \\(x)\"\n"
+          "    let xs = [\"\\(fatalError(message: \"boom\"))\"]\n"
+          "    let c: String = id(x: \"\\(fatalError(message: \"boom\"))\")\n"
+          "    return a + xs[0] + c\n"
+          "}\n");
+    EXPECT_TRUE(checking.succeeded()) << joyeer::typing::dump(checking.diagnostics);
+
+    // Unsupported types -> invalid-interpolation-operand.
+    for (const auto* bad : {
+            "func bad(): String { return \"\\(())\" }\n",
+            "func bad(opt: Int?): String { return \"\\(opt)\" }\n",
+            "struct S { var x: Int }\nfunc bad(s: S): String { return \"\\(s)\" }\n",
+            "func bad(xs: [Int]): String { return \"\\(xs)\" }\n",
+            "func bad<T: Copyable>(x: T): String { return \"\\(x)\" }\n",
+        }) {
+        SCOPED_TRACE(bad);
+        check(bad);
+        EXPECT_TRUE(hasDiagnosticNamed(checking, "type-checking.invalid-interpolation-operand"))
+                << joyeer::typing::dump(checking.diagnostics);
+    }
+
+    // `\(nil)` reports only missing-contextual-type, not secondary invalid-interpolation-operand.
+    check("func bad(): String { return \"\\(nil)\" }\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, joyeer::typing::TypeCheckingDiagnosticId::missingContextualType))
+            << joyeer::typing::dump(checking.diagnostics);
+    EXPECT_FALSE(hasDiagnosticNamed(checking, "type-checking.invalid-interpolation-operand"))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // `\(consume s)` rejected because interpolation borrows its operands.
+    check("func bad(): String {\n    let s = \"hi\"\n    return \"\\(consume s)\"\n}\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, joyeer::typing::TypeCheckingDiagnosticId::invalidConsumeArgument))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // Exclusivity conflict when interpolation is a call argument alongside `inout`.
+    check("func f(a: inout Int, b: String): Int { return a + b.count }\n"
+          "func bad(): Int {\n    var x = 1\n    return f(a: &x, b: \"\\(x)\")\n}\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, joyeer::typing::TypeCheckingDiagnosticId::overlappingAccess))
+            << joyeer::typing::dump(checking.diagnostics);
+}
+
+TEST_F(TypeCheckingTest, RvalueConsumeElisionForArgumentsAndReceivers) {
+    // Rvalue temporaries omit `consume` for consuming parameters, function values, and consuming receivers.
+    check("struct Builder {\n"
+          "    var n: Int\n"
+          "    consuming func step(delta: consuming Int): Builder { return Builder(n: self.n + delta) }\n"
+          "    consuming func finish(): Int { return self.n }\n"
+          "}\n"
+          "func takeInt(x: consuming Int): Int { return x }\n"
+          "func takeOpt(x: consuming Int?): Int { return x ?? 0 }\n"
+          "func takeFn(f: consuming (consuming Int): Int): Int { return f(5) }\n"
+          "func run(flag: Bool): Int {\n"
+          "    var arr = [1, 2]\n"
+          "    var b = Builder(n: 10)\n"
+          "    let a = takeInt(x: 42)\n"
+          "    let c = takeInt(x: if flag { 1 } else { 2 })\n"
+          "    let d = takeOpt(x: (&arr.removeLast()))\n"
+          "    let e = takeFn(f: takeInt)\n"
+          "    let g = Builder(n: 1).step(delta: 2).finish()\n"
+          "    let h = (consume b.step(delta: 3)).finish()\n"
+          "    return a + c + d + e + g + h\n"
+          "}\n");
+    EXPECT_TRUE(checking.succeeded()) << joyeer::typing::dump(checking.diagnostics);
+
+    // Named places still strictly require `consume`.
+    check("func takeInt(x: consuming Int): Int { return x }\n"
+          "func bad(): Int {\n    let v = 1\n    return takeInt(x: v)\n}\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, joyeer::typing::TypeCheckingDiagnosticId::invalidConsumeArgument))
+            << joyeer::typing::dump(checking.diagnostics);
+
+    // Non-consumable projection off a temporary reports root-cause error without dead-end `consume` fix-it (B2).
+    check("struct Point { var x: Int }\n"
+          "func makePoint(): Point { return Point(x: 1) }\n"
+          "func takeInt(x: consuming Int): Int { return x }\n"
+          "func bad(): Int { return takeInt(x: makePoint().x) }\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, joyeer::typing::TypeCheckingDiagnosticId::invalidConsumeArgument))
+            << joyeer::typing::dump(checking.diagnostics);
+    for (const auto& d : checking.diagnostics) {
+        if (d.id == joyeer::typing::TypeCheckingDiagnosticId::invalidConsumeArgument) {
+            EXPECT_FALSE(d.fixIt.has_value()) << d.message;
+        }
+    }
+
+    // Review findings H1/H2/H3/M1 regressions:
+    // H1: String.count is a computed Int rvalue (works on local, borrowing param, and literal).
+    check("func takeTwo(a: consuming Int, b: consuming Int): Int { return a + b }\n"
+          "func ok(param: String): Int {\n"
+          "    let local = \"hello\"\n"
+          "    return takeTwo(a: local.count, b: local.count) + takeTwo(a: param.count, b: \"hi\".count)\n"
+          "}\n");
+    EXPECT_TRUE(checking.succeeded()) << joyeer::typing::dump(checking.diagnostics);
+
+    // H2: String byte subscript passed to consuming parameter reports "cannot consume a byte of a String".
+    check("func takeByte(b: consuming UInt8): Int { return byteToInt(value: b) }\n"
+          "func bad(): Int {\n    let s = \"abc\"\n    return takeByte(b: s[0])\n}\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, joyeer::typing::TypeCheckingDiagnosticId::invalidConsumeArgument))
+            << joyeer::typing::dump(checking.diagnostics);
+    EXPECT_NE(joyeer::typing::dump(checking.diagnostics).find("byte of a String"), std::string::npos);
+
+    // H3: Function value passed twice to consuming parameters has no false overlapping-access.
+    check("func sq(n: Int): Int { return n * n }\n"
+          "func takeTwoFn(a: consuming (Int): Int, b: consuming (Int): Int): Int { return a(2) + b(3) }\n"
+          "func ok(): Int { return takeTwoFn(a: sq, b: sq) }\n");
+    EXPECT_TRUE(checking.succeeded()) << joyeer::typing::dump(checking.diagnostics);
+
+    // M1: Wrong `&` on non-consumable place produces no dead-end `consume` fix-it.
+    check("struct Point { var x: Int }\n"
+          "func makePoint(): Point { return Point(x: 1) }\n"
+          "func takeInt(x: consuming Int): Int { return x }\n"
+          "func bad(): Int { return takeInt(x: &makePoint().x) }\n");
+    EXPECT_TRUE(hasTypeDiagnostic(checking, joyeer::typing::TypeCheckingDiagnosticId::invalidConsumeArgument));
+    for (const auto& d : checking.diagnostics) {
+        if (d.id == joyeer::typing::TypeCheckingDiagnosticId::invalidConsumeArgument) {
+            EXPECT_FALSE(d.fixIt.has_value()) << d.message;
+        }
+    }
+}
+

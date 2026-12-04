@@ -1,0 +1,321 @@
+import UI
+
+enum TodoFilter {
+    All,
+    Active,
+    Completed,
+}
+
+extension TodoFilter: Equatable {}
+
+struct TodoItem {
+    let id: Int
+    let title: String
+    var done: Bool
+}
+
+struct TodoState {
+    var items: [TodoItem]
+    var nextId: Int
+    var presetCursor: Int
+    var filter: TodoFilter
+}
+
+enum TodoAction {
+    AddPreset(String),
+    AddNextPreset,
+    Toggle(Int),
+    Remove(Int),
+    SetFilter(TodoFilter),
+    ToggleAll,
+    ClearCompleted,
+}
+
+func presetTitles(): [String] {
+    return [
+        "Ship trailing @collect blocks",
+        "Benchmark glyph atlas batch upload",
+        "Review string interpolation diagnostics",
+        "Audit high-DPI font crispness",
+        "Write M4 IME & TextField design",
+        "Profile idle wake-up latency",
+    ]
+}
+
+func activeCount(items: [TodoItem]): Int {
+    var count = 0
+    for item in items {
+        if !item.done { count += 1 }
+    }
+    return count
+}
+
+func completedCount(items: [TodoItem]): Int {
+    var count = 0
+    for item in items {
+        if item.done { count += 1 }
+    }
+    return count
+}
+
+func matchesFilter(item: TodoItem, filter: TodoFilter): Bool {
+    return match filter {
+        .All => true,
+        .Active => !item.done,
+        .Completed => item.done,
+    }
+}
+
+func update(
+    state: inout TodoState,
+    action: TodoAction,
+    tasks: inout UI.AppTasks<TodoAction>): UI.Command<TodoAction> {
+    if tasks.activeCount() < 0 { return UI.commandNone() }
+    match action {
+        .AddPreset(title) => {
+            &state.items.append(element: TodoItem(id: state.nextId, title: title, done: false))
+            &state.nextId += 1
+        },
+        .AddNextPreset => {
+            let presets = presetTitles()
+            let title = presets[state.presetCursor % presets.count]
+            &state.presetCursor += 1
+            &state.items.append(element: TodoItem(id: state.nextId, title: "\(title) (#\(state.nextId))", done: false))
+            &state.nextId += 1
+        },
+        .Toggle(targetId) => {
+            var updated: [TodoItem] = []
+            for item in state.items {
+                if item.id == targetId {
+                    &updated.append(element: TodoItem(id: item.id, title: item.title, done: !item.done))
+                } else {
+                    &updated.append(element: item)
+                }
+            }
+            &state.items = updated
+        },
+        .Remove(targetId) => {
+            var kept: [TodoItem] = []
+            for item in state.items {
+                if item.id != targetId {
+                    &kept.append(element: item)
+                }
+            }
+            &state.items = kept
+        },
+        .SetFilter(nextFilter) => {
+            &state.filter = nextFilter
+        },
+        .ToggleAll => {
+            let markDone = activeCount(items: state.items) > 0
+            var updated: [TodoItem] = []
+            for item in state.items {
+                &updated.append(element: TodoItem(id: item.id, title: item.title, done: markDone))
+            }
+            &state.items = updated
+        },
+        .ClearCompleted => {
+            var kept: [TodoItem] = []
+            for item in state.items {
+                if !item.done {
+                    &kept.append(element: item)
+                }
+            }
+            &state.items = kept
+        },
+    }
+    return UI.commandNone()
+}
+
+func filterTabButton(label: String, target: TodoFilter, active: TodoFilter): UI.Element<TodoAction> {
+    let selected = target == active
+    let bg = if selected { UI.colorRgb8(r: 45, g: 108, b: 223) } else { UI.colorRgb8(r: 30, g: 38, b: 52) }
+    let hoverBg = if selected { UI.colorRgb8(r: 68, g: 132, b: 245) } else { UI.colorRgb8(r: 44, g: 54, b: 74) }
+    return UI.Button(
+        label: label,
+        onClick: .SetFilter(target),
+        styles: [
+            .PaddingXY(horizontal: 12.0, vertical: 6.0),
+            .FontSize(13.0),
+            .Background(bg),
+            .Hover([.Background(hoverBg)]),
+        ])
+}
+
+func view(state: TodoState): UI.Element<TodoAction> {
+    let remaining = activeCount(items: state.items)
+    let doneTotal = completedCount(items: state.items)
+    let total = state.items.count
+    let plural = if remaining == 1 { "item" } else { "items" }
+
+    return UI.VStack(gap: 16.0, styles: [
+        .Width(.Percent(100.0)),
+        .Height(.Percent(100.0)),
+        .Padding(24.0),
+    ]) {
+        // Header bar with live badges
+        UI.HStack(gap: 10.0, styles: [.Align(.Center)]) {
+            UI.VStack(gap: 2.0) {
+                UI.Text(value: "Joyeer M3 — Declarative Todo", styles: [
+                    .FontSize(22.0),
+                    .FontWeight(.Bold),
+                    .Color(UI.colorRgb8(r: 248, g: 250, b: 252)),
+                ])
+                UI.Text(value: "Built with @collect trailing blocks, inline for/if/match, and string interpolation", styles: [
+                    .FontSize(13.0),
+                    .Color(UI.colorRgb8(r: 148, g: 163, b: 184)),
+                ])
+            }
+            UI.Spacer()
+            UI.Badge(label: "\(remaining) \(plural) left")
+            if doneTotal > 0 {
+                UI.Badge(
+                    label: "\(doneTotal) done",
+                    background: UI.colorRgba8(r: 34, g: 197, b: 94, a: 36),
+                    color: UI.colorRgb8(r: 134, g: 239, b: 172))
+            }
+        }
+
+        // Quick-add & filter toolbar
+        UI.Card(gap: 12.0) {
+            UI.HStack(gap: 10.0, styles: [.Align(.Center)]) {
+                UI.Button(label: "+ Add Next Task", onClick: .AddNextPreset)
+                UI.Button(
+                    label: "+ Quick Fix",
+                    onClick: .AddPreset("Polish hover animation timing"),
+                    styles: [
+                        .Background(UI.colorRgb8(r: 36, g: 45, b: 62)),
+                        .Hover([.Background(UI.colorRgb8(r: 52, g: 64, b: 86))]),
+                    ])
+                UI.Button(
+                    label: if remaining > 0 { "Complete All" } else { "Reopen All" },
+                    onClick: .ToggleAll,
+                    styles: [
+                        .Background(UI.colorRgb8(r: 36, g: 45, b: 62)),
+                        .Hover([.Background(UI.colorRgb8(r: 52, g: 64, b: 86))]),
+                    ])
+                UI.Spacer()
+                filterTabButton(label: "All (\(total))", target: .All, active: state.filter)
+                filterTabButton(label: "Active (\(remaining))", target: .Active, active: state.filter)
+                filterTabButton(label: "Done (\(doneTotal))", target: .Completed, active: state.filter)
+            }
+        }
+
+        // Scrollable task list rendered directly via inline `for` + `if` inside `@collect`
+        UI.ScrollView(styles: [
+            .FlexGrow(1.0),
+            .Gap(8.0),
+            .Padding(16.0),
+            .CornerRadius(12.0),
+            .Background(UI.colorRgb8(r: 18, g: 23, b: 33)),
+            .Border(width: 1.0, color: UI.colorRgba8(r: 255, g: 255, b: 255, a: 22)),
+        ]) {
+            var shown = 0
+            for item in state.items {
+                if matchesFilter(item: item, filter: state.filter) {
+                    shown += 1
+                    UI.HStack(
+                        gap: 12.0,
+                        styles: [
+                            .Align(.Center),
+                            .PaddingXY(horizontal: 14.0, vertical: 10.0),
+                            .CornerRadius(10.0),
+                            .Background(if item.done {
+                                UI.colorRgb8(r: 22, g: 28, b: 40)
+                            } else {
+                                UI.colorRgb8(r: 28, g: 36, b: 50)
+                            }),
+                            .Border(width: 1.0, color: UI.colorRgba8(r: 255, g: 255, b: 255, a: 18)),
+                            .Transition(ms: 120),
+                            .Hover([.Background(UI.colorRgb8(r: 36, g: 46, b: 64))]),
+                        ],
+                        key: "todo-\(item.id)") {
+                        UI.Checkbox(
+                            label: if item.done { "[Done] \(item.title)" } else { item.title },
+                            checked: item.done,
+                            onToggle: .Toggle(item.id),
+                            styles: [
+                                .Color(if item.done {
+                                    UI.colorRgb8(r: 148, g: 163, b: 184)
+                                } else {
+                                    UI.colorRgb8(r: 241, g: 245, b: 249)
+                                }),
+                            ])
+                        UI.Spacer()
+                        UI.Button(
+                            label: "Delete",
+                            onClick: .Remove(item.id),
+                            styles: [
+                                .PaddingXY(horizontal: 10.0, vertical: 5.0),
+                                .FontSize(12.0),
+                                .Background(UI.colorRgba8(r: 239, g: 68, b: 68, a: 36)),
+                                .Color(UI.colorRgb8(r: 252, g: 165, b: 165)),
+                                .Hover([.Background(UI.colorRgba8(r: 239, g: 68, b: 68, a: 72))]),
+                            ])
+                    }
+                }
+            }
+            if shown == 0 {
+                UI.VStack(gap: 6.0, styles: [.Padding(24.0), .Align(.Center)]) {
+                    UI.Text(
+                        value: match state.filter {
+                            .All => "No tasks yet — click '+ Add Next Task' to get started.",
+                            .Active => "All caught up! No active tasks remaining.",
+                            .Completed => "No completed tasks yet.",
+                        },
+                        styles: [
+                            .FontSize(14.0),
+                            .Color(UI.colorRgb8(r: 148, g: 163, b: 184)),
+                        ])
+                }
+            }
+        }
+
+        // Footer bar
+        UI.HStack(gap: 12.0, styles: [.Align(.Center)]) {
+            UI.Text(value: "Total: \(total) tasks  |  Active: \(remaining)  |  Completed: \(doneTotal)", styles: [
+                .FontSize(13.0),
+                .Color(UI.colorRgb8(r: 148, g: 163, b: 184)),
+            ])
+            UI.Spacer()
+            if doneTotal > 0 {
+                UI.Button(
+                    label: "Clear Completed (\(doneTotal))",
+                    onClick: .ClearCompleted,
+                    styles: [
+                        .PaddingXY(horizontal: 12.0, vertical: 6.0),
+                        .FontSize(13.0),
+                        .Background(UI.colorRgb8(r: 51, g: 65, b: 85)),
+                        .Hover([.Background(UI.colorRgb8(r: 71, g: 85, b: 105))]),
+                    ])
+            }
+        }
+    }
+}
+
+func main(args: [String]): Int {
+    if args.count < 0 { return 1 }
+    let initial = TodoState(
+        items: [
+            TodoItem(id: 1, title: "Design @collect trailing collection blocks", done: true),
+            TodoItem(id: 2, title: "Implement string interpolation in compiler & runtime", done: true),
+            TodoItem(id: 3, title: "Add rvalue consume elision for cleaner call sites", done: true),
+            TodoItem(id: 4, title: "Build M3 Todo & Multi-tab Settings demos", done: false),
+            TodoItem(id: 5, title: "Explore M4 TextField, IME & cross-platform HAL", done: false),
+        ],
+        nextId: 6,
+        presetCursor: 0,
+        filter: .All)
+    let res = UI.runApp(
+        options: UI.AppOptions(
+            title: "Joyeer UI M3 — Declarative Todo",
+            width: 920,
+            height: 660),
+        initialState: consume initial,
+        update: update,
+        view: view)
+    return match res {
+        .Ok(()) => 0,
+        .Err(_) => 1,
+    }
+}

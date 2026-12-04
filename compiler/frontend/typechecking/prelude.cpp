@@ -16,6 +16,9 @@ semantic::LibraryRole collectionOwnerRole(semantic::LibraryRole method) {
         case semantic::LibraryRole::arrayCopy:
         case semantic::LibraryRole::containerEnd:
         case semantic::LibraryRole::arrayLiteral:
+        case semantic::LibraryRole::arrayAppend:
+        case semantic::LibraryRole::arraySpliceMove:
+        case semantic::LibraryRole::arraySpliceCopy:
         case semantic::LibraryRole::stringUtf8:
             return semantic::LibraryRole::arrayType;
         case semantic::LibraryRole::dictElement:
@@ -37,6 +40,9 @@ const char* collectionRoleName(semantic::LibraryRole role) {
         case semantic::LibraryRole::arrayCopy: return "array_copy";
         case semantic::LibraryRole::containerEnd: return "container_end";
         case semantic::LibraryRole::arrayLiteral: return "array_literal";
+        case semantic::LibraryRole::arrayAppend: return "array_append";
+        case semantic::LibraryRole::arraySpliceMove: return "array_splice_move";
+        case semantic::LibraryRole::arraySpliceCopy: return "array_splice_copy";
         case semantic::LibraryRole::dictType: return "dict_type";
         case semantic::LibraryRole::dictElement: return "dict_element";
         case semantic::LibraryRole::dictSet: return "dict_set";
@@ -50,6 +56,11 @@ const char* collectionRoleName(semantic::LibraryRole role) {
         case semantic::LibraryRole::stringEqual: return "string_equal";
         case semantic::LibraryRole::stringOrder: return "string_order";
         case semantic::LibraryRole::stringUtf8: return "string_utf8";
+        case semantic::LibraryRole::stringFormatInt: return "string_format_int";
+        case semantic::LibraryRole::stringFormatUint: return "string_format_uint";
+        case semantic::LibraryRole::stringFormatFloat: return "string_format_float";
+        case semantic::LibraryRole::stringFormatDouble: return "string_format_double";
+        case semantic::LibraryRole::stringFormatBool: return "string_format_bool";
         case semantic::LibraryRole::equatable: return "equatable";
         case semantic::LibraryRole::arrayEqual: return "array_equal";
         default: return "unknown";
@@ -436,10 +447,15 @@ void TypeCheckingBuilder::validatePreludeContracts() {
                         break;
                     }
                 }
-                // `s.utf8()` needs the array's `string_utf8` method (decision 0028 stage 3); a prelude without
-                // it only cannot lower that call.
-                if (roleFailure.empty() && methodRoles[semantic::LibraryRole::stringUtf8] > 1) {
-                    roleFailure = "the " + roleName + " role allows at most one method with the role string_utf8";
+                // Optional array method roles may appear at most once.
+                for (const auto optionalRole : { semantic::LibraryRole::stringUtf8,
+                                                 semantic::LibraryRole::arrayAppend,
+                                                 semantic::LibraryRole::arraySpliceMove,
+                                                 semantic::LibraryRole::arraySpliceCopy }) {
+                    if (roleFailure.empty() && methodRoles[optionalRole] > 1) {
+                        roleFailure = "the " + roleName + " role allows at most one method with the role " +
+                                collectionRoleName(optionalRole);
+                    }
                 }
                 if (roleFailure.empty() && isDict) {
                     // The entry struct a literal packs; its own role checks its shape.
@@ -500,6 +516,9 @@ void TypeCheckingBuilder::validatePreludeContracts() {
             case semantic::LibraryRole::arrayElement:
             case semantic::LibraryRole::arrayCopy:
             case semantic::LibraryRole::arrayLiteral:
+            case semantic::LibraryRole::arrayAppend:
+            case semantic::LibraryRole::arraySpliceMove:
+            case semantic::LibraryRole::arraySpliceCopy:
             case semantic::LibraryRole::stringUtf8:
             case semantic::LibraryRole::containerEnd:
             case semantic::LibraryRole::dictElement:
@@ -577,6 +596,31 @@ void TypeCheckingBuilder::validatePreludeContracts() {
                                     model->typeContext.typeParameterType(ownerParameters->front()) };
                     if (!matches) roleFailure = "the string_utf8 role requires 'private consuming func name(text: "
                             "String): Self' returning the declaring type";
+                } else if (symbol.libraryRole == semantic::LibraryRole::arrayAppend) {
+                    const auto elem = ownerParameters != nullptr && ownerParameters->size() == 1
+                            ? model->typeContext.typeParameterType(ownerParameters->front())
+                            : invalidTypeId;
+                    matches = receiver == syntax::AccessEffect::inout && written.size() == 1 &&
+                            written[0].access == syntax::AccessEffect::consuming &&
+                            signature->parameters == std::vector<TypeId> { elem } &&
+                            signature->result == model->typeContext.voidType();
+                    if (!matches) roleFailure = "the array_append role requires 'mutating func name(element: consuming T): Void'";
+                } else if (symbol.libraryRole == semantic::LibraryRole::arraySpliceMove ||
+                           symbol.libraryRole == semantic::LibraryRole::arraySpliceCopy) {
+                    const bool isMove = symbol.libraryRole == semantic::LibraryRole::arraySpliceMove;
+                    const auto elem = ownerParameters != nullptr && ownerParameters->size() == 1
+                            ? model->typeContext.typeParameterType(ownerParameters->front())
+                            : invalidTypeId;
+                    const auto selfType = elem != invalidTypeId ? model->typeContext.arrayType(elem) : invalidTypeId;
+                    matches = symbol.visibility == syntax::Visibility::private_ &&
+                            receiver == syntax::AccessEffect::inout && written.size() == 1 &&
+                            written[0].access == (isMove ? syntax::AccessEffect::consuming
+                                                         : syntax::AccessEffect::borrowing) &&
+                            signature->parameters == std::vector<TypeId> { selfType } &&
+                            signature->result == model->typeContext.voidType();
+                    if (!matches) roleFailure = isMove
+                            ? "the array_splice_move role requires 'private mutating func name(source: consuming Self): Void'"
+                            : "the array_splice_copy role requires 'private mutating func name(source: borrowing Self): Void'";
                 } else {
                     matches = receiver == syntax::AccessEffect::consuming && written.empty() &&
                             signature->result == model->typeContext.voidType();
@@ -588,9 +632,14 @@ void TypeCheckingBuilder::validatePreludeContracts() {
             case semantic::LibraryRole::stringByte:
             case semantic::LibraryRole::stringConcat:
             case semantic::LibraryRole::stringEqual:
-            case semantic::LibraryRole::stringOrder: {
+            case semantic::LibraryRole::stringOrder:
+            case semantic::LibraryRole::stringFormatInt:
+            case semantic::LibraryRole::stringFormatUint:
+            case semantic::LibraryRole::stringFormatFloat:
+            case semantic::LibraryRole::stringFormatDouble:
+            case semantic::LibraryRole::stringFormatBool: {
                 // A private, non-generic function of borrowed operands whose signature is closed by the role;
-                // lowering passes the operands positionally (decision 0028 stage 3).
+                // lowering passes the operands positionally (decision 0028 stage 3, decision 0046).
                 const auto role = symbol.libraryRole;
                 const std::string roleName = collectionRoleName(role);
                 const auto string = model->typeContext.stringType();
@@ -619,6 +668,38 @@ void TypeCheckingBuilder::validatePreludeContracts() {
                     case semantic::LibraryRole::stringEqual:
                         result = model->typeContext.boolType();
                         shape = "(left: String, right: String): Bool";
+                        break;
+                    case semantic::LibraryRole::stringFormatInt:
+                        operands = { integer };
+                        labels = { "value" };
+                        result = string;
+                        shape = "(value: Int): String";
+                        break;
+                    case semantic::LibraryRole::stringFormatUint:
+                        operands = { *model->typeContext.typeForSymbol(
+                                *model->typeContext.builtinSymbol("UInt64")) };
+                        labels = { "value" };
+                        result = string;
+                        shape = "(value: UInt64): String";
+                        break;
+                    case semantic::LibraryRole::stringFormatFloat:
+                        operands = { *model->typeContext.typeForSymbol(
+                                *model->typeContext.builtinSymbol("Float")) };
+                        labels = { "value" };
+                        result = string;
+                        shape = "(value: Float): String";
+                        break;
+                    case semantic::LibraryRole::stringFormatDouble:
+                        operands = { model->typeContext.doubleType() };
+                        labels = { "value" };
+                        result = string;
+                        shape = "(value: Double): String";
+                        break;
+                    case semantic::LibraryRole::stringFormatBool:
+                        operands = { model->typeContext.boolType() };
+                        labels = { "value" };
+                        result = string;
+                        shape = "(value: Bool): String";
                         break;
                     default:
                         shape = "(left: String, right: String): Int";

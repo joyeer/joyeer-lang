@@ -459,6 +459,27 @@ TEST_F(LexerTest, ScansNilCoalescingOperator) {
     EXPECT_TRUE(diagnostics.errors.empty());
 }
 
+TEST_F(LexerTest, ScansStringInterpolationEscapesAndNesting) {
+    // Escaped backslash `\\(x)` stays a plain string literal (Decision 0046 B4).
+    lex("\"\\\\(x)\"");
+    expectKinds({stringLiteral, endOfFile});
+    EXPECT_EQ(source->tokens[0]->rawValue, "\\(x)");
+    EXPECT_TRUE(diagnostics.errors.empty());
+
+    // Interpolation with nested parens, comments, newlines, and nested interpolation.
+    lex("\"hi \\((a + 1)) and \\(\"in \\(b)\")!\"");
+    EXPECT_TRUE(diagnostics.errors.empty());
+    ASSERT_GE(source->tokens.size(), 8u);
+
+    // Byte literal `b'\('` remains an invalid byte escape.
+    lex("b'\\('");
+    EXPECT_FALSE(diagnostics.errors.empty());
+
+    // Unclosed interpolation at EOF reports unterminated string.
+    lex("\"hi \\(x");
+    EXPECT_FALSE(diagnostics.errors.empty());
+}
+
 TEST_F(LexerTest, ScansCompoundAssignmentOperators) {
     lex("+= -= *= /= %= &= |= ^= <<= >>=");
 

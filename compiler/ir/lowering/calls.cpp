@@ -196,6 +196,20 @@ std::optional<ir::Value> Builder::lowerCall(const syntax::CallExprSyntax::Ptr& e
             continue;
         }
 
+        if (expression->trailingBlock != nullptr && pIdx + 1 == paramCount) {
+            const auto* collectInfo = model->collectBlockInfo(expression);
+            if (collectInfo == nullptr) {
+                report(DiagnosticId::missingType, expression->trailingBlock->span,
+                       "trailing '@collect' block has no type metadata");
+                return std::nullopt;
+            }
+            const auto value = lowerCollectBlock(
+                    expression, *collectInfo, consumesValue, consumedArguments);
+            if (!value.has_value()) return std::nullopt;
+            arguments.push_back(value->id);
+            continue;
+        }
+
         // Omitted parameter: evaluate its default expression at the call site.
         const auto declId = targetSymbol != nullptr && targetSymbol->callable.has_value() &&
                 pIdx < targetSymbol->callable->parameters.size()
@@ -522,6 +536,268 @@ std::optional<ir::Value> Builder::lowerStructConstruction(
     emit(std::move(instruction));
     recordValue(result, ValueOwnership::owned);
     return result;
+}
+
+std::optional<ir::Value> Builder::lowerCollectBlock(
+        const syntax::CallExprSyntax::Ptr& expression,
+        const typing::CollectBlockInfo& collectInfo,
+        bool consumesValue,
+        std::vector<ir::Value>& consumedArguments) {
+    const auto block = expression->trailingBlock;
+    const auto arrayType = substituted(collectInfo.arrayType);
+    const auto elementType = substituted(collectInfo.elementType);
+    const auto* arrayRec = model->types().type(arrayType);
+    if (arrayRec == nullptr || !model->isArrayRoleType(arrayType) || arrayRec->arguments.size() != 1) {
+        report(DiagnosticId::missingType, block->span, "'@collect' target is not an array type");
+        return std::nullopt;
+    }
+    const auto literalMethod = model->arrayRoleMethod(arrayType, semantic::LibraryRole::arrayLiteral);
+    const auto literalInstance = literalMethod.has_value()
+            ? model->instanceIndex(*literalMethod, arrayRec->arguments)
+            : std::nullopt;
+    if (!literalInstance.has_value() || *literalInstance >= instanceFunctions.size() ||
+        instanceFunctions[*literalInstance] == ir::invalidFunctionId) {
+        report(DiagnosticId::missingSymbol, block->span,
+               "the array literal method for '@collect' has no lowered instance");
+        return std::nullopt;
+    }
+
+    auto zeroCount = makeInstruction(ir::Opcode::literal, block->span, true);
+    zeroCount.integerValue = 0;
+    zeroCount.result = makeValue(model->types().intType(), ir::ValueCategory::value);
+    const auto countVal = *zeroCount.result;
+    emit(std::move(zeroCount));
+    recordValue(countVal, ValueOwnership::trivial);
+
+    const auto receiverStorage = emitValue(
+            ir::Opcode::stackAllocate, arrayType, ir::ValueCategory::address, {}, block->span,
+            std::nullopt, true);
+    auto zeroInit = makeInstruction(ir::Opcode::zeroInitialize, block->span, true);
+    zeroInit.operands = { receiverStorage.id };
+    emit(std::move(zeroInit));
+    const auto receiver = emitValue(
+            ir::Opcode::load, arrayType, ir::ValueCategory::value, { receiverStorage.id }, block->span,
+            std::nullopt, true);
+    recordValue(receiver, ValueOwnership::owned);
+    const auto ownedReceiver = acquireOwned(receiver, block->span);
+    if (!ownedReceiver.has_value()) return std::nullopt;
+
+    auto stackStorage = makeInstruction(ir::Opcode::stackBlock, block->span, true);
+    stackStorage.integerValue = static_cast<int64_t>(elementType);
+    stackStorage.operands = { countVal.id };
+    stackStorage.result = makeValue(model->types().intType(), ir::ValueCategory::value);
+    const auto blockPtr = *stackStorage.result;
+    emit(std::move(stackStorage));
+    recordValue(blockPtr, ValueOwnership::trivial);
+
+    auto makeEmpty = makeInstruction(ir::Opcode::call, block->span);
+    makeEmpty.callee = instanceFunctions[*literalInstance];
+    makeEmpty.operands = { ownedReceiver->id, blockPtr.id, countVal.id };
+    makeEmpty.result = makeValue(arrayType, ir::ValueCategory::value);
+    const auto emptyArray = *makeEmpty.result;
+    emit(std::move(makeEmpty));
+    recordValue(emptyArray, ValueOwnership::owned);
+
+    const auto ownedEmpty = acquireOwned(emptyArray, block->span);
+    if (!ownedEmpty.has_value()) return std::nullopt;
+    const auto itemsSlot = emitValue(
+            ir::Opcode::stackAllocate, arrayType, ir::ValueCategory::address, {}, block->span,
+            std::nullopt, true);
+    emitRawStore(*ownedEmpty, itemsSlot, block->span);
+    registerOwnedStorage(itemsSlot);
+
+    const CollectLowerTarget target { itemsSlot, elementType, arrayType };
+    lowerCollectBlockItems(block, target);
+    if (currentBlockTerminated()) return std::nullopt;
+
+    if (consumesValue) {
+        const auto taken = emitValue(
+                ir::Opcode::take, arrayType, ir::ValueCategory::value, { itemsSlot.id }, block->span,
+                std::nullopt, true);
+        consumedArguments.push_back(taken);
+        return taken;
+    }
+    return emitValue(
+            ir::Opcode::load, arrayType, ir::ValueCategory::value, { itemsSlot.id }, block->span,
+            std::nullopt, true);
+}
+
+void Builder::lowerCollectBlockItems(
+        const syntax::BlockExprSyntax::Ptr& block,
+        const CollectLowerTarget& target) {
+    if (block == nullptr) return;
+    DebugScopeGuard blockDebugScope(
+            currentDebugScope,
+            debugScopeForNode(block, currentFunctionId));
+    pushScope();
+    for (const auto& item : block->items) {
+        if (currentBlockTerminated()) break;
+        lowerCollectItem(item, target);
+    }
+    if (currentBlockTerminated()) {
+        discardScopeAfterTerminator();
+    } else {
+        cleanupAndPopScope(block->span);
+    }
+}
+
+void Builder::lowerCollectIf(
+        const syntax::IfExprSyntax::Ptr& expression,
+        const CollectLowerTarget& target) {
+    const auto condition = lowerExpression(expression->condition);
+    if (!condition.has_value() || currentBlockTerminated()) return;
+
+    const auto thenBlock = createBlock("collect.if.then");
+    const auto elseBlock = expression->elseBranch != nullptr
+            ? std::optional<ir::BlockId>(createBlock("collect.if.else"))
+            : std::nullopt;
+    const auto mergeBlock = createBlock("collect.if.merge");
+    emitConditionalBranch(*condition, thenBlock, elseBlock.value_or(mergeBlock), expression->condition->span);
+
+    bool hasMergePredecessor = !elseBlock.has_value();
+
+    switchToBlock(thenBlock);
+    lowerCollectBlockItems(expression->thenBranch, target);
+    if (!currentBlockTerminated()) {
+        emitBranch(mergeBlock, expression->thenBranch->span);
+        hasMergePredecessor = true;
+    }
+
+    if (elseBlock.has_value()) {
+        switchToBlock(*elseBlock);
+        if (expression->elseBranch->kind == syntax::Kind::ifExpr) {
+            lowerCollectIf(
+                    std::static_pointer_cast<syntax::IfExprSyntax>(expression->elseBranch),
+                    target);
+        } else if (expression->elseBranch->kind == syntax::Kind::blockExpr) {
+            lowerCollectBlockItems(
+                    std::static_pointer_cast<syntax::BlockExprSyntax>(expression->elseBranch),
+                    target);
+        } else {
+            lowerCollectItem(expression->elseBranch, target);
+        }
+        if (!currentBlockTerminated()) {
+            emitBranch(mergeBlock, expression->elseBranch->span);
+            hasMergePredecessor = true;
+        }
+    }
+
+    switchToBlock(mergeBlock);
+    if (!hasMergePredecessor) {
+        emit(makeInstruction(ir::Opcode::unreachable, expression->span));
+    }
+}
+
+void Builder::lowerCollectItem(
+        const syntax::NodePtr& item,
+        const CollectLowerTarget& target) {
+    if (item == nullptr) return;
+    switch (item->kind) {
+        case syntax::Kind::bindingDecl:
+            lowerBinding(std::static_pointer_cast<syntax::BindingDeclSyntax>(item));
+            return;
+        case syntax::Kind::whileStmt:
+            lowerWhile(std::static_pointer_cast<syntax::WhileStmtSyntax>(item), &target);
+            return;
+        case syntax::Kind::breakStmt:
+        case syntax::Kind::continueStmt:
+            lowerLoopControl(item);
+            return;
+        case syntax::Kind::blockExpr:
+            lowerCollectBlockItems(
+                    std::static_pointer_cast<syntax::BlockExprSyntax>(item), target);
+            return;
+        case syntax::Kind::ifExpr:
+            lowerCollectIf(std::static_pointer_cast<syntax::IfExprSyntax>(item), target);
+            return;
+        case syntax::Kind::matchExpr:
+            (void) lowerMatch(std::static_pointer_cast<syntax::MatchExprSyntax>(item), &target);
+            return;
+        default:
+            break;
+    }
+
+    const auto expression = std::dynamic_pointer_cast<syntax::ExprSyntax>(item);
+    if (expression == nullptr) return;
+
+    const auto kind = model->collectItemKind(expression).value_or(typing::CollectItemKind::discard);
+    if (kind == typing::CollectItemKind::discard) {
+        (void) lowerExpression(expression);
+        return;
+    }
+
+    const auto resolveArrayHelper = [&](semantic::LibraryRole role) -> std::optional<ir::FunctionId> {
+        const auto* arrayRec = model->types().type(target.arrayType);
+        const auto method = model->arrayRoleMethod(target.arrayType, role);
+        const auto instance = method.has_value() && arrayRec != nullptr
+                ? model->instanceIndex(*method, arrayRec->arguments)
+                : std::nullopt;
+        if (!instance.has_value() || *instance >= instanceFunctions.size() ||
+            instanceFunctions[*instance] == ir::invalidFunctionId) {
+            report(DiagnosticId::missingSymbol, expression->span,
+                   "the '@collect' array helper has no lowered instance");
+            return std::nullopt;
+        }
+        return instanceFunctions[*instance];
+    };
+
+    const auto isExplicitConsume = [](const syntax::ExprPtr& expr) -> bool {
+        auto cur = expr;
+        while (cur != nullptr && cur->kind == syntax::Kind::parenthesizedExpr) {
+            cur = std::static_pointer_cast<syntax::ParenthesizedExprSyntax>(cur)->expression;
+        }
+        if (cur == nullptr || cur->kind != syntax::Kind::accessExpr) return false;
+        const auto access = std::static_pointer_cast<syntax::AccessExprSyntax>(cur);
+        return access->marker != nullptr && access->marker->kind == kwConsume;
+    };
+
+    if (kind == typing::CollectItemKind::append) {
+        const auto callee = resolveArrayHelper(semantic::LibraryRole::arrayAppend);
+        if (!callee.has_value()) return;
+        std::vector<ir::Value> elemConsumed;
+        const auto value = lowerCallOperand(
+                expression, expression->span, false, true, target.elementType, elemConsumed,
+                isExplicitConsume(expression));
+        if (!value.has_value() || currentBlockTerminated()) return;
+        for (const auto& consumed : elemConsumed) {
+            if (!acquireOwned(consumed, expression->span).has_value()) return;
+        }
+        auto call = makeInstruction(ir::Opcode::call, expression->span);
+        call.callee = *callee;
+        call.operands = { target.slot.id, value->id };
+        emit(std::move(call));
+        return;
+    }
+
+    if (kind == typing::CollectItemKind::spliceMove) {
+        const auto callee = resolveArrayHelper(semantic::LibraryRole::arraySpliceMove);
+        if (!callee.has_value()) return;
+        std::vector<ir::Value> srcConsumed;
+        const auto value = lowerCallOperand(
+                expression, expression->span, false, true, target.arrayType, srcConsumed,
+                isExplicitConsume(expression));
+        if (!value.has_value() || currentBlockTerminated()) return;
+        for (const auto& consumed : srcConsumed) {
+            if (!acquireOwned(consumed, expression->span).has_value()) return;
+        }
+        auto call = makeInstruction(ir::Opcode::call, expression->span);
+        call.callee = *callee;
+        call.operands = { target.slot.id, value->id };
+        emit(std::move(call));
+        return;
+    }
+
+    if (kind == typing::CollectItemKind::spliceCopy) {
+        const auto callee = resolveArrayHelper(semantic::LibraryRole::arraySpliceCopy);
+        if (!callee.has_value()) return;
+        const auto value = lowerExpression(expression);
+        if (!value.has_value() || currentBlockTerminated()) return;
+        auto call = makeInstruction(ir::Opcode::call, expression->span);
+        call.callee = *callee;
+        call.operands = { target.slot.id, value->id };
+        emit(std::move(call));
+        return;
+    }
 }
 
 } // namespace joyeer::lowering::detail

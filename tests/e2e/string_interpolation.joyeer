@@ -1,0 +1,70 @@
+func bump(n: inout Int): Int {
+    &n += 1
+    return n
+}
+
+func mutateString(s: inout String): String {
+    &s = "after"
+    return s
+}
+
+func failIf(flag: Bool): Result<Int, String> {
+    if flag { return .Err("nope") }
+    return .Ok(99)
+}
+
+func tryFormat(flag: Bool): Result<String, String> {
+    var owned = "owned"
+    let text = "\(owned)-\(42)-\(failIf(flag: flag)?)-suffix"
+    return .Ok(text)
+}
+
+func pickBranch(flag: Bool, x: Int): String {
+    return if flag { "yes:\(x)" } else { "no:\(x)" }
+}
+
+func main(): Void {
+    let name = "Joyeer"
+    let n = 42
+    let neg = -123456
+    let minInt: Int = -9223372036854775807 - 1
+    let maxU64: UInt64 = 18446744073709551615
+    let i8: Int8 = -128
+    let i16: Int16 = -32000
+    let i32: Int32 = 100000
+    let u16: UInt16 = 65000
+    let u32: UInt32 = 4000000000
+    let byteVal: UInt8 = b'A'
+    let f: Float = 3.5
+    let d: Double = 2.25
+    let t = true
+    let fl = false
+
+    print(value: "Hello \(name)! n=\(n), sq=\(n * n)")
+    print(value: "neg=\(neg) min=\(minInt) u64=\(maxU64) byte=\(byteVal)")
+    print(value: "widths=\(i8)/\(i16)/\(i32)/\(u16)/\(u32)")
+    print(value: "f=\(f) d=\(d) b=\(t)/\(fl)")
+    print(value: "escaped=\\(n) lit-bs=\\\(n)")
+    print(value: "nested=\("inner:\(n + 1)")")
+    print(value: pickBranch(flag: true, x: 7))
+
+    // Single-piece independence & cross-segment mutation safety (Decision 0046 R1).
+    var s = "before"
+    let copyOfS = "\(s)"
+    let mutatedPair = "\(s)->\(mutateString(s: &s))"
+    print(value: copyOfS)
+    print(value: mutatedPair)
+
+    var counter = 10
+    print(value: "bump=\(bump(n: &counter)) now=\(counter)")
+
+    // Early exit via `?` destroys live owned accumulator cleanly with zero leaks.
+    match tryFormat(flag: true) {
+        .Ok(v) => print(value: v),
+        .Err(e) => print(value: "err:\(e)"),
+    }
+    match tryFormat(flag: false) {
+        .Ok(v) => print(value: v),
+        .Err(e) => print(value: "err:\(e)"),
+    }
+}

@@ -26,6 +26,31 @@ std::optional<TypeId> TypeCheckingBuilder::checkExpression(
                     std::static_pointer_cast<syntax::LiteralExprSyntax>(expression),
                     expected);
             break;
+        case syntax::Kind::stringInterpolationExpr: {
+            const auto interp = std::static_pointer_cast<syntax::StringInterpolationExprSyntax>(expression);
+            for (const auto& part : interp->expressions) {
+                const auto partType = checkExpression(part);
+                if (!partType.has_value() || *partType == model->typeContext.errorType()) continue;
+                const auto* rec = model->typeContext.type(*partType);
+                if (rec == nullptr) continue;
+                const bool supported = rec->kind == TypeKind::string ||
+                        isInteger(rec->kind) || isFloating(rec->kind) ||
+                        rec->kind == TypeKind::boolean || rec->kind == TypeKind::never;
+                if (!supported) {
+                    std::string help = "string interpolation supports String, signed/unsigned integers, Float, Double, and Bool";
+                    if (model->typeContext.isOptional(rec)) {
+                        help += "; unwrap an Optional with '??' or 'match'";
+                    }
+                    report(TypeCheckingDiagnosticId::invalidInterpolationOperand,
+                           part->span,
+                           "cannot interpolate a value of type '" +
+                                   model->typeContext.displayName(*partType) + "' (spec 5.13)",
+                           std::move(help));
+                }
+            }
+            result = model->typeContext.stringType();
+            break;
+        }
         case syntax::Kind::nameExpr:
             result = checkName(std::static_pointer_cast<syntax::NameExprSyntax>(expression));
             break;

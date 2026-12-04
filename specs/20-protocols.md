@@ -51,7 +51,8 @@ requirement_param
 ```
 
 A requirement is a method signature with no body. It has no visibility
-modifier, no attributes, no default parameter values, and no type
+modifier, no attributes, no `@collect` parameters (§3.2.8), no default parameter
+values, and no type
 parameters (`type-checking.invalid-protocol-member`). Every requirement has
 the visibility of its protocol. Two requirements with one name in one protocol
 are a duplicate declaration (`name-resolution.duplicate-declaration`).
@@ -140,7 +141,8 @@ exactly after substituting `Self` with the extended type
 - the same result type.
 
 There is no subtyping, implicit conversion, or effect weakening between a
-requirement and its witness (§2). A witness's default parameter values are
+requirement and its witness (§2). A witness's default parameter values and
+`@collect` parameter annotation (§3.2.8) are
 ignored when it is called through the protocol: generic code supplies every
 argument the requirement lists. A witness may not be a C binding (§19).
 
@@ -261,6 +263,7 @@ substituted parameter type with the ordinary rules.
   when a protocol constraint on `T` rejects `Optional`).
 - **Arguments carrying no type of their own** (`nil`, `[]`, `[:]`, an
   implicit-member `.Case(...)`, a payloadless generic enum case `Tree.Leaf`, a
+  trailing `@collect` block (§5.6.2), a
   generic call whose return type mentions a parameter uncovered by its own
   typed/literal arguments, an array literal whose first element carries none, a
   dictionary literal whose first entry's key or value carries none, an
@@ -497,7 +500,7 @@ Diagnostics follow the stable-ID and source-span rules of
    (`extension Array<T>: P where T: P`); the derived `Equatable` conformance
    of §20.13.5 is the one conditional form.
 2. **Operator-backed protocols**: ~~`Equatable`~~ (specified in §20.13).
-   Still deferred: `Comparable` and `Display`, with `<` and string
+   Still deferred: `Comparable` and `Display`, with `<` and user-extensible string
    interpolation (§1.7) defined through them, and `Hashable` for dictionary
    keys (§2.6).
 3. **Default implementations and refinement** (`protocol A: B`).
@@ -708,7 +711,7 @@ empty traps `linear container dropped while not empty`.
 A consuming parameter of a method of this role, declared with exactly its owned type parameter,
 is an owned argument context (§4.3), determined before substitution. It may receive an owned
 temporary, an unmarked copyable place, or an explicitly consumed owning place; every other
-consuming parameter and every consuming receiver still requires its marker.
+consuming parameter and every consuming receiver still requires `consume` on a place expression (§4.3).
 The library body's must-transfer rules remain unchanged.
 
 **Dictionary capabilities** ([0027](../docs/decisions/0027-library-dict.md)): the role `dict_type` marks the bundled

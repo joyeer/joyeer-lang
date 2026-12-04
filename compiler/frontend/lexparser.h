@@ -27,6 +27,7 @@ private:
     void parseRadixLiteral(size_t start);
     void emitIntegerLiteral(size_t start, const std::string& digits, int radix);
     void parseStringLiteral();
+    void parseStringSegment(bool continuation, size_t start, size_t openLine, size_t openColumn);
     void parseByteLiteral();
     void parseOperatorOrPunctuation();
 
@@ -46,6 +47,13 @@ private:
     size_t tokenLine = 0;
     size_t tokenColumn = 0;
     bool nextTokenStartsLine = true;
+
+    struct InterpolationFrame {
+        size_t openLine = 0;
+        size_t openColumn = 0;
+        int parenDepth = 0;
+    };
+    std::vector<InterpolationFrame> interpolationStack;
 
     // Source files
     SourceFile::Ptr sourcefile;

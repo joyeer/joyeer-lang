@@ -120,6 +120,8 @@ std::optional<ConstantValue> ConstantEvaluator::evaluate(const syntax::ExprPtr& 
     switch (expression->kind) {
         case syntax::Kind::literalExpr:
             return evaluateLiteral(std::static_pointer_cast<syntax::LiteralExprSyntax>(expression));
+        case syntax::Kind::stringInterpolationExpr:
+            return fail(expression->span, "string interpolation is not allowed in a constant expression");
         case syntax::Kind::parenthesizedExpr:
             return evaluate(
                     std::static_pointer_cast<syntax::ParenthesizedExprSyntax>(expression)->expression);

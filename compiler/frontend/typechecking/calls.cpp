@@ -29,6 +29,13 @@ TypeId TypeCheckingBuilder::checkFunctionValueCall(
                        argument->label->rawValue + ":'",
                "a function type has no parameter labels");
     }
+    if (expression->trailingBlock != nullptr) {
+        report(TypeCheckingDiagnosticId::unexpectedTrailingBlock,
+               expression->trailingBlock->span,
+               "a call through a function value cannot take a trailing block (spec 5.6.2)",
+               "pass the array argument positionally inside '(...)'");
+        suppressDeferredReferences(expression->trailingBlock);
+    }
     if (expression->arguments.size() != effects.size()) {
         report(TypeCheckingDiagnosticId::invalidCallArguments, expression->span,
                "a function value of type '" + model->typeContext.displayName(calleeType) + "' takes " +
@@ -121,6 +128,7 @@ TypeId TypeCheckingBuilder::checkCall(
                            "(...)' always calls a method",
                    "call the stored function with a parenthesized callee: '(value." + name + ")(...)'");
             for (const auto& argument : expression->arguments) checkExpression(argument->value);
+            if (expression->trailingBlock != nullptr) suppressDeferredReferences(expression->trailingBlock);
             return model->typeContext.errorType();
         }
         if (expression->callee->kind != syntax::Kind::nameExpr &&
@@ -131,6 +139,7 @@ TypeId TypeCheckingBuilder::checkCall(
                    "a call through a function value needs a plain name or a parenthesized callee",
                    "put the callee in parentheses, as in '(table[i])(x)' or '(make())(x)'");
             for (const auto& argument : expression->arguments) checkExpression(argument->value);
+            if (expression->trailingBlock != nullptr) suppressDeferredReferences(expression->trailingBlock);
             return model->typeContext.errorType();
         }
         if (calleeSymbol == nullptr || !calleeSymbol->callable.has_value()) {
@@ -304,7 +313,17 @@ TypeId TypeCheckingBuilder::checkCall(
     }
     // An unknown member already has its own diagnostic; a marker complaint would only cascade.
     // A stored consumer cannot use a temporary even if the marker is corrected.
-    if (requiredReceiver != suppliedReceiver && semanticTarget != nullptr && !missingStoredReceiver) {
+    // An rvalue temporary receiver may omit `consume` (decision 0047, spec 4.3).
+    const bool stringByteReceiverRejected = requiredReceiver == syntax::AccessEffect::consuming &&
+            member != nullptr && rejectConsumedStringByte(member->base);
+    const bool rvalueConsumingReceiver = requiredReceiver == syntax::AccessEffect::consuming &&
+            suppliedReceiver == syntax::AccessEffect::borrowing &&
+            member != nullptr && !isPlaceExpression(member->base);
+    const bool nonConsumableReceiver = requiredReceiver == syntax::AccessEffect::consuming &&
+            member != nullptr && !isConsumable(member->base);
+    if (requiredReceiver != suppliedReceiver && !stringByteReceiverRejected &&
+        !rvalueConsumingReceiver && !nonConsumableReceiver &&
+        semanticTarget != nullptr && !missingStoredReceiver) {
         const bool consumeInvolved = requiredReceiver == syntax::AccessEffect::consuming ||
                 suppliedReceiver == syntax::AccessEffect::consuming;
         report(
@@ -351,6 +370,7 @@ TypeId TypeCheckingBuilder::checkCall(
                             : "store the value with 'let handle = ...', then write 'consume handle." +
                                   semanticTarget->name + "()'");
         } else if (requiredReceiver == syntax::AccessEffect::consuming &&
+                   !stringByteReceiverRejected &&
                    !isConsumable(member->base)) {
             report(
                     TypeCheckingDiagnosticId::invalidConsumeArgument,
@@ -396,6 +416,19 @@ TypeId TypeCheckingBuilder::checkCall(
             }
         }
     }
+    bool matchedCollectParam = false;
+    const bool hasValidCollectTarget = semanticTarget != nullptr &&
+            semanticTarget->callable.has_value() &&
+            !semanticTarget->callable->parameters.empty() &&
+            semanticTarget->callable->parameters.back().isCollect &&
+            !isEnumCase(semanticTarget) &&
+            !(semanticTarget->containingSymbol.has_value() &&
+              model->semanticModelValue->symbol(*semanticTarget->containingSymbol) != nullptr &&
+              model->semanticModelValue->symbol(*semanticTarget->containingSymbol)->kind ==
+                      semantic::SymbolKind::protocol);
+    const size_t collectParamIdx = hasValidCollectTarget
+            ? semanticTarget->callable->parameters.size() - 1
+            : 0;
     const bool literalAddressCall = target.has_value() &&
             model->nativeBinding(*target) != nullptr &&
             intrinsic::readsLiteral(model->nativeBinding(*target)->symbol);
@@ -419,6 +452,9 @@ TypeId TypeCheckingBuilder::checkCall(
         const auto parameterIndex = semanticTarget == nullptr
                 ? std::optional<size_t>()
                 : parameterIndexForArgument(*semanticTarget, *argument, index);
+        if (hasValidCollectTarget && parameterIndex.has_value() && *parameterIndex == collectParamIdx) {
+            matchedCollectParam = true;
+        }
         const auto expected = signature != nullptr && parameterIndex.has_value() &&
                   *parameterIndex < signature->parameters.size()
                 ? std::optional<TypeId>(signature->parameters[*parameterIndex])
@@ -454,6 +490,51 @@ TypeId TypeCheckingBuilder::checkCall(
                    "'print' cannot print a value of type '" +
                            model->typeContext.displayName(*actual) + "'",
                    "print a number, a Bool or a String");
+        }
+    }
+    if (expression->trailingBlock != nullptr) {
+        if (signature == nullptr && calleeType != model->typeContext.errorType()) {
+            // Non-callable target: `notCallable` is reported below; avoid cascading diagnostics.
+            suppressDeferredReferences(expression->trailingBlock);
+        } else if (!hasValidCollectTarget || signature == nullptr ||
+            collectParamIdx >= signature->parameters.size()) {
+            report(TypeCheckingDiagnosticId::unexpectedTrailingBlock,
+                   expression->trailingBlock->span,
+                   "this call target does not accept a trailing '@collect' block (spec 5.6.2)",
+                   "only a function or method whose final parameter is annotated '@collect' accepts a trailing block");
+            suppressDeferredReferences(expression->trailingBlock);
+        } else {
+            if (matchedCollectParam) {
+                report(TypeCheckingDiagnosticId::duplicateCollectArgument,
+                       expression->trailingBlock->span,
+                       "the '@collect' parameter was already supplied by label and cannot also take a trailing block (spec 5.6.2)",
+                       "remove either the labeled argument or the trailing block");
+            }
+            const auto arrayType = signature->parameters[collectParamIdx];
+            const auto* arrayRec = model->typeContext.type(arrayType);
+            if (model->typeContext.isArray(arrayRec) && arrayRec->arguments.size() == 1) {
+                const auto elementType = arrayRec->arguments[0];
+                if (elementType == model->typeContext.voidType() ||
+                    elementType == model->typeContext.neverType()) {
+                    report(TypeCheckingDiagnosticId::invalidCollectParameter,
+                           expression->trailingBlock->span,
+                           "a '@collect' trailing block cannot collect element type '" +
+                                   model->typeContext.displayName(elementType) + "' (spec 3.2.8)",
+                           "pass the array explicitly by label instead");
+                    suppressDeferredReferences(expression->trailingBlock);
+                } else {
+                    if (const auto callId = model->semanticModelValue->nodeId(expression)) {
+                        model->collectBlocks[*callId] = CollectBlockInfo {
+                            elementType, arrayType, currentFunction, expression->trailingBlock->span
+                        };
+                    }
+                    checkCollectBlock(expression->trailingBlock, elementType, arrayType);
+                    recordNodeType(expression->trailingBlock, model->typeContext.voidType());
+                    collectEvaluationAccesses(expression->trailingBlock, accesses);
+                }
+            } else {
+                suppressDeferredReferences(expression->trailingBlock);
+            }
         }
     }
     validateCallExclusivity(accesses);
@@ -644,6 +725,254 @@ std::optional<size_t> TypeCheckingBuilder::parameterIndexForArgument(
         if (label.has_value() && *label == argument.label->rawValue) return index;
     }
     return std::nullopt;
+}
+
+std::optional<TypeId> TypeCheckingBuilder::selectCollectExpectedType(
+        const syntax::ExprPtr& expression,
+        TypeId elementType,
+        TypeId arrayType) const {
+    if (expression == nullptr) return std::nullopt;
+    if (expression->kind == syntax::Kind::assignmentExpr) return std::nullopt;
+    // Unwrap transparent wrappers `(e)`, `consume e`, `e?` to inspect array literals and generic
+    // calls whose declared return type fails structural matching against `elementType` but matches
+    // `arrayType` (decision 0042 B7).
+    auto inner = expression;
+    size_t propagateDepth = 0;
+    while (inner != nullptr) {
+        if (inner->kind == syntax::Kind::parenthesizedExpr) {
+            inner = std::static_pointer_cast<syntax::ParenthesizedExprSyntax>(inner)->expression;
+        } else if (inner->kind == syntax::Kind::accessExpr) {
+            const auto access = std::static_pointer_cast<syntax::AccessExprSyntax>(inner);
+            if (access->marker != nullptr && access->marker->kind == kwConsume) {
+                inner = access->operand;
+            } else {
+                break;
+            }
+        } else if (inner->kind == syntax::Kind::propagateExpr) {
+            ++propagateDepth;
+            inner = std::static_pointer_cast<syntax::PropagateExprSyntax>(inner)->operand;
+        } else {
+            break;
+        }
+    }
+    if (propagateDepth == 0 && inner != nullptr && inner->kind == syntax::Kind::arrayExpr &&
+        !model->typeContext.isArray(elementType)) {
+        return arrayType;
+    }
+    if (inner != nullptr && inner->kind == syntax::Kind::callExpr) {
+        const auto call = std::static_pointer_cast<syntax::CallExprSyntax>(inner);
+        auto target = model->callTarget(call);
+        if (!target.has_value() && call->callee != nullptr) {
+            const auto referenced = model->referencedSymbol(call->callee);
+            if (referenced.has_value()) {
+                const auto* refSym = symbolOf(*referenced);
+                if (refSym != nullptr && refSym->kind == semantic::SymbolKind::structure &&
+                    refSym->synthesizedInitializer.has_value()) {
+                    target = refSym->synthesizedInitializer;
+                } else {
+                    target = referenced;
+                }
+            }
+        }
+        if (target.has_value()) {
+            const auto* genericParams = model->genericParameters(*target);
+            const auto* sig = model->callable(*target);
+            if (genericParams != nullptr && !genericParams->empty() && sig != nullptr) {
+                TypeId declaredResult = sig->result;
+                for (size_t layer = 0; layer < propagateDepth; ++layer) {
+                    const auto* rec = model->typeContext.type(declaredResult);
+                    if ((model->typeContext.isOptional(rec) || model->typeContext.isResult(rec)) &&
+                        !rec->arguments.empty()) {
+                        declaredResult = rec->arguments[0];
+                    } else {
+                        break;
+                    }
+                }
+                const auto canMatch = [&](TypeId pattern, TypeId targetType) -> bool {
+                    const auto matchRec = [&](auto&& self, TypeId pat, TypeId tgt) -> bool {
+                        const auto* pRec = model->typeContext.type(pat);
+                        const auto* tRec = model->typeContext.type(tgt);
+                        if (pRec == nullptr || tRec == nullptr) return false;
+                        if (pRec->kind == TypeKind::typeParameter &&
+                            std::find(genericParams->begin(), genericParams->end(), pRec->symbol) !=
+                                    genericParams->end()) {
+                            return true;
+                        }
+                        if (pRec->kind != tRec->kind || pRec->symbol != tRec->symbol ||
+                            pRec->arguments.size() != tRec->arguments.size() ||
+                            pRec->effects != tRec->effects) {
+                            return false;
+                        }
+                        for (size_t i = 0; i < pRec->arguments.size(); ++i) {
+                            if (!self(self, pRec->arguments[i], tRec->arguments[i])) return false;
+                        }
+                        return true;
+                    };
+                    if (matchRec(matchRec, pattern, targetType)) return true;
+                    const auto* pRec = model->typeContext.type(pattern);
+                    const auto* tRec = model->typeContext.type(targetType);
+                    const bool bareParam = pRec != nullptr && pRec->kind == TypeKind::typeParameter &&
+                            std::find(genericParams->begin(), genericParams->end(), pRec->symbol) !=
+                                    genericParams->end();
+                    if (!bareParam && !model->typeContext.isOptional(pRec) &&
+                        model->typeContext.isOptional(tRec) && tRec->arguments.size() == 1) {
+                        return matchRec(matchRec, pattern, tRec->arguments[0]);
+                    }
+                    return false;
+                };
+                if (!canMatch(declaredResult, elementType) && canMatch(declaredResult, arrayType)) {
+                    return arrayType;
+                }
+            }
+        }
+    }
+    return elementType;
+}
+
+void TypeCheckingBuilder::checkCollectBlock(
+        const syntax::BlockExprSyntax::Ptr& block,
+        TypeId elementType,
+        TypeId arrayType) {
+    if (block == nullptr) return;
+    for (const auto& item : block->items) {
+        checkCollectItem(item, elementType, arrayType);
+    }
+}
+
+void TypeCheckingBuilder::checkCollectItem(
+        const syntax::NodePtr& item,
+        TypeId elementType,
+        TypeId arrayType) {
+    if (item == nullptr) return;
+    switch (item->kind) {
+        case syntax::Kind::bindingDecl:
+            checkBinding(std::static_pointer_cast<syntax::BindingDeclSyntax>(item));
+            return;
+        case syntax::Kind::whileStmt: {
+            const auto loop = std::static_pointer_cast<syntax::WhileStmtSyntax>(item);
+            if (const auto condition = checkExpression(loop->condition)) {
+                requireAssignable(*condition, model->typeContext.boolType(), loop->condition->span);
+            }
+            ++loopDepth;
+            checkCollectBlock(loop->body, elementType, arrayType);
+            --loopDepth;
+            if (loop->body != nullptr) recordNodeType(loop->body, model->typeContext.voidType());
+            recordNodeType(loop, model->typeContext.voidType());
+            return;
+        }
+        case syntax::Kind::breakStmt:
+        case syntax::Kind::continueStmt:
+            if (loopDepth == 0) {
+                report(TypeCheckingDiagnosticId::invalidLoopControl,
+                       item->span,
+                       item->kind == syntax::Kind::breakStmt
+                               ? "'break' requires an enclosing loop in the current function"
+                               : "'continue' requires an enclosing loop in the current function");
+            }
+            recordNodeType(item, model->typeContext.neverType());
+            return;
+        case syntax::Kind::blockExpr: {
+            const auto block = std::static_pointer_cast<syntax::BlockExprSyntax>(item);
+            checkCollectBlock(block, elementType, arrayType);
+            recordNodeType(block, model->typeContext.voidType());
+            return;
+        }
+        case syntax::Kind::ifExpr: {
+            const auto conditional = std::static_pointer_cast<syntax::IfExprSyntax>(item);
+            if (const auto condition = checkExpression(conditional->condition)) {
+                requireAssignable(*condition, model->typeContext.boolType(), conditional->condition->span);
+            }
+            checkCollectBlock(conditional->thenBranch, elementType, arrayType);
+            if (conditional->thenBranch != nullptr) {
+                recordNodeType(conditional->thenBranch, model->typeContext.voidType());
+            }
+            if (conditional->elseBranch != nullptr) {
+                if (conditional->elseBranch->kind == syntax::Kind::ifExpr) {
+                    checkCollectItem(conditional->elseBranch, elementType, arrayType);
+                } else if (conditional->elseBranch->kind == syntax::Kind::blockExpr) {
+                    checkCollectBlock(
+                            std::static_pointer_cast<syntax::BlockExprSyntax>(conditional->elseBranch),
+                            elementType, arrayType);
+                    recordNodeType(conditional->elseBranch, model->typeContext.voidType());
+                } else {
+                    checkCollectItem(conditional->elseBranch, elementType, arrayType);
+                }
+            }
+            recordNodeType(conditional, model->typeContext.voidType());
+            return;
+        }
+        case syntax::Kind::matchExpr:
+            checkCollectMatch(
+                    std::static_pointer_cast<syntax::MatchExprSyntax>(item),
+                    elementType, arrayType);
+            return;
+        default:
+            break;
+    }
+
+    if (!isExpressionKind(item->kind)) return;
+    const auto expression = std::static_pointer_cast<syntax::ExprSyntax>(item);
+    const auto expected = selectCollectExpectedType(expression, elementType, arrayType);
+    permitMove(expression);
+    const auto actual = checkExpression(expression, expected);
+    auto kind = CollectItemKind::discard;
+
+    const auto unwrapConsume = [](const syntax::ExprPtr& expr) -> syntax::AccessExprSyntax::Ptr {
+        auto cur = expr;
+        while (cur != nullptr && cur->kind == syntax::Kind::parenthesizedExpr) {
+            cur = std::static_pointer_cast<syntax::ParenthesizedExprSyntax>(cur)->expression;
+        }
+        if (cur == nullptr || cur->kind != syntax::Kind::accessExpr) return nullptr;
+        const auto access = std::static_pointer_cast<syntax::AccessExprSyntax>(cur);
+        return access->marker != nullptr && access->marker->kind == kwConsume ? access : nullptr;
+    };
+    const auto consumeAccess = unwrapConsume(expression);
+    const bool explicitConsume = consumeAccess != nullptr;
+
+    if (actual.has_value() && *actual != model->typeContext.errorType()) {
+        if (*actual == model->typeContext.neverType()) {
+            kind = CollectItemKind::discard;
+        } else if (model->typeContext.isAssignable(*actual, elementType)) {
+            kind = CollectItemKind::append;
+            requireNoImplicitCopy(expression, *actual);
+        } else if (*actual == arrayType) {
+            if (explicitConsume || !isPlaceExpression(expression)) {
+                kind = CollectItemKind::spliceMove;
+                // Parenthesized block `({ xs })` is not a place expression, so check for copied
+                // noncopyable places inside its trailing expression too.
+                requireNoImplicitCopy(expression, arrayType);
+            } else if (model->isCopyable(elementType)) {
+                kind = CollectItemKind::spliceCopy;
+            } else {
+                requireNoImplicitCopy(expression, arrayType);
+                kind = CollectItemKind::discard;
+            }
+        } else if (*actual == model->typeContext.voidType()) {
+            kind = CollectItemKind::discard;
+        } else {
+            report(TypeCheckingDiagnosticId::invalidCollectElement,
+                   expression->span,
+                   "expression of type '" + model->typeContext.displayName(*actual) +
+                           "' cannot be collected into '[" +
+                           model->typeContext.displayName(elementType) + "]' (spec 5.6.2)",
+                   "provide a value of type '" + model->typeContext.displayName(elementType) +
+                           "', an array '[" + model->typeContext.displayName(elementType) +
+                           "]', or a 'Void' statement");
+            kind = CollectItemKind::discard;
+        }
+    }
+
+    if (kind == CollectItemKind::discard && explicitConsume && !isMemberCall(consumeAccess->operand) &&
+        actual.has_value() && *actual != model->typeContext.errorType()) {
+        report(TypeCheckingDiagnosticId::invalidConsumeArgument,
+               consumeAccess->span,
+               "'consume' cannot be used on a discarded statement inside a '@collect' block",
+               "remove 'consume'");
+    }
+
+    if (const auto exprId = model->semanticModelValue->nodeId(expression)) {
+        model->collectItems[*exprId] = kind;
+    }
 }
 
 } // namespace joyeer::typing

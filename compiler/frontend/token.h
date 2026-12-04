@@ -21,6 +21,9 @@ enum TokenKind {
   floatLiteral,
   decimalLiteral,
     stringLiteral,
+    stringInterpolationStart,
+    stringInterpolationMiddle,
+    stringInterpolationEnd,
     byteLiteral,
 
     endOfFile,

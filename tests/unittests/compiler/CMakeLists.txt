@@ -1765,6 +1765,14 @@ abcdabcd
             "5\neval:taken\n42\n5\nmk:fb1\n11\ndrop:some\ndrop:fb1\nmk:fb2\n33\ndrop:fb2\ndrop:err\neval:after-err\n64\n"
             0 1 2 3)
     add_joyeer_native_regression(
+            E2ECollectBlocks collect_blocks
+            "11\ntop\nmid\nm2a\nm2b\nf0\nf1\nsplice1\nsplice2\nextra1\nextra2\nlit1\n0\n0\n60\n101\n-1\n204\n203\n202\n201\n4\n1\n77\n"
+            0 1 2 3)
+    add_joyeer_native_regression(
+            E2EStringInterpolation string_interpolation
+            "Hello Joyeer! n=42, sq=1764\nneg=-123456 min=-9223372036854775808 u64=18446744073709551615 byte=65\nwidths=-128/-32000/100000/65000/4000000000\nf=3.5 d=2.25 b=true/false\nescaped=\\(n) lit-bs=\\42\nnested=inner:43\nyes:7\nbefore\nbefore->after\nbump=11 now=11\nerr:nope\nowned-42-99-suffix\n"
+            0 1 2 3)
+    add_joyeer_native_regression(
             E2EQualifiedBuiltinCases qualified_builtin_cases "7\nrange\n" 0 1 2 3)
     add_joyeer_native_regression(
             E2EConsumeQualifiedCase consume_qualified_case "end\nendend\n" 0 1 2 3)
@@ -2009,7 +2017,6 @@ function(add_joyeer_deferred_regression fixture stage diagnostic)
 endfunction()
 
 add_joyeer_deferred_regression(optional_chaining parser "lexer[.]unsupported-syntax.*'[?][.]'")
-add_joyeer_deferred_regression(interpolation parser "lexer[.]invalid-string-escape")
 add_joyeer_deferred_regression(import_alias parser "parser[.]same-line-items")
 add_joyeer_deferred_regression(import_wildcard parser "parser[.]expected-token.*module name component")
 add_joyeer_deferred_regression(import_reexport parser "parser[.]expected-declaration.*'import'")
@@ -2023,7 +2030,7 @@ add_joyeer_deferred_regression(explicit_type_arguments parser "parser[.]chained-
 add_joyeer_deferred_regression(record_literal parser "parser[.]same-line-items")
 add_joyeer_deferred_regression(wrapping_arithmetic parser "parser[.]expected-expression.*after '&'")
 add_joyeer_deferred_regression(logical_compound_assignment parser "lexer[.]unsupported-syntax.*'&&='")
-add_joyeer_deferred_regression(trailing_closure parser "parser[.]same-line-items")
+add_joyeer_deferred_regression(trailing_closure parser "type-checking[.]unexpected-trailing-block")
 add_joyeer_deferred_regression(match_guard parser "lexer[.]unsupported-syntax.*'where'")
 add_joyeer_deferred_regression(range_pattern parser "parser[.]expected-token.*after the match pattern")
 add_joyeer_deferred_regression(alternative_pattern parser "parser[.]expected-token.*after the match pattern")

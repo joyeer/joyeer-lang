@@ -398,6 +398,23 @@ private:
             const semantic::Symbol& target,
             const syntax::CallArgumentSyntax& argument,
             size_t positionalIndex) const;
+    std::optional<TypeId> selectCollectExpectedType(
+            const syntax::ExprPtr& expression,
+            TypeId elementType,
+            TypeId arrayType) const;
+    void checkCollectBlock(
+            const syntax::BlockExprSyntax::Ptr& block,
+            TypeId elementType,
+            TypeId arrayType);
+    void checkCollectItem(
+            const syntax::NodePtr& item,
+            TypeId elementType,
+            TypeId arrayType);
+    void checkCollectMatch(
+            const syntax::MatchExprSyntax::Ptr& expression,
+            TypeId elementType,
+            TypeId arrayType);
+    void suppressDeferredReferences(const syntax::NodePtr& node);
 
     // exclusivity.cpp
     void collectCallReceiverAccess(

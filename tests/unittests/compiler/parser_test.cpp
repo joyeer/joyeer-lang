@@ -1585,3 +1585,80 @@ TEST_F(ParserTest, ParsesPositionalAndParenthesizedCalls) {
     const auto tree = joyeer::syntax::dump(result.root);
     EXPECT_NE(tree.find("parenthesized_expr"), std::string::npos);
 }
+
+TEST_F(ParserTest, ParsesCollectParametersAndTrailingBlocks) {
+    parse("func list(prefix: Int = 0, @collect items: [Int] = []): [Int] { return items }\n"
+          "func run(b: Builder) {\n"
+          "    let a = list(prefix: 1) {\n"
+          "        10\n"
+          "        20\n"
+          "    }\n"
+          "    let c = list { 30 }\n"
+          "    let d = b.build(tag: 1) { 40 }\n"
+          "    let e = b.build { 50 }\n"
+          "    let f = &b.append { 60 }\n"
+          "    let g = Mod.make { 70 }.count\n"
+          "}\n");
+    ASSERT_TRUE(result.succeeded()) << joyeer::parser::dump(result.diagnostics);
+
+    // Reject parenthesized @collect(...), duplicate @collect, and unknown @foo on parameters.
+    parse("func bad(@collect(1) xs: [Int]) {}\n");
+    EXPECT_TRUE(hasDiagnostic(DiagnosticId::unsupportedSyntax));
+    parse("func bad(@collect @collect xs: [Int]) {}\n");
+    EXPECT_TRUE(hasDiagnostic(DiagnosticId::unsupportedSyntax));
+    parse("func bad(@foo xs: [Int]) {}\n");
+    EXPECT_TRUE(hasDiagnostic(DiagnosticId::unsupportedSyntax));
+}
+
+TEST_F(ParserTest, DisambiguatesTrailingBlocksInControlFlowHeadersAndSameLine) {
+    // Parenthesized / nested delimiters re-enable trailing blocks.
+    parse("func run(flag: Bool, items: [Int]) {\n"
+          "    if check(x: 1) { print(value: 1) }\n"
+          "    if flag { print(value: 2) }\n"
+          "    while hasNext() { break }\n"
+          "    for x in getItems() { print(value: x) }\n"
+          "    for i in 0..<upper() { print(value: i) }\n"
+          "    match getState() { 0 => print(value: 0), _ => () }\n"
+          "    if check(v: View { 1 }) { print(value: 3) }\n"
+          "    for x in (build { 1 }) { print(value: x) }\n"
+          "}\n");
+    ASSERT_TRUE(result.succeeded()) << joyeer::parser::dump(result.diagnostics);
+
+    // Next-line `{` does not attach as a trailing block to `make()`.
+    parse("func run() {\n    make()\n    { let z = 1 }\n}\n");
+    EXPECT_FALSE(result.succeeded());
+
+    // Second trailing block on same line is rejected (cannot chain `f { } { }`).
+    parse("func run() {\n    f { 1 } { 2 }\n}\n");
+    EXPECT_FALSE(result.succeeded());
+
+    // Trailing block inside a match arm when match is inside an if condition (Finding #9).
+    parse("func hasItems(@collect xs: [Int]): Bool { return xs.count > 0 }\n"
+          "func run(flag: Bool) {\n"
+          "    if match flag { true => hasItems { 1 }, false => false } {\n"
+          "        print(value: 1)\n"
+          "    }\n"
+          "}\n");
+    ASSERT_TRUE(result.succeeded()) << joyeer::parser::dump(result.diagnostics);
+}
+
+TEST_F(ParserTest, ParsesStringInterpolationAndRejectsMalformedOrPatternForms) {
+    parse("func run(name: String, n: Int): String {\n"
+          "    let a = \"hello \\(name), count = \\(n * 2)\"\n"
+          "    let b = \"\\((n + 1)) \\(\"nested \\(name)\")\"\n"
+          "    if \"v=\\(join { \"a\" })\" == \"v=a\" {\n"
+          "        return \"ok \\(a) \\(b)\"\n"
+          "    }\n"
+          "    return \"\\(n)\"\n"
+          "}\n");
+    ASSERT_TRUE(result.succeeded()) << joyeer::parser::dump(result.diagnostics);
+
+    // Empty interpolation is rejected.
+    parse("func bad(): String { return \"\\()\" }\n");
+    EXPECT_TRUE(hasDiagnostic(DiagnosticId::expectedExpression));
+
+    // String interpolation in a match pattern is rejected.
+    parse("func bad(s: String, x: Int): Int {\n    return match s {\n        \"a \\(x)\" => 1,\n        _ => 0,\n    }\n}\n");
+    EXPECT_TRUE(hasDiagnostic(DiagnosticId::expectedPattern));
+}
+

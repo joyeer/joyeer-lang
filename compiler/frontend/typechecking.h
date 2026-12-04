@@ -332,6 +332,28 @@ enum class TypeCheckingDiagnosticId {
     invalidDefaultParameter,
     inaccessibleDefaultExpression,
     cyclicDefaultParameter,
+    // Trailing collection blocks (decision 0042).
+    invalidCollectParameter,
+    unexpectedTrailingBlock,
+    duplicateCollectArgument,
+    invalidCollectElement,
+    // String interpolation (decision 0046).
+    invalidInterpolationOperand,
+};
+
+// Classification of an expression statement inside a `@collect` trailing block (decision 0042).
+enum class CollectItemKind {
+    discard,
+    append,
+    spliceMove,
+    spliceCopy,
+};
+
+struct CollectBlockInfo {
+    TypeId elementType = invalidTypeId;
+    TypeId arrayType = invalidTypeId;
+    std::optional<semantic::SymbolId> caller;
+    SourceSpan span;
 };
 
 // A conformance of a concrete type to a protocol (spec 20.3), with the witness of each requirement.
@@ -407,6 +429,11 @@ public:
             const syntax::NodePtr& node) const;
     [[nodiscard]] std::optional<semantic::SymbolId> callTarget(
             const syntax::NodePtr& node) const;
+    [[nodiscard]] const CollectBlockInfo* collectBlockInfo(const syntax::NodePtr& call) const;
+    [[nodiscard]] std::optional<CollectItemKind> collectItemKind(const syntax::NodePtr& expr) const;
+    [[nodiscard]] const std::unordered_map<semantic::NodeId, CollectBlockInfo>& collectBlockTable() const {
+        return collectBlocks;
+    }
 
     // Copyability (spec 4.1.1, decision 0015). A struct that declares `deinit` is noncopyable,
     // and so is anything that holds one: a struct field, an enum payload, or the element, key,
@@ -531,6 +558,8 @@ private:
     std::unordered_map<semantic::SymbolId, std::vector<semantic::SymbolId>> genericParameterLists;
     std::unordered_map<semantic::SymbolId, std::vector<semantic::SymbolId>> constraintLists;
     std::unordered_map<semantic::NodeId, GenericCall> genericCalls;
+    std::unordered_map<semantic::NodeId, CollectBlockInfo> collectBlocks;
+    std::unordered_map<semantic::NodeId, CollectItemKind> collectItems;
     std::unordered_map<semantic::NodeId, TypeId> layoutIntrinsicTypes;
     std::unordered_set<semantic::NodeId> discardedValues;
     // A validated role-bound collection declaration (decisions 0025, 0026, 0027): its structure role, the type

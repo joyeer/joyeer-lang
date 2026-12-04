@@ -157,6 +157,7 @@ private:
     syntax::ExprPtr parsePrefixExpr();
     syntax::ExprPtr parsePostfixExpr();
     syntax::ExprPtr parsePrimaryExpr();
+    syntax::ExprPtr parseStringInterpolation();
     syntax::ExprPtr parseParenthesizedExpr();
     syntax::ExprPtr parseArrayOrDictionaryExpr();
     syntax::IfExprSyntax::Ptr parseIfExpr();
@@ -223,6 +224,7 @@ private:
     size_t forLoopCount = 0;
     size_t nesting = 0;
     bool nestingExceeded = false;
+    bool allowTrailingBlock = true;
 };
 
 [[nodiscard]] const char* diagnosticName(DiagnosticId id);

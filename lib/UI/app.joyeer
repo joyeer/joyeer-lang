@@ -68,7 +68,7 @@ public struct AppTasks<A> {
         taskId: Int,
         receiver: consuming ChannelReceiver<A>,
         handle: consuming JoinHandle<Void>): Void {
-        &self.pending.append(element: consume PendingTask(
+        &self.pending.append(element: PendingTask(
             id: taskId,
             receiver: consume receiver,
             handle: consume handle))

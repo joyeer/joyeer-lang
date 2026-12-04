@@ -31,6 +31,12 @@ void TypeCheckingBuilder::resolveProtocol(const syntax::ProtocolDeclSyntax::Ptr&
                    "a protocol requirement has no visibility modifier; it has the protocol's");
         }
         for (const auto& parameter : requirement->parameters) {
+            if (parameter != nullptr && parameter->isCollect) {
+                report(TypeCheckingDiagnosticId::invalidProtocolMember,
+                       parameter->collectToken != nullptr ? parameter->collectToken->span : parameter->span,
+                       "a protocol requirement cannot declare '@collect' parameters (spec 20.2)",
+                       "declare '@collect' on the conforming method witness instead");
+            }
             if (parameter != nullptr && parameter->defaultValue != nullptr) {
                 report(TypeCheckingDiagnosticId::invalidProtocolMember,
                        parameter->defaultValue->span,

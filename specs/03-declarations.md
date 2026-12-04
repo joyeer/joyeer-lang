@@ -248,6 +248,35 @@ visibility, diagnostics, and linking responsibilities, are specified in
 [§19](19-c-interop.md). They do not create ordinary bodyless prototypes,
 new parameter syntax, or a general user FFI.
 
+#### 3.2.8 Trailing collection parameters (`@collect`)
+
+The **final** parameter of a top-level `func` (concrete or generic) or a
+`method` (`borrowing`, `mutating`, or `consuming` on a concrete or generic
+`struct`, `enum`, or `extension`) may carry the unparenthesized `@collect`
+annotation before its label ([decision 0042](../docs/decisions/0042-trailing-collection-blocks.md))
+when:
+
+- its declared type is the role-bound array type `[T]` (`Array<T>`, §20.12.5);
+- its access effect is `borrowing` (default) or `consuming` (never `inout` or
+  `initializing`);
+- `T` is neither a linear type (§4.1.1) nor concrete `Void` (nor `Never`, §2.9).
+
+`@collect` takes no parenthesized arguments (`@collect(...)`, repeated `@collect`,
+or any other `@name` on a parameter is `parser.unsupported-syntax`). It is not
+permitted on non-final parameters, `subscript` parameters, `@c_extern`/`@c_export`
+declarations (§19.2), root `main` (§3.2.6), `protocol` requirements (§20.2,
+`type-checking.invalid-protocol-member`), struct stored fields, enum payloads,
+or function types (§2.3.1). A protocol conformance witness (§20.3) may declare
+`@collect` on its final `[T]` parameter; the annotation is ignored when called
+through a protocol constraint. `@platform` variants (§11.5) must agree on
+`@collect` (`platform.signature-mismatch`).
+
+A `@collect` parameter may also declare a default value (§3.2.5), e.g.
+`@collect children: [Element<A>] = []`. `@collect` does not change the
+function's runtime ABI or its function-value type (§5.6.1): callers may still
+pass the argument explicitly by label (using `consume` when `consuming`, §4.3),
+or omit both label and block if a default is declared.
+
 ### 3.3 Struct declarations
 
 Struct construction uses call syntax `Point(x:1, y:2)`.

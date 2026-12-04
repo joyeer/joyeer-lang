@@ -1,0 +1,387 @@
+import UI
+
+enum SettingsTab {
+    General,
+    Appearance,
+    Performance,
+    About,
+}
+
+extension SettingsTab: Equatable {}
+
+enum ThemePreset {
+    SlateDark,
+    MidnightIndigo,
+    WarmGraphite,
+}
+
+extension ThemePreset: Equatable {}
+
+struct SettingsState {
+    var tab: SettingsTab
+    var theme: ThemePreset
+    var fontScalePct: Int
+    var compactSpacing: Bool
+    var launchOnStartup: Bool
+    var checkUpdates: Bool
+    var telemetryOptIn: Bool
+    var hardwareAccel: Bool
+    var vsync: Bool
+    var dirtyBatchUpload: Bool
+    var savedCount: Int
+}
+
+enum SettingsAction {
+    SelectTab(SettingsTab),
+    SelectTheme(ThemePreset),
+    AdjustFontScale(Int),
+    ToggleCompact,
+    ToggleLaunchOnStartup,
+    ToggleCheckUpdates,
+    ToggleTelemetry,
+    ToggleHardwareAccel,
+    ToggleVsync,
+    ToggleDirtyBatch,
+    ResetDefaults,
+    SaveSettings,
+}
+
+// Sub-component action demonstrating `UI.mapAction` composition.
+enum FooterAction {
+    Reset,
+    Save,
+}
+
+func liftFooterAction(action: FooterAction): SettingsAction {
+    return match action {
+        .Reset => .ResetDefaults,
+        .Save => .SaveSettings,
+    }
+}
+
+func defaultState(): SettingsState {
+    return SettingsState(
+        tab: .General,
+        theme: .SlateDark,
+        fontScalePct: 100,
+        compactSpacing: false,
+        launchOnStartup: false,
+        checkUpdates: true,
+        telemetryOptIn: false,
+        hardwareAccel: true,
+        vsync: true,
+        dirtyBatchUpload: true,
+        savedCount: 0)
+}
+
+func update(
+    state: inout SettingsState,
+    action: SettingsAction,
+    tasks: inout UI.AppTasks<SettingsAction>): UI.Command<SettingsAction> {
+    if tasks.activeCount() < 0 { return UI.commandNone() }
+    match action {
+        .SelectTab(next) => { &state.tab = next },
+        .SelectTheme(next) => { &state.theme = next },
+        .AdjustFontScale(delta) => {
+            var next = state.fontScalePct + delta
+            if next < 80 { next = 80 }
+            if next > 140 { next = 140 }
+            &state.fontScalePct = next
+        },
+        .ToggleCompact => { &state.compactSpacing = !state.compactSpacing },
+        .ToggleLaunchOnStartup => { &state.launchOnStartup = !state.launchOnStartup },
+        .ToggleCheckUpdates => { &state.checkUpdates = !state.checkUpdates },
+        .ToggleTelemetry => { &state.telemetryOptIn = !state.telemetryOptIn },
+        .ToggleHardwareAccel => { &state.hardwareAccel = !state.hardwareAccel },
+        .ToggleVsync => { &state.vsync = !state.vsync },
+        .ToggleDirtyBatch => { &state.dirtyBatchUpload = !state.dirtyBatchUpload },
+        .ResetDefaults => {
+            let currentTab = state.tab
+            let saves = state.savedCount
+            &state = defaultState()
+            &state.tab = currentTab
+            &state.savedCount = saves
+        },
+        .SaveSettings => { &state.savedCount += 1 },
+    }
+    return UI.commandNone()
+}
+
+func accentColor(theme: ThemePreset): UI.Color {
+    return match theme {
+        .SlateDark => UI.colorRgb8(r: 45, g: 108, b: 223),
+        .MidnightIndigo => UI.colorRgb8(r: 124, g: 58, b: 237),
+        .WarmGraphite => UI.colorRgb8(r: 217, g: 119, b: 6),
+    }
+}
+
+func surfaceColor(theme: ThemePreset): UI.Color {
+    return match theme {
+        .SlateDark => UI.colorRgb8(r: 24, g: 30, b: 42),
+        .MidnightIndigo => UI.colorRgb8(r: 25, g: 24, b: 46),
+        .WarmGraphite => UI.colorRgb8(r: 34, g: 31, b: 29),
+    }
+}
+
+func sidebarColor(theme: ThemePreset): UI.Color {
+    return match theme {
+        .SlateDark => UI.colorRgb8(r: 18, g: 23, b: 33),
+        .MidnightIndigo => UI.colorRgb8(r: 17, g: 16, b: 34),
+        .WarmGraphite => UI.colorRgb8(r: 26, g: 23, b: 21),
+    }
+}
+
+func themeName(theme: ThemePreset): String {
+    return match theme {
+        .SlateDark => "Slate Dark",
+        .MidnightIndigo => "Midnight Indigo",
+        .WarmGraphite => "Warm Graphite",
+    }
+}
+
+func navTabButton(label: String, target: SettingsTab, state: SettingsState): UI.Element<SettingsAction> {
+    let selected = target == state.tab
+    let accent = accentColor(theme: state.theme)
+    return UI.Button(
+        label: label,
+        onClick: .SelectTab(target),
+        styles: [
+            .Width(.Percent(100.0)),
+            .AlignSelf(.Stretch),
+            .PaddingXY(horizontal: 14.0, vertical: 10.0),
+            .Background(if selected { accent } else { UI.colorRgba8(r: 255, g: 255, b: 255, a: 10) }),
+            .FontWeight(if selected { .Bold } else { .Medium }),
+            .Hover([
+                .Background(if selected { accent } else { UI.colorRgba8(r: 255, g: 255, b: 255, a: 22) }),
+            ]),
+        ])
+}
+
+func themeOptionButton(label: String, preset: ThemePreset, state: SettingsState): UI.Element<SettingsAction> {
+    let selected = preset == state.theme
+    let accent = accentColor(theme: preset)
+    return UI.Button(
+        label: if selected { "\(label) (Active)" } else { label },
+        onClick: .SelectTheme(preset),
+        styles: [
+            .Background(if selected { accent } else { UI.colorRgb8(r: 36, g: 44, b: 58) }),
+            .Border(width: if selected { 2.0 } else { 1.0 }, color: UI.colorRgba8(r: 255, g: 255, b: 255, a: if selected { 120 } else { 24 })),
+            .Hover([.Background(accent)]),
+        ])
+}
+
+func footerBar(savedCount: Int, accent: UI.Color): UI.Element<FooterAction> {
+    return UI.HStack(gap: 10.0, styles: [.Align(.Center)]) {
+        UI.Text(
+            value: if savedCount == 0 {
+                "Unsaved session changes"
+            } else {
+                "Saved \(savedCount) time(s) in this session"
+            },
+            styles: [.FontSize(13.0), .Color(UI.colorRgb8(r: 148, g: 163, b: 184))])
+        UI.Spacer()
+        UI.Button(
+            label: "Reset Defaults",
+            onClick: .Reset,
+            styles: [
+                .Background(UI.colorRgb8(r: 44, g: 52, b: 68)),
+                .Hover([.Background(UI.colorRgb8(r: 62, g: 72, b: 92))]),
+            ])
+        UI.Button(
+            label: "Apply Changes",
+            onClick: .Save,
+            styles: [.Background(accent)])
+    }
+}
+
+func view(state: SettingsState): UI.Element<SettingsAction> {
+    let accent = accentColor(theme: state.theme)
+    let cardBg = surfaceColor(theme: state.theme)
+    let navBg = sidebarColor(theme: state.theme)
+    let gap: Float = if state.compactSpacing { 8.0 } else { 14.0 }
+    let bodySize: Float = 14.0 * ((state.fontScalePct as Float) / 100.0)
+
+    return UI.HStack(gap: 0.0, styles: [
+        .Width(.Percent(100.0)),
+        .Height(.Percent(100.0)),
+    ]) {
+        // Left navigation rail
+        UI.VStack(gap: 8.0, styles: [
+            .Width(.Px(230.0)),
+            .Padding(18.0),
+            .Background(navBg),
+            .Border(width: 1.0, color: UI.colorRgba8(r: 255, g: 255, b: 255, a: 20)),
+        ]) {
+            UI.Text(value: "Settings", styles: [
+                .FontSize(20.0),
+                .FontWeight(.Bold),
+                .Color(UI.colorRgb8(r: 248, g: 250, b: 252)),
+                .MarginEdges(UI.Edges(top: 0.0, right: 0.0, bottom: 8.0, left: 4.0)),
+            ])
+            navTabButton(label: "General", target: .General, state: state)
+            navTabButton(label: "Appearance", target: .Appearance, state: state)
+            navTabButton(label: "Performance", target: .Performance, state: state)
+            navTabButton(label: "About", target: .About, state: state)
+            UI.Spacer()
+            UI.Divider()
+            UI.Text(value: "Theme: \(themeName(theme: state.theme))", styles: [
+                .FontSize(12.0),
+                .Color(UI.colorRgb8(r: 148, g: 163, b: 184)),
+            ])
+            UI.Text(value: "Scale: \(state.fontScalePct)%", styles: [
+                .FontSize(12.0),
+                .Color(UI.colorRgb8(r: 148, g: 163, b: 184)),
+            ])
+        }
+
+        // Right detail pane with inline `match state.tab` inside `@collect`
+        UI.VStack(gap: gap, styles: [
+            .FlexGrow(1.0),
+            .Padding(24.0),
+        ]) {
+            UI.HStack(gap: 10.0, styles: [.Align(.Center)]) {
+                UI.Text(
+                    value: match state.tab {
+                        .General => "General Preferences",
+                        .Appearance => "Appearance & Typography",
+                        .Performance => "GPU & Memory Performance",
+                        .About => "About Joyeer Desktop UI",
+                    },
+                    styles: [
+                        .FontSize(22.0),
+                        .FontWeight(.Bold),
+                        .Color(UI.colorRgb8(r: 248, g: 250, b: 252)),
+                    ])
+                UI.Spacer()
+                UI.Badge(label: "Phase 3 (M3)")
+            }
+
+            UI.Divider()
+
+            UI.VStack(gap: gap, styles: [.FlexGrow(1.0)]) {
+                match state.tab {
+                    .General => {
+                        UI.Card(gap: gap, styles: [.Background(cardBg)]) {
+                            UI.Text(value: "Startup & Updates", styles: [
+                                .FontSize(16.0), .FontWeight(.SemiBold),
+                                .Color(UI.colorRgb8(r: 241, g: 245, b: 249)),
+                            ])
+                            UI.Checkbox(
+                                label: "Launch automatically on desktop login",
+                                checked: state.launchOnStartup,
+                                onToggle: .ToggleLaunchOnStartup,
+                                styles: [.FontSize(bodySize)])
+                            UI.Checkbox(
+                                label: "Check for toolchain updates in background",
+                                checked: state.checkUpdates,
+                                onToggle: .ToggleCheckUpdates,
+                                styles: [.FontSize(bodySize)])
+                            UI.Checkbox(
+                                label: "Share anonymous crash diagnostics",
+                                checked: state.telemetryOptIn,
+                                onToggle: .ToggleTelemetry,
+                                styles: [.FontSize(bodySize)])
+                        }
+                    },
+                    .Appearance => {
+                        UI.Card(gap: gap, styles: [.Background(cardBg)]) {
+                            UI.Text(value: "Color Palette", styles: [
+                                .FontSize(16.0), .FontWeight(.SemiBold),
+                                .Color(UI.colorRgb8(r: 241, g: 245, b: 249)),
+                            ])
+                            UI.HStack(gap: 10.0) {
+                                themeOptionButton(label: "Slate Dark", preset: .SlateDark, state: state)
+                                themeOptionButton(label: "Midnight Indigo", preset: .MidnightIndigo, state: state)
+                                themeOptionButton(label: "Warm Graphite", preset: .WarmGraphite, state: state)
+                            }
+                        }
+                        UI.Card(gap: gap, styles: [.Background(cardBg)]) {
+                            UI.Text(value: "Typography & Density", styles: [
+                                .FontSize(16.0), .FontWeight(.SemiBold),
+                                .Color(UI.colorRgb8(r: 241, g: 245, b: 249)),
+                            ])
+                            UI.HStack(gap: 10.0, styles: [.Align(.Center)]) {
+                                UI.Text(value: "Body font scale: \(state.fontScalePct)%", styles: [
+                                    .FontSize(bodySize),
+                                    .Color(UI.colorRgb8(r: 226, g: 232, b: 240)),
+                                ])
+                                UI.Spacer()
+                                UI.Button(label: "-10%", onClick: .AdjustFontScale(-10), styles: [.Background(accent)])
+                                UI.Button(label: "+10%", onClick: .AdjustFontScale(10), styles: [.Background(accent)])
+                            }
+                            UI.Checkbox(
+                                label: "Compact spacing density",
+                                checked: state.compactSpacing,
+                                onToggle: .ToggleCompact,
+                                styles: [.FontSize(bodySize)])
+                        }
+                    },
+                    .Performance => {
+                        UI.Card(gap: gap, styles: [.Background(cardBg)]) {
+                            UI.Text(value: "Renderer & Atlas Pipeline", styles: [
+                                .FontSize(16.0), .FontWeight(.SemiBold),
+                                .Color(UI.colorRgb8(r: 241, g: 245, b: 249)),
+                            ])
+                            UI.Checkbox(
+                                label: "Use hardware D3D11 GPU rendering (sokol_gfx)",
+                                checked: state.hardwareAccel,
+                                onToggle: .ToggleHardwareAccel,
+                                styles: [.FontSize(bodySize)])
+                            UI.Checkbox(
+                                label: "Synchronize swapchain present with VSync",
+                                checked: state.vsync,
+                                onToggle: .ToggleVsync,
+                                styles: [.FontSize(bodySize)])
+                            UI.Checkbox(
+                                label: "Batch glyph atlas uploads into one dirty-rect UpdateSubresource per frame",
+                                checked: state.dirtyBatchUpload,
+                                onToggle: .ToggleDirtyBatch,
+                                styles: [.FontSize(bodySize)])
+                        }
+                    },
+                    .About => {
+                        UI.Card(gap: 10.0, styles: [.Background(cardBg)]) {
+                            UI.Text(value: "Joyeer Desktop UI Framework", styles: [
+                                .FontSize(18.0), .FontWeight(.Bold),
+                                .Color(UI.colorRgb8(r: 248, g: 250, b: 252)),
+                            ])
+                            UI.Text(value: "Zero GC. Zero ARC. Value semantics + deterministic destruction.", styles: [
+                                .FontSize(bodySize),
+                                .Color(UI.colorRgb8(r: 203, g: 213, b: 225)),
+                            ])
+                            UI.Text(value: "Pure-Joyeer Flexbox, 2D Shelf Glyph Atlas, Retained Arena, and TEA runtime.", styles: [
+                                .FontSize(bodySize),
+                                .Color(UI.colorRgb8(r: 148, g: 163, b: 184)),
+                            ])
+                            UI.Text(value: "Active theme: \(themeName(theme: state.theme)) | Font scale: \(state.fontScalePct)%", styles: [
+                                .FontSize(13.0),
+                                .Color(UI.colorRgb8(r: 125, g: 211, b: 252)),
+                            ])
+                        }
+                    },
+                }
+            }
+
+            UI.Divider()
+            UI.mapAction(
+                element: footerBar(savedCount: state.savedCount, accent: accent),
+                transform: liftFooterAction)
+        }
+    }
+}
+
+func main(args: [String]): Int {
+    if args.count < 0 { return 1 }
+    let res = UI.runApp(
+        options: UI.AppOptions(
+            title: "Joyeer UI M3 — Multi-Tab Settings",
+            width: 980,
+            height: 640),
+        initialState: defaultState(),
+        update: update,
+        view: view)
+    return match res {
+        .Ok(()) => 0,
+        .Err(_) => 1,
+    }
+}

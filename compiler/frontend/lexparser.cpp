@@ -81,6 +81,7 @@ void LexParser::parse(const SourceFile::Ptr& sourceFile) {
     tokenLine = 0;
     tokenColumn = 0;
     nextTokenStartsLine = true;
+    interpolationStack.clear();
 
     if (sourcefile->content.size() > std::numeric_limits<uint32_t>::max()) {
         report(0, 0, Diagnostics::errorSourceTooLarge);
@@ -118,6 +119,12 @@ void LexParser::parse(const SourceFile::Ptr& sourceFile) {
                    sourcefile->content.substr(start, 1).c_str());
             emitInvalid(start);
         }
+    }
+
+    while (!interpolationStack.empty()) {
+        const auto frame = interpolationStack.back();
+        interpolationStack.pop_back();
+        report(frame.openLine, frame.openColumn, Diagnostics::errorUnterminatedStringLiteral);
     }
 
     tokenLine = lineNumber;
@@ -382,23 +389,31 @@ void LexParser::emitIntegerLiteral(size_t start, const std::string& digits, int 
 void LexParser::parseStringLiteral() {
     const size_t start = position;
     advance(); // opening quote
+    parseStringSegment(false, start, tokenLine, tokenColumn);
+}
 
+void LexParser::parseStringSegment(bool continuation, size_t start, size_t openLine, size_t openColumn) {
     std::string decoded;
     bool invalidLiteral = false;
     while (!atEnd()) {
         const char value = peek();
         if (value == '"') {
             advance();
-            if (invalidLiteral) {
+            if (!continuation && invalidLiteral) {
                 emitInvalid(start);
             } else {
-                emit(stringLiteral, start, decoded);
+                // Keep interpolation delimiters balanced even after an invalid escape.
+                emit(continuation ? stringInterpolationEnd : stringLiteral, start, decoded);
             }
             return;
         }
         if (value == '\n' || value == '\r') {
-            report(tokenLine, tokenColumn, Diagnostics::errorUnterminatedStringLiteral);
-            emitInvalid(start);
+            report(openLine, openColumn, Diagnostics::errorUnterminatedStringLiteral);
+            if (continuation) {
+                emit(stringInterpolationEnd, start, decoded);
+            } else {
+                emitInvalid(start);
+            }
             return;
         }
         if (value != '\\') {
@@ -408,12 +423,18 @@ void LexParser::parseStringLiteral() {
 
         advance(); // backslash
         if (atEnd()) {
-            report(tokenLine, tokenColumn, Diagnostics::errorUnterminatedStringLiteral);
+            report(openLine, openColumn, Diagnostics::errorUnterminatedStringLiteral);
             emitInvalid(start);
             return;
         }
 
         const char escaped = advance();
+        if (escaped == '(') {
+            interpolationStack.push_back(InterpolationFrame { openLine, openColumn, 0 });
+            // Always emit the interpolation delimiter so parser structure stays balanced even after an invalid escape.
+            emit(continuation ? stringInterpolationMiddle : stringInterpolationStart, start, decoded);
+            return;
+        }
         switch (escaped) {
             case 'n': decoded.push_back('\n'); break;
             case 't': decoded.push_back('\t'); break;
@@ -428,7 +449,7 @@ void LexParser::parseStringLiteral() {
         }
     }
 
-    report(tokenLine, tokenColumn, Diagnostics::errorUnterminatedStringLiteral);
+    report(openLine, openColumn, Diagnostics::errorUnterminatedStringLiteral);
     emitInvalid(start);
 }
 
@@ -525,8 +546,22 @@ void LexParser::parseOperatorOrPunctuation() {
     switch (value) {
         case '{': emit(leftCurly, start); return;
         case '}': emit(rightCurly, start); return;
-        case '(': emit(leftParen, start); return;
-        case ')': emit(rightParen, start); return;
+        case '(':
+            if (!interpolationStack.empty()) ++interpolationStack.back().parenDepth;
+            emit(leftParen, start);
+            return;
+        case ')':
+            if (!interpolationStack.empty()) {
+                if (interpolationStack.back().parenDepth == 0) {
+                    const auto frame = interpolationStack.back();
+                    interpolationStack.pop_back();
+                    parseStringSegment(true, start, frame.openLine, frame.openColumn);
+                    return;
+                }
+                --interpolationStack.back().parenDepth;
+            }
+            emit(rightParen, start);
+            return;
         case '[': emit(leftSquare, start); return;
         case ']': emit(rightSquare, start); return;
         case ':': emit(colon, start); return;
@@ -702,7 +737,10 @@ void LexParser::parseOperatorOrPunctuation() {
 
 void LexParser::emit(TokenKind kind, size_t start, std::string rawValue) {
     if (rawValue.empty() && position > start &&
-        kind != stringLiteral && kind != byteLiteral) {
+        kind != stringLiteral && kind != byteLiteral &&
+        kind != stringInterpolationStart &&
+        kind != stringInterpolationMiddle &&
+        kind != stringInterpolationEnd) {
         rawValue = sourcefile->content.substr(start, position - start);
     }
 

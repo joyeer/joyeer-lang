@@ -1,0 +1,8 @@
+schema-version = 1
+
+[module]
+name = "ui_m3_settings"
+kind = "bin"
+output = "ui-m3-settings"
+sources = ["src/main.joyeer"]
+dependencies = ["UI"]

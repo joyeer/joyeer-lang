@@ -76,10 +76,10 @@ nil_literal      ::= 'nil'
 char_literal     ::= "'" ( escape | <any unicode except "'" or '\'> ) "'"   // Char (32-bit scalar)
 byte_literal     ::= "b'" ( escape | <any ASCII except "'" or '\'> ) "'"    // UInt8 (single byte)
 
-string_literal   ::= '"' string_item* '"'
-string_item      ::= escape | <any unicode except '"' or '\'>
-escape           ::= '\\' ( 'n' | 't' | 'r' | '"' | '\\' | '0' | 'u{' hex+ '}' )
-// interpolation ::= '\(' expression ')'   // reserved ⏳ — future version (§1.7)
+string_literal       ::= '"' string_item* '"'
+string_interpolation ::= '"' string_item* ( '\(' expression ')' string_item* )+ '"'
+string_item          ::= escape | <any unicode except '"', '\', LF, CR>
+escape               ::= '\\' ( 'n' | 't' | 'r' | '"' | '\\' | '0' | 'u{' hex+ '}' )
 
 array_literal    ::= '[' [ expression , ... ] ']'
 dict_literal     ::= '[' ':' ']'  |  '[' dict_entry , ... ']'
@@ -122,23 +122,40 @@ new keywords. The annotation grammar is specified in
 restricted C annotation subset, and `@platform` are accepted; the proposed
 `@spec`/`@property` shorthand and DSL remain unsupported.
 
-### 1.7 String interpolation ⏳
+### 1.7 String interpolation
 
-String interpolation is reserved for a future version, not part of v0.1.
-
-When added, the syntax will be `"\(expr)"`, where the expression
-inside `\(...)` is any `expression` whose result is one of the built-in
-printable types (the integer and floating types, `Bool`, `Char`, `UInt8`,
-`String`):
-
+A string containing one or more `\(` sequences is a **string interpolation**
+expression (`string_interpolation`, §5.13, [decision 0046](../docs/decisions/0046-string-interpolation.md)),
+not a plain `string_literal`:
 
 ```joyeer
-// future syntax (⏳, not v0.1):
 let n = 42
 print(value: "answer is \(n), squared is \(n * n)")
 ```
 
-A user-extensible `Display` protocol is also reserved for a future version
-(Appendix A).
+**Lexical rules.** On encountering `\(` inside a string literal, the lexer
+pushes an interpolation frame and lexes an ordinary `expression` until the
+matching `)` at parenthesis depth zero, then resumes scanning literal string
+text. Inside `\(...)`, balanced parentheses, horizontal whitespace, line breaks,
+line comments (`// ...`, terminated by a line break, not by `)`), nested block
+comments (`/* ... */`), nested string literals, and nested string interpolations
+are all permitted. Unescaped line breaks (`LF`, `CR`) remain forbidden in
+literal string text segments (`lexer.unterminated-string`), and escape sequences
+scan left to right so `"\\(x)"` is a plain `string_literal` (`\(x)`) while
+`"\\\(x)"` begins an interpolation after a literal `\`. Inside byte literals
+`b'...'` (and future char literals `'...'`), `\(` is not interpolation
+(`lexer.invalid-byte-escape`). Empty interpolation `"\()"` is
+`parser.expected-expression`. Each `\(...)` counts as one level toward the
+syntax nesting limit (Appendix C) and acts as a delimiter permitting trailing
+`@collect` blocks inside control-flow headers (§5.6.2).
+
+Plain string literals without `\(` remain `string_literal` tokens and are
+required wherever a literal token is specified: `match` literal patterns (§7),
+C annotations (§19), `joyeer_intrinsic_literal_address` /
+`joyeer_intrinsic_symbol_address` (§19.4.5), and top-level `let` constant
+initializers (§3.1.1).
+
+A user-extensible `Display` protocol remains deferred to a future version
+(§20.10).
 
 ---

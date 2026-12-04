@@ -382,6 +382,7 @@ void walkExprTree(const syntax::NodePtr& node, Visitor&& visit) {
             for (const auto& arg : call->arguments) {
                 if (arg != nullptr) walkExprTree(arg->value, visit);
             }
+            if (call->trailingBlock != nullptr) walkExprTree(call->trailingBlock, visit);
             break;
         }
         case syntax::Kind::subscriptExpr: {
@@ -393,6 +394,11 @@ void walkExprTree(const syntax::NodePtr& node, Visitor&& visit) {
         case syntax::Kind::arrayExpr:
             for (const auto& el : std::static_pointer_cast<syntax::ArrayExprSyntax>(node)->elements) {
                 walkExprTree(el, visit);
+            }
+            break;
+        case syntax::Kind::stringInterpolationExpr:
+            for (const auto& part : std::static_pointer_cast<syntax::StringInterpolationExprSyntax>(node)->expressions) {
+                walkExprTree(part, visit);
             }
             break;
         case syntax::Kind::dictionaryExpr:
@@ -532,11 +538,13 @@ void TypeCheckingBuilder::checkParameterDefaults(
         const TypedCallableSignature* signature) {
     const auto* symbol = symbolOf(functionSymbol);
     if (symbol == nullptr || signature == nullptr) return;
-    const bool hasAnyDefault = std::any_of(
+    const bool hasAnyDefaultOrCollect = std::any_of(
             function->parameters.begin(),
             function->parameters.end(),
-            [](const auto& parameter) { return parameter != nullptr && parameter->defaultValue != nullptr; });
-    if (!hasAnyDefault) return;
+            [](const auto& parameter) {
+                return parameter != nullptr && (parameter->defaultValue != nullptr || parameter->isCollect);
+            });
+    if (!hasAnyDefaultOrCollect) return;
 
     const bool hasNativeAttr = std::any_of(
             function->attributes.begin(),
@@ -567,10 +575,73 @@ void TypeCheckingBuilder::checkParameterDefaults(
     currentFunction = functionSymbol;
     inDefaultExpression = true;
 
+    size_t writtenCount = 0;
+    for (const auto& parameter : function->parameters) {
+        if (parameter != nullptr && !parameter->isReceiver) ++writtenCount;
+    }
+
     size_t paramIdx = 0;
     for (const auto& parameter : function->parameters) {
         if (parameter == nullptr || parameter->isReceiver) continue;
         const auto currentIdx = paramIdx++;
+        const auto effect = parameter->accessEffect();
+        const auto paramType = currentIdx < signature->parameters.size()
+                ? signature->parameters[currentIdx]
+                : model->typeContext.errorType();
+
+        if (parameter->isCollect) {
+            const auto collectSpan = parameter->collectToken != nullptr
+                    ? parameter->collectToken->span
+                    : parameter->span;
+            if (currentIdx + 1 != writtenCount) {
+                report(TypeCheckingDiagnosticId::invalidCollectParameter,
+                       collectSpan,
+                       "'@collect' is allowed only on the final parameter (spec 3.2.8)",
+                       "move the '@collect' parameter to the end of the parameter list");
+            } else if (isNative) {
+                report(TypeCheckingDiagnosticId::invalidCollectParameter,
+                       collectSpan,
+                       "native C binding '" + symbol->name + "' cannot declare '@collect' parameters (spec 19.2)",
+                       "remove '@collect' or wrap the C binding in an ordinary Joyeer function");
+            } else if (isRootMain) {
+                report(TypeCheckingDiagnosticId::invalidCollectParameter,
+                       collectSpan,
+                       "entry point 'main' cannot declare '@collect' parameters (spec 3.2.6)",
+                       "remove '@collect' from 'main'");
+            } else if (effect == syntax::AccessEffect::inout || effect == syntax::AccessEffect::initializing) {
+                report(TypeCheckingDiagnosticId::invalidCollectParameter,
+                       collectSpan,
+                       "a '@collect' parameter must be 'borrowing' or 'consuming', not '" +
+                               std::string(effect == syntax::AccessEffect::inout ? "inout" : "initializing") + "'",
+                       "declare the '@collect' parameter 'borrowing' (the default) or 'consuming'");
+            } else if (paramType != model->typeContext.errorType()) {
+                const auto* record = model->typeContext.type(paramType);
+                if (!model->typeContext.isArray(record) || record->arguments.size() != 1) {
+                    report(TypeCheckingDiagnosticId::invalidCollectParameter,
+                           collectSpan,
+                           "a '@collect' parameter must have array type '[T]', found '" +
+                                   model->typeContext.displayName(paramType) + "'",
+                           "change the parameter type to '[T]' or remove '@collect'");
+                } else {
+                    const auto elemType = record->arguments[0];
+                    if (model->isLinear(elemType)) {
+                        report(TypeCheckingDiagnosticId::invalidCollectParameter,
+                               collectSpan,
+                               "a '@collect' parameter cannot collect linear element type '" +
+                                       model->typeContext.displayName(elemType) + "' (spec 3.2.8)",
+                               "pass linear values explicitly in an array argument instead");
+                    } else if (elemType == model->typeContext.voidType() ||
+                               elemType == model->typeContext.neverType()) {
+                        report(TypeCheckingDiagnosticId::invalidCollectParameter,
+                               collectSpan,
+                               "a '@collect' parameter cannot collect element type '" +
+                                       model->typeContext.displayName(elemType) + "' (spec 3.2.8)",
+                               "use a non-Void element type or pass '[Void]' explicitly by label");
+                    }
+                }
+            }
+        }
+
         if (parameter->defaultValue == nullptr) continue;
 
         if (isNative) {
@@ -585,10 +656,6 @@ void TypeCheckingBuilder::checkParameterDefaults(
                    "remove the default value from 'main'");
         }
 
-        const auto effect = parameter->accessEffect();
-        const auto paramType = currentIdx < signature->parameters.size()
-                ? signature->parameters[currentIdx]
-                : model->typeContext.errorType();
         if (effect == syntax::AccessEffect::inout || effect == syntax::AccessEffect::initializing) {
             report(TypeCheckingDiagnosticId::invalidDefaultParameter,
                    parameter->defaultValue->span,
@@ -668,6 +735,9 @@ void TypeCheckingBuilder::checkDefaultParameterCycles(const syntax::SourceFileSy
                 if (const auto paramIdx = parameterIndexForArgument(*callee, *call->arguments[argIdx], argIdx)) {
                     if (*paramIdx < supplied.size()) supplied[*paramIdx] = true;
                 }
+            }
+            if (call->trailingBlock != nullptr && !params.empty() && params.back().isCollect) {
+                supplied.back() = true;
             }
             for (size_t paramIdx = 0; paramIdx < params.size(); ++paramIdx) {
                 if (!params[paramIdx].required && !supplied[paramIdx]) {
@@ -863,11 +933,19 @@ TypeId TypeCheckingBuilder::checkNode(const syntax::NodePtr& node,
     return model->typeContext.errorType();
 }
 
+void TypeCheckingBuilder::suppressDeferredReferences(const syntax::NodePtr& node) {
+    if (node == nullptr) return;
+    walkExprTree(node, [&](const syntax::NodePtr& child) {
+        if (child != nullptr) markDeferredReferenceHandled(child);
+    });
+}
+
 bool TypeCheckingBuilder::isExpressionKind(syntax::Kind kind) const {
     switch (kind) {
         case syntax::Kind::errorExpr:
         case syntax::Kind::nameExpr:
         case syntax::Kind::literalExpr:
+        case syntax::Kind::stringInterpolationExpr:
         case syntax::Kind::unitExpr:
         case syntax::Kind::parenthesizedExpr:
         case syntax::Kind::prefixExpr:

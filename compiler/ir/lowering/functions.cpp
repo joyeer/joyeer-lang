@@ -310,6 +310,7 @@ void Builder::collectFunction(const syntax::FunctionDeclSyntax::Ptr& declaration
     // The closed role wrappers (0026 A4, extended to the dictionary by role in 0027); `dict_set` is an owned
     // argument context below, and an addressor is always inlined by the backend.
     function.alwaysInline = function.literalFactory || role == semantic::LibraryRole::arrayCopy ||
+            role == semantic::LibraryRole::arraySpliceMove || role == semantic::LibraryRole::arraySpliceCopy ||
             role == semantic::LibraryRole::dictCopy || role == semantic::LibraryRole::dictGet ||
             role == semantic::LibraryRole::stringUtf8 || model->stringRoleFunction(role) == *symbol;
     const auto* owner = semanticSymbol->containingSymbol.has_value()

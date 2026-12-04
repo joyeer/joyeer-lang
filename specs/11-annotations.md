@@ -17,6 +17,8 @@ attribute_arg   ::= [ identifier ':' ] expression
 ```
 
 This is the parenthesized production of [Appendix C](appendix-c-grammar.md).
+Parameter-level `@collect` (§3.2.8) is a separate unparenthesized parameter
+annotation, not a declaration `attribute`.
 Each annotation fixes its own argument shape and rejects any other:
 `@c_extern`, `@c_export` and `@c_data`
 each take one `symbol:` string literal, `@c_extern` may add `pointer:` arguments
@@ -121,8 +123,9 @@ module. For every module, independent of the target:
 
 - Platform sets must not overlap. An unannotated function of the same name
   selects every platform, so it overlaps every `@platform` variant.
-- Variants must have the same signature: visibility, argument labels, access
-  effects, parameter types, and result type. Types are compared by canonical
+- Variants must have the same signature: visibility, argument labels, `@collect`
+  annotations (§3.2.8), access effects, parameter types, and result type. Types
+  are compared by canonical
   spelling, before resolution: an omitted result, `()` and `Void` are one
   type, as are `[T]` and `Array<T>`, `T?` and `Optional<T>`, and `[K: V]` and
   `Dict<K, V>`; an omitted access effect is `borrowing`. A module-qualified

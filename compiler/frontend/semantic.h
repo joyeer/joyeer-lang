@@ -79,6 +79,10 @@ enum class LibraryRole {
     containerEnd,
     // The method a literal calls on an inert zero value to build the array (decision 0026).
     arrayLiteral,
+    // Optional collection-block helpers on Array<T> (decision 0042).
+    arrayAppend,
+    arraySpliceMove,
+    arraySpliceCopy,
     // The library dictionary (decision 0027): the struct, the methods the compiler calls, the public `get`, and
     // the private entry struct whose layout a literal packs.
     dictType,
@@ -97,6 +101,11 @@ enum class LibraryRole {
     stringEqual,
     stringOrder,
     stringUtf8,
+    stringFormatInt,
+    stringFormatUint,
+    stringFormatFloat,
+    stringFormatDouble,
+    stringFormatBool,
     // The prelude protocol `Equatable` that `==` and `!=` bind to, and the collections prelude's generic function that
     // is the witness of `[X]` (decision 0031, spec 20.13).
     equatable,
@@ -123,6 +132,7 @@ struct CallableParameter {
     std::optional<NodeId> typeSyntax;
     std::optional<SymbolId> type;
     syntax::AccessEffect access = syntax::AccessEffect::borrowing;
+    bool isCollect = false;
 };
 
 // The implicit `self` of a method. It is deliberately not part of

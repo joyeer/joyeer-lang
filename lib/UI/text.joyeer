@@ -41,32 +41,9 @@ public struct ShapedLine {
     public let glyphs: [ShapedGlyph]
 }
 
-func formatIntKey(value: Int): String {
-    if value == 0 { return "0" }
-    var v = value
-    var out = ""
-    if v < 0 {
-        out = "-"
-        v = 0 - v
-    }
-    let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
-    var rev: [String] = []
-    while v > 0 {
-        let d = v % 10
-        &rev.append(element: digits[d])
-        v = v / 10
-    }
-    var i = rev.count - 1
-    while i >= 0 {
-        out = out + rev[i]
-        i -= 1
-    }
-    return out
-}
-
 func makeLineCacheKey(fontId: Int32, fontSizePx: Float, dpiScale: Float, text: String): String {
     let q = quantizeQuarterPx(fontSizePx: fontSizePx, dpiScale: dpiScale)
-    return formatIntKey(value: fontId as Int) + ":" + formatIntKey(value: q as Int) + ":" + text
+    return "\(fontId):\(q):\(text)"
 }
 
 func roundToPhysical(logical: Float, dpiScale: Float): Float {

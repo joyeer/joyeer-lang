@@ -24,7 +24,9 @@ bool Builder::patternBindsMovablePayload(
     return false;
 }
 
-std::optional<ir::Value> Builder::lowerMatch(const syntax::MatchExprSyntax::Ptr& expression) {
+std::optional<ir::Value> Builder::lowerMatch(
+        const syntax::MatchExprSyntax::Ptr& expression,
+        const CollectLowerTarget* collectTarget) {
     bool movesNoncopyable = false;
     for (const auto& arm : expression->arms) {
         movesNoncopyable = movesNoncopyable || patternBindsMovablePayload(arm->pattern, false);
@@ -95,8 +97,9 @@ std::optional<ir::Value> Builder::lowerMatch(const syntax::MatchExprSyntax::Ptr&
     const auto resultType = typeOf(expression);
     if (!scrutinee.has_value() || !resultType.has_value()) return std::nullopt;
 
-    // A discarded value needs no result: each branch's value is discarded in its own block.
-    const auto producesResult = *resultType != model->types().voidType() &&
+    // A discarded value (or a `@collect` match statement) needs no result slot.
+    const auto producesResult = collectTarget == nullptr &&
+            *resultType != model->types().voidType() &&
             *resultType != model->types().neverType() &&
             !model->isValueDiscarded(expression);
     const auto resultAddress = producesResult
@@ -143,6 +146,25 @@ std::optional<ir::Value> Builder::lowerMatch(const syntax::MatchExprSyntax::Ptr&
                 debugScopeForNode(arm, currentFunctionId));
         pushScope();
         bindPattern(arm->pattern, *scrutinee, scrutineeAddress, moveCopyable);
+        if (collectTarget != nullptr) {
+            if (arm->body != nullptr) {
+                if (arm->body->kind == syntax::Kind::blockExpr) {
+                    lowerCollectBlockItems(
+                            std::static_pointer_cast<syntax::BlockExprSyntax>(arm->body),
+                            *collectTarget);
+                } else {
+                    lowerCollectItem(arm->body, *collectTarget);
+                }
+            }
+            if (currentBlockTerminated()) {
+                discardScopeAfterTerminator();
+                continue;
+            }
+            cleanupAndPopScope(arm->span);
+            emitBranch(mergeBlock, arm->span);
+            hasMergePredecessor = true;
+            continue;
+        }
         const auto value = lowerExpression(arm->body);
         if (currentBlockTerminated()) {
             discardScopeAfterTerminator();

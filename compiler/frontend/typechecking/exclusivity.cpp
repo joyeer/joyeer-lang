@@ -90,21 +90,29 @@ std::optional<TypeCheckingBuilder::AccessPath> TypeCheckingBuilder::storagePath(
     if (expression->kind == syntax::Kind::nameExpr) {
         const auto symbol = model->referencedSymbol(expression);
         if (!symbol.has_value()) return std::nullopt;
+        const auto* sym = model->semanticModelValue->symbol(*symbol);
+        if (sym == nullptr ||
+            (sym->kind != semantic::SymbolKind::binding &&
+             sym->kind != semantic::SymbolKind::patternBinding &&
+             sym->kind != semantic::SymbolKind::parameter)) {
+            return std::nullopt;
+        }
         return AccessPath { *symbol, {} };
     }
     if (expression->kind == syntax::Kind::memberExpr) {
         const auto member = std::static_pointer_cast<syntax::MemberExprSyntax>(expression);
-        if (referencedEnumCase(member) != nullptr) return std::nullopt;
-        auto path = storagePath(member->base);
-        if (!path.has_value()) return std::nullopt;
+        if (referencedEnumCase(expression) != nullptr) return std::nullopt;
         const auto symbol = model->referencedSymbol(member);
         const auto* semanticMember = symbol.has_value()
                 ? model->semanticModelValue->symbol(*symbol)
                 : nullptr;
-        if (semanticMember != nullptr &&
-            semanticMember->kind == semantic::SymbolKind::structureField) {
-            path->projections.push_back(*symbol);
+        if (semanticMember == nullptr ||
+            semanticMember->kind != semantic::SymbolKind::structureField) {
+            return std::nullopt;
         }
+        auto path = storagePath(member->base);
+        if (!path.has_value()) return std::nullopt;
+        path->projections.push_back(*symbol);
         return path;
     }
     if (expression->kind == syntax::Kind::subscriptExpr) {
@@ -279,12 +287,22 @@ void TypeCheckingBuilder::collectEvaluationAccesses(
                 }
                 collectCallArgumentAccess(*argument, effect, accesses, false);
             }
+            if (call->trailingBlock != nullptr) {
+                collectEvaluationAccesses(call->trailingBlock, accesses);
+            }
             break;
         }
         case syntax::Kind::arrayExpr: {
             const auto array = std::static_pointer_cast<syntax::ArrayExprSyntax>(expression);
             for (const auto& element : array->elements) {
                 collectEvaluationAccesses(element, accesses);
+            }
+            break;
+        }
+        case syntax::Kind::stringInterpolationExpr: {
+            const auto interp = std::static_pointer_cast<syntax::StringInterpolationExprSyntax>(expression);
+            for (const auto& part : interp->expressions) {
+                collectEvaluationAccesses(part, accesses);
             }
             break;
         }

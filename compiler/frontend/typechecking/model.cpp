@@ -475,6 +475,21 @@ std::optional<semantic::SymbolId> TypeCheckedModel::callTarget(
     return semanticModelValue->callTarget(node);
 }
 
+const CollectBlockInfo* TypeCheckedModel::collectBlockInfo(const syntax::NodePtr& call) const {
+    const auto id = semanticModelValue->nodeId(call);
+    if (!id.has_value()) return nullptr;
+    const auto found = collectBlocks.find(*id);
+    return found == collectBlocks.end() ? nullptr : &found->second;
+}
+
+std::optional<CollectItemKind> TypeCheckedModel::collectItemKind(const syntax::NodePtr& expr) const {
+    const auto id = semanticModelValue->nodeId(expr);
+    if (!id.has_value()) return std::nullopt;
+    const auto found = collectItems.find(*id);
+    if (found == collectItems.end()) return std::nullopt;
+    return found->second;
+}
+
 const std::vector<semantic::SymbolId>* TypeCheckedModel::genericParameters(semantic::SymbolId function) const {
     const auto found = genericParameterLists.find(function);
     return found == genericParameterLists.end() ? nullptr : &found->second;

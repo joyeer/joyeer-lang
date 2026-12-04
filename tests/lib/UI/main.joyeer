@@ -675,6 +675,51 @@ func testAsyncCommandTasks(): Result<Void, String> {
     }
 }
 
+enum SubAction {
+    Ping,
+}
+
+func liftSubAction(action: SubAction): M2TestAction {
+    return match action {
+        .Ping => .ItemClick(99),
+    }
+}
+
+func testM3CollectAndMapAction(): Result<Void, String> {
+    let sub: UI.Element<SubAction> = UI.Card(gap: 6.0) {
+        UI.Text(value: "Count: \(3 * 4)")
+        UI.Button(label: "Ping", onClick: .Ping)
+    }
+    let root: UI.Element<M2TestAction> = UI.VStack(gap: 8.0, styles: [.Width(.Px(320.0)), .Height(.Px(200.0))]) {
+        UI.HStack(gap: 6.0) {
+            UI.Badge(label: "M3 \(2026)")
+            UI.Spacer()
+            UI.Button(label: "Top", onClick: .UnderClick)
+        }
+        UI.Divider()
+        for idx in 0..<2 {
+            UI.Text(value: "Row \(idx)")
+        }
+        UI.mapAction(element: sub, transform: liftSubAction)
+    }
+
+    var tree = UI.newRetainedTree()
+    var actions: [M2TestAction] = []
+    UI.reconcile(tree: &tree, root: root, actions: &actions)
+    UI.layoutRetainedTreeHeadless(tree: &tree, availableWidth: 320.0, availableHeight: 200.0)
+
+    if actions.count != 2 {
+        return .Err("expected 2 actions from M3 collect + mapAction tree, got \(actions.count)")
+    }
+    if actions[0] != .UnderClick || actions[1] != .ItemClick(99) {
+        return .Err("mapped action mismatch in M3 collect tree")
+    }
+    if tree.nodeCount() < 10 {
+        return .Err("unexpected retained node count \(tree.nodeCount())")
+    }
+    return .Ok(())
+}
+
 func runAll(): Result<Void, String> {
     testWireLayouts()?
     testWindowAndGpuSubmit()?
@@ -683,6 +728,7 @@ func runAll(): Result<Void, String> {
     testStylesAndTransitions()?
     testReconcileMemoAndHitTest()?
     testAsyncCommandTasks()?
+    testM3CollectAndMapAction()?
     return .Ok(())
 }
 
@@ -690,11 +736,11 @@ func main(args: [String]): Int {
     if args.count < 0 { return 1 }
     return match runAll() {
         .Ok(()) => {
-            print(value: "UI M2 tests passed")
+            print(value: "UI M3 tests passed")
             0
         },
         .Err(message) => {
-            print(value: "FAIL: " + message)
+            print(value: "FAIL: \(message)")
             1
         },
     }

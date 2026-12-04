@@ -257,9 +257,9 @@ through the value supplies every argument.
   (`type-checking.labeled-function-value-call`), and so is a wrong number of
   arguments.
 - Each argument is checked against its parameter's type and effect exactly as
-  for a call by name (§4.2): `inout` and `initializing` arguments are written
-  `&x`, `consuming` arguments `consume x`, with `consume` also before a literal or
-  temporary, as for every consuming argument (§4.3).
+  for a call by name (§4.2, §4.3): `inout` and `initializing` arguments are
+  written `&x`; `consuming` arguments require `consume x` for place expressions
+  and omit `consume` for rvalue temporaries.
 - **Evaluation order.** The callee expression is evaluated first, to a copy;
   no access to its storage is held while the arguments are evaluated or during
   the call. The arguments are then evaluated left to right and committed as for
@@ -270,6 +270,74 @@ through the value supplies every argument.
   `match`. `maybe?(x)` propagates `nil` out of the enclosing function and then
   calls (§5.4.1); it is not "call if present".
 - Calling a value that is not a function is `type-checking.not-callable`.
+
+#### 5.6.2 Trailing collection block calls
+
+A call whose callee is a function or method with a `@collect` final parameter
+(§3.2.8, [decision 0042](../docs/decisions/0042-trailing-collection-blocks.md))
+may supply that parameter as a `trailing_block` `{ statement* }` immediately on
+the same physical line after `(...)`, or directly after the callee `identifier`
+or `postfix_expr '.' identifier` when every preceding parameter has a default
+value (or none exist). Trailing blocks are disallowed at the top level of
+`if`/`while` conditions, `for` sources (including range bounds), and `match`
+scrutinees unless enclosed in parentheses or another delimiter.
+
+Passing a trailing block to any other callee (including function values, enum
+cases, and protocol-constrained method calls) is
+`type-checking.unexpected-trailing-block`. Supplying both the labeled final
+argument and a trailing block is `type-checking.duplicate-collect-argument`. A
+trailing block supplies no `consume` marker even when the parameter is
+`consuming`.
+
+**Generic inference (§20.4.1).** A trailing `@collect` block carries no type of
+its own (`ArgumentInformation::none`, strength `0` in `==`/`!=` §20.13.2):
+callee type parameters appearing in `[T]` must be determined by other arguments
+or the enclosing expected return type before checking the block. If the
+substituted element type `T` is concrete `Void`, the call is rejected
+(`type-checking.invalid-collect-parameter`).
+
+**Evaluation and exclusivity.** Receiver, earlier arguments, omitted defaults
+(§3.2.5), and the trailing block evaluate left to right in declaration order. If
+an earlier argument or default diverges or exits, the block does not execute.
+Inside the block, exclusivity (§4.4) and `consume` commit (§4.7.1) apply exactly
+as for an explicit final argument expression.
+
+**Block semantics.** The compiler initializes an empty local
+`var $items: [T] = []` in the caller's frame and checks statements in the block
+recursively:
+
+- `let` / `var` bindings execute normally and contribute no elements (their
+  initializers are ordinary value expressions).
+- Bare `if` / `else if` / `else` statements check each branch recursively as a
+  `@collect` block (`else` is optional; branches need not share a type).
+- Bare `match` statements check exhaustiveness and patterns as in §5.9 and check
+  each arm body (block or single expression) recursively as a `@collect`
+  construct.
+- `for`, `while`, and nested `{ ... }` blocks check their bodies recursively as
+  `@collect` blocks.
+- An `if` or `match` nested inside another expression (e.g. `let x = if ...`,
+  `(if ...)`, call arguments) keeps ordinary value-expression semantics.
+- Any other expression statement `e` is checked once with expected type: none
+  for assignments; `[T]` for array literals when `T` is not `[U]`, and for
+  generic calls (through `(...)`, `consume`, `?`) whose declared return type
+  fails structural matching against `T` but matches `[T]`; and `T` otherwise.
+  Its type `U` is classified in order:
+  1. `Never`: diverges (subsequent statements unreachable).
+  2. Assignable to `T` (including implicit `Optional` wrapping, §2.4): appends
+     one element to `$items`.
+  3. `[T]`: splices every element into `$items` in order.
+  4. `Void`: executes for side effects; contributes no elements.
+  5. Otherwise: `type-checking.invalid-collect-element`.
+- **Ownership of appended `T` and spliced `[T]`:** an owned temporary or
+  explicit `consume place` moves/drains into `$items` (valid for copyable and
+  noncopyable `T`); an unmarked place copies into `$items` if `T` is copyable
+  and is `type-checking.copy-of-noncopyable` otherwise.
+- **Exits:** `return`, `?`, `break`, and `continue` target the enclosing
+  function or nearest enclosing loop (§6.4, §6.5), deterministically destroying
+  `$items` and earlier pending temporary arguments in reverse order.
+
+When the block completes normally, `$items` is passed as the final argument
+(borrowed if `borrowing`, then destroyed after the call; moved if `consuming`).
 
 ### 5.7 Struct construction
 
@@ -400,5 +468,43 @@ let c = peek(p: p) ?? return .Err(.UnexpectedEof)            // fallback returns
   `consume b` (which conditionally consumes `b` on the fallback path). Any
   owned `.Err(e)` payload is deterministically destroyed before leaving the
   expression.
+
+### 5.13 String interpolation
+
+A `string_interpolation` expression (§1.7, [decision 0046](../docs/decisions/0046-string-interpolation.md))
+always has static type `String` and produces an independent owned `String` value.
+
+- **Typing.** Each interpolated expression `e_i` is checked with no expected
+  type (numeric literals default to `Int` or `Double` per §2.8; `nil`, bare
+  `.Case`, `[]`, or `[:]` report `type-checking.missing-contextual-type`).
+  Admitted operand types are:
+  - `String`: appended verbatim.
+  - Signed integers (`Int`, `Int8`, `Int16`, `Int32`, `Int64`): base-10 decimal
+    with a leading `-` when negative (identical to `print`).
+  - Unsigned integers (`UInt`, `UInt8`, `UInt16`, `UInt32`, `UInt64`): base-10
+    decimal (identical to `print`; in particular `UInt8` formats as `0`..`255`,
+    not as a character — use `byteToString(value:)` for a single byte).
+  - `Float`: `%.9g` formatting (9 significant digits; identical to `print`).
+  - `Double`: `%.17g` formatting (17 significant digits; identical to `print`).
+  - `Bool`: `"true"` or `"false"` (identical to `print`).
+  - `Char` (UTF-8 encoded scalar, when implemented).
+  - `Never`: diverging expression; the enclosing interpolation keeps static type
+    `String` while control-flow analysis treats it as diverging, so subsequent
+    segments and expressions are unreachable.
+  Any other type is rejected with `type-checking.invalid-interpolation-operand`.
+- **Evaluation order, borrowing, and exclusivity.** Literal segments and
+  interpolated expressions evaluate strictly left to right. Each `e_i` is
+  evaluated in a borrowing context (`"\(consume s)"` is
+  `type-checking.invalid-consume-argument`, while consuming method calls and
+  consuming call arguments inside `e_i` remain valid). Each `e_i` completes
+  before the next begins, so later segments may borrow or mutate storage
+  accessed earlier (`"\(bump(n: &x)) \(x)"`, `"\(s) \(mutate(s: &s))"`). Earlier
+  string content is materialized before any subsequent expression runs.
+  Single-piece `"\(s)"` produces an independent owned `String`. Early exits
+  (`return`, `?`) deterministically destroy any already-built prefix `String`
+  and temporaries in reverse order (§4.7).
+- **Restrictions.** A `string_interpolation` is not a compile-time constant
+  expression (§3.1.1) and is rejected in runtime core units
+  (`--runtime-core-module`, §19.4.7, `type-checking.managed-type-in-core-unit`).
 
 ---

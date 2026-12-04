@@ -351,13 +351,20 @@ implementation, and area reviewer sign-off.
 - [ ] **Language — Non-escaping closures.** Track completion via
   [plan 0014](0014-systems-language-readiness.md) Phase 3 (stack-allocated,
   zero-ARC borrowed captures).
-- [ ] **Language — Trailing block syntax and minimal `@collect` blocks.** Write
+- [x] **Language — Trailing block syntax and minimal `@collect` blocks.** Write
   a decision record specifying `f(...) { ... }` trailing blocks and a single,
   transparent collection-block desugaring (collecting element expressions across
   straight-line statements, `if`/`else`, `match`, and `for` into `[T]`, without
   general `@resultBuilder` overloading); get `language-designer` review, amend
   the spec, implement with failing-first tests, and get `type-system-reviewer`
   and `ir-backend-reviewer` reviews.
+  Evidence: [decision 0042](../decisions/0042-trailing-collection-blocks.md)
+  accepted; specs §3.2.8, §5.6.2, §11, §20.2–20.4.1, Appendix A/C amended;
+  verified by `CompilerParserTests` (81/81), `CompilerNameResolutionTests` (69/69),
+  `CompilerTypeCheckingTests` (313/313), `CompilerSemanticAnalysisTests` (171/171),
+  `IRModelTests` (72/72), `IRLoweringTests` (125/125), `RuntimeCoreObjectSymbols`,
+  and `E2ECollectBlocksO0..O3` on Windows ARM64 Debug; reviewed by
+  `language-designer`, `type-system-reviewer`, and `ir-backend-reviewer`.
 - [ ] **Language — Value-capturing escaping closures for parameterized events.**
   Track completion via [plan 0014](0014-systems-language-readiness.md) Phase 3
   ("escaping closures that take ownership of their captures"), ensuring
@@ -365,13 +372,28 @@ implementation, and area reviewer sign-off.
   zero-allocation static function pointer and capturing closures such as
   `{ text in .EditTitle(id: item.id, text: text) }` own captured values without
   ARC. Do not add a separate enum-case-constructor-as-function-value rule.
-- [ ] **Language — String interpolation, generic methods, and rvalue `consume`
-  elision.** Track completion via
-  [plan 0014](0014-systems-language-readiness.md) Phase 3 (`"\(state.count)"`,
-  `.mapAction(...)`, and ergonomic helper chaining).
-- [ ] **UI ergonomics migration & M3 demos.** Upgrade container components to
+- [x] **Language — String interpolation and rvalue `consume` elision** (generic
+  methods remain tracked via [plan 0014](0014-systems-language-readiness.md)
+  Phase 3; `UI.mapAction` provides top-level action lifting until generic methods
+  land).
+  Evidence: [decision 0046](../decisions/0046-string-interpolation.md)
+  (`"\(expr)"`, §1.7 & §5.13, `E2EStringInterpolationO0..O3`,
+  `RuntimeCoreObjectSymbols`) and
+  [decision 0047](../decisions/0047-rvalue-consume-elision.md) (rvalue `consume`
+  elision, §4.3, `RvalueConsumeElisionForArgumentsAndReceivers`) accepted and
+  reviewed by `language-designer`, `type-system-reviewer`, and
+  `ir-backend-reviewer`.
+- [x] **UI ergonomics migration & M3 demos.** Upgrade container components to
   trailing `@collect` blocks and build Todo and multi-tab Settings apps to audit
   AI authoring reliability and human review clarity.
+  Evidence: `lib/UI/element.joyeer` (`@collect` on `View`, `VStack`, `HStack`,
+  `ScrollView`, plus `Card`, `Spacer`, `Divider`, `Badge`, `mapAction`),
+  `lib/UI/{text,retained,app}.joyeer` simplified with string interpolation and
+  rvalue `consume` elision; `UI.NativeOracle`, `UI.TestsDebug`,
+  `UI.TestsOptimized`, and `UI.Fern` pass (4/4); `example/ui-m3-todo/` and
+  `example/ui-m3-settings/` built in Release via `fern build` and smoke-tested on
+  Windows ARM64 (`HWND` created, `0.00 ms` idle CPU, ~87 MB WS / ~101 MB Private,
+  clean `WM_CLOSE` exit `0` with zero runtime leaks).
 
 ### Phase 4 (M4): Desktop production capabilities and cross-platform delivery
 
@@ -435,6 +457,25 @@ None currently open. Settled choices:
 
 ## Progress log
 
+- 2026-12-04: Completed Phase 3 (M3) declarative UI ergonomics, core language
+  prerequisites, and M3 demos on Windows ARM64 (with Plan 0014 Phase 3's
+  closures and generic methods remaining tracked in Plan 0014):
+  - Implemented and reviewed [decision 0042](../decisions/0042-trailing-collection-blocks.md)
+    Part B (`@collect` trailing collection blocks across parser, name resolution,
+    type checking, semantic analysis, IR lowering, and runtime `arrayDrainAppend` /
+    `arrayCopyAppend`), [decision 0046](../decisions/0046-string-interpolation.md)
+    (`"\(expr)"` string interpolation across lexer, parser, frontend, IR lowering,
+    and runtime formatters), and [decision 0047](../decisions/0047-rvalue-consume-elision.md)
+    (rvalue `consume` elision for consuming arguments and receivers).
+  - Upgraded `lib/UI/element.joyeer` (`@collect` on `View`, `VStack`, `HStack`,
+    `ScrollView`, plus `Card`, `Spacer`, `Divider`, `Badge`, `mapAction`) and
+    simplified `lib/UI/{text,retained,app}.joyeer` with string interpolation and
+    rvalue `consume` elision.
+  - Built and verified `example/ui-m3-todo/` and `example/ui-m3-settings/` on
+    Windows ARM64 (`0.00 ms` idle CPU, ~87 MB WS / ~101 MB Private, clean exit `0`,
+    zero leaks), alongside `UI.*` (4/4), `E2ECollectBlocksO0..O3`,
+    `E2EStringInterpolationO0..O3`, `RuntimeCoreObjectSymbols`, and all compiler
+    unit test suites.
 - 2026-12-04: Completed Phase 2 (M2) declarative UI core, Retained Arena, TEA
   runtime, and interactive demos on Windows ARM64 (with Plan 0014 Phase 2's
   `Hashable` + hashed `Dict` + views remaining tracked in Plan 0014):

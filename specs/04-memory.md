@@ -188,7 +188,7 @@ materializing an owned value from borrowed storage follows the copy rules in
 |--------|---------|-------------------|----------------|
 | `borrowing` (default) | Read-only projection. Multiple `borrowing` projections of the same value may coexist. | Pass without marker (may write `borrowing x` for emphasis). | Use as immutable value. |
 | `inout` | **Exclusive** mutable projection. While held, the original storage is inaccessible to anyone else. | Mark with `&x` at call site. | Use and mutate like a local `var`. |
-| `consuming` | **Consume** the argument. Caller's binding becomes uninitialized after the call. | Mark with `consume x` at call site; caller must own the value. | Owned outright — a `var`-like, mutable binding (§4.1.2); may be **mutated in place**, moved into the return value, passed to another `consuming` parameter, or destroyed. |
+| `consuming` | **Consume** the argument. Moving out of a named place leaves it uninitialized after the call. | Write `consume x` for a place expression; omit `consume` for an rvalue temporary (§4.3). Caller must own the value. | Owned outright — a `var`-like, mutable binding (§4.1.2); may be **mutated in place**, moved into the return value, passed to another `consuming` parameter, or destroyed. |
 | `initializing` | Write-only into uninitialized storage. | Mark with `&x` at call site, where `x` is uninitialized or has been consumed. | Must initialize before the body ends. |
 
 #### 4.2.1 `borrowing` (default)
@@ -254,26 +254,53 @@ destruct-then-construct round-trip for large objects.
 
 ### 4.3 Call-site markers `&` and `consume`
 
-The call-site marker for `inout` / `initializing` is `&x`;
-for `consuming` it is `consume x`, except the closed library-owned element context below.
+The call-site marker for `inout` and `initializing` arguments (and `mutating`
+method receivers) is `&`; the marker for `consuming` arguments (and `consuming`
+method receivers) is `consume` ([decision 0047](../docs/decisions/0047-rvalue-consume-elision.md)).
 
 ```joyeer
-swap(a: &a, b: &b)        // both args are inout
-produceLargeBuffer(out: &buf)  // 'initializing' is also marked &
-store(s: consume s)       // 'consuming' is marked with consume
-plain(x: x, y: y)         // no marker → both are borrowing (read-only)
+swap(a: &a, b: &b)                // both args are inout
+produceLargeBuffer(out: &buf)     // 'initializing' is also marked &
+store(s: consume s)               // 'consuming' place argument: 'consume' required
+store(s: "hello")                 // 'consuming' rvalue temporary: omit 'consume'
+plain(x: x, y: y)                 // no marker → both are borrowing (read-only)
 ```
 
-The `&` marker is **mandatory** on `inout` and `initializing` arguments,
-and `consume` is **mandatory** on ordinary `consuming` arguments. Omitting either is
-an access-marker error — this guarantees that mutation
-and ownership transfer are always visible at the call site by simple
-scanning (§0.1 principle 2).
+- **`&` is mandatory** on every `inout` and `initializing` argument and every
+  `mutating` method receiver.
+- **`consume` is mandatory on every place expression** passed to a `consuming`
+  parameter or used as the receiver of a `consuming` method, except in the
+  closed library owned-argument context below. A **place expression** (looking
+  through parentheses) is a variable, parameter, pattern binding, or top-level
+  `let` constant (`x`, `Mod.CONST`), a stored struct field (`e.field`), or a
+  subscript (`e[i]`). Every destructive move out of named storage is therefore
+  visible at the call site by simple scanning (§0.1 principle 2).
+- **Rvalue temporaries omit `consume`.** Any non-place expression — literals,
+  `()`, string interpolations, enum case constructors (`Color.Red`, `.Ok(x)`),
+  struct constructors (`Point(x: 1, y: 2)`), function values (`square`,
+  `Mod.square`), function or method calls (including parenthesized consuming or
+  mutating calls such as `(consume b.step())` and `(&a.removeLast())`),
+  operators (`+`, `as`, `as?`, `&as`, `??`), optional chaining (`?.`), postfix
+  `?` and `!`, array/dictionary literals, `if`/`match` expressions, and `Never`
+  expressions — produces a fresh owned temporary with no named storage to
+  invalidate. Passing an rvalue temporary to a `consuming` parameter or as the
+  receiver of a `consuming` method requires no `consume` marker (except for
+  stored-receiver library methods such as `JoinHandle.join()`,
+  `ChannelSender.close()`, `ChannelReceiver.close()`, and
+  `Array.consumeEmpty()`, which reject temporary receivers altogether). Writing
+  `consume` on an rvalue temporary remains accepted for compatibility except
+  where explicitly forbidden (such as default parameter expressions, §3.2.5),
+  but omitting it is the canonical style.
+- **Projections of temporaries.** A field access (`makeStruct().field`) or
+  subscript (`makeArray()[0]`) is a place/projection expression even when its
+  base is a temporary, and cannot be consumed in place; bind the temporary or
+  copy the projected value into a local first.
 
 A consuming parameter of an `array_type` method declared with exactly the role's owned type
-parameter is an **owned argument context** (§20.12.5). This preserves `append(element:)`:
-an unmarked argument supplies an owned temporary or a copy of a copyable place, without
-uninitializing that place. `consume` explicitly moves it; `&` is invalid. The exception is
+parameter is an **owned argument context** (§20.12.5). Unlike an ordinary `consuming`
+parameter, an owned argument context accepts an **unmarked copyable place** (copying it
+without uninitializing it), in addition to unmarked rvalue temporaries and explicitly
+`consume`d owning places (`append(element:)`). `&` is invalid. The exception is
 classified before generic substitution, applies to neither receivers nor other parameters,
 and does not relax exclusivity or the must-transfer rule inside the library body.
 

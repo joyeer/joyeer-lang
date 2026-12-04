@@ -2630,4 +2630,60 @@ TEST_F(SemanticAnalysisTest, NilCoalescingConditionalConsumeAndNeverDefaultContr
             << joyeer::analysis::dump(result.diagnostics);
 }
 
+TEST_F(SemanticAnalysisTest, CollectBlockExclusivityConsumeAndEarlyExit) {
+    // Consuming a variable inside a loop in a @collect block triggers use-after-consume.
+    analyze("struct Ticket { var id: Int\n deinit() {} }\n"
+            "func pack(@collect xs: consuming [Ticket]): [Ticket] { return xs }\n"
+            "func bad(): [Ticket] {\n"
+            "    var t = Ticket(id: 1)\n"
+            "    return pack {\n"
+            "        for i in 0..<2 { consume t }\n"
+            "    }\n"
+            "}\n");
+    EXPECT_TRUE(hasDiagnostic(joyeer::analysis::DiagnosticId::useAfterConsume))
+            << joyeer::analysis::dump(result.diagnostics);
+
+    // Local linear binding inside a @collect block must be consumed on all paths.
+    analyze(std::string(pendingMovePrelude) +
+            "func collectInts(@collect xs: [Int]): Int { return xs.count }\n"
+            "func bad(): Int {\n"
+            "    return collectInts {\n"
+            "        let h = spawn(function: leaf, input: consume 1)\n"
+            "        1\n"
+            "    }\n"
+            "}\n");
+    EXPECT_TRUE(hasDiagnostic(joyeer::analysis::DiagnosticId::linearNotConsumed))
+            << joyeer::analysis::dump(result.diagnostics);
+}
+
+TEST_F(SemanticAnalysisTest, StringInterpolationControlFlowAndEarlyExit) {
+    // Diverging interpolation satisfies all-paths-return.
+    analyze("func f(): Int {\n    let _s = \"x=\\(return 5)\"\n}\n");
+    EXPECT_FALSE(hasDiagnostic(joyeer::analysis::DiagnosticId::missingReturn))
+            << joyeer::analysis::dump(result.diagnostics);
+
+    // Early return inside interpolation catches unended linear binding.
+    analyze(std::string(pendingMovePrelude) +
+            "func bad(): String {\n"
+            "    let h = spawn(function: leaf, input: consume 1)\n"
+            "    return \"x=\\(return \"early\")\"\n"
+            "}\n");
+    EXPECT_TRUE(hasDiagnostic(joyeer::analysis::DiagnosticId::linearNotConsumed))
+            << joyeer::analysis::dump(result.diagnostics);
+
+    // Diverging interpolation inside an omitted default parameter terminates control flow (H2).
+    analyze("func die(): Never { fatalError(message: \"boom\") }\n"
+            "func greet(msg: String = \"x=\\(die())\"): Void {}\n"
+            "func f(): Int { greet() }\n"
+            "func g(flag: Bool): Int {\n"
+            "    var x: Int\n"
+            "    if flag { greet() } else { x = 1 }\n"
+            "    return x\n"
+            "}\n");
+    EXPECT_FALSE(hasDiagnostic(joyeer::analysis::DiagnosticId::missingReturn))
+            << joyeer::analysis::dump(result.diagnostics);
+    EXPECT_FALSE(hasDiagnostic(joyeer::analysis::DiagnosticId::useBeforeInitialization))
+            << joyeer::analysis::dump(result.diagnostics);
+}
+
 } // namespace

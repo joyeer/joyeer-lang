@@ -14,6 +14,12 @@ private func cloneArray(output: Int, data: Int, count: Int): Void
 @c_extern(symbol: "joyeer_array_append_owned_abi")
 private func appendOwned(array: Int, element: Int): Void
 
+@c_extern(symbol: "joyeer_array_drain_append_abi")
+private func drainAppendOwned(destination: Int, source: Int): Void
+
+@c_extern(symbol: "joyeer_array_copy_append_abi")
+private func copyAppendOwned(destination: Int, sourceData: Int, sourceCount: Int): Void
+
 @c_extern(symbol: "joyeer_array_remove_last_abi")
 private func removeLastOwned(array: Int, element: Int): Int
 
@@ -48,10 +54,27 @@ public struct Array<T> {
         return joyeer_intrinsic_move_out<Array<T>>(address: slot)
     }
 
+    @compiler_role(array_append)
     public mutating func append(element: consuming T): Void {
         let slot = joyeer_intrinsic_stack_slot<T>()
         joyeer_intrinsic_move_in<T>(address: slot, value: consume element)
         appendOwned(array: joyeer_intrinsic_place_address<Array<T>>(value: &self), element: slot)
+    }
+
+    @compiler_role(array_splice_move)
+    private mutating func spliceMove(source: consuming Array<T>): Void {
+        drainAppendOwned(
+            destination: joyeer_intrinsic_place_address<Array<T>>(value: &self),
+            source: joyeer_intrinsic_place_address<Array<T>>(value: &source))
+        consume source.consumeEmpty()
+    }
+
+    @compiler_role(array_splice_copy)
+    private mutating func spliceCopy(source: borrowing Array<T>): Void {
+        copyAppendOwned(
+            destination: joyeer_intrinsic_place_address<Array<T>>(value: &self),
+            sourceData: source.address,
+            sourceCount: source.count)
     }
 
     public mutating func removeLast(): Optional<T> {
@@ -224,6 +247,21 @@ private func loadByte(address: Int): UInt8
 @c_extern(symbol: "joyeer_string_concat_abi")
 private func concatenateBytes(output: Int, leftData: Int, leftCount: Int, rightData: Int, rightCount: Int): Void
 
+@c_extern(symbol: "joyeer_int_to_string_abi")
+private func formatIntBytes(output: Int, value: Int): Void
+
+@c_extern(symbol: "joyeer_uint_to_string_abi")
+private func formatUintBytes(output: Int, value: UInt64): Void
+
+@c_extern(symbol: "joyeer_float_to_string_abi")
+private func formatFloatBytes(output: Int, value: Float): Void
+
+@c_extern(symbol: "joyeer_double_to_string_abi")
+private func formatDoubleBytes(output: Int, value: Double): Void
+
+@c_extern(symbol: "joyeer_bool_to_string_abi")
+private func formatBoolBytes(output: Int, value: Bool): Void
+
 @c_extern(symbol: "joyeer_string_equal_abi")
 private func equalBytes(leftData: Int, leftCount: Int, rightData: Int, rightCount: Int): Bool
 
@@ -254,6 +292,41 @@ private func concatenate(left: String, right: String): String {
     let slot = joyeer_intrinsic_stack_slot<String>()
     concatenateBytes(output: slot, leftData: stringData(text: left), leftCount: stringCount(text: left),
             rightData: stringData(text: right), rightCount: stringCount(text: right))
+    return joyeer_intrinsic_move_out<String>(address: slot)
+}
+
+@compiler_role(string_format_int)
+private func formatIntString(value: Int): String {
+    let slot = joyeer_intrinsic_stack_slot<String>()
+    formatIntBytes(output: slot, value: value)
+    return joyeer_intrinsic_move_out<String>(address: slot)
+}
+
+@compiler_role(string_format_uint)
+private func formatUintString(value: UInt64): String {
+    let slot = joyeer_intrinsic_stack_slot<String>()
+    formatUintBytes(output: slot, value: value)
+    return joyeer_intrinsic_move_out<String>(address: slot)
+}
+
+@compiler_role(string_format_float)
+private func formatFloatString(value: Float): String {
+    let slot = joyeer_intrinsic_stack_slot<String>()
+    formatFloatBytes(output: slot, value: value)
+    return joyeer_intrinsic_move_out<String>(address: slot)
+}
+
+@compiler_role(string_format_double)
+private func formatDoubleString(value: Double): String {
+    let slot = joyeer_intrinsic_stack_slot<String>()
+    formatDoubleBytes(output: slot, value: value)
+    return joyeer_intrinsic_move_out<String>(address: slot)
+}
+
+@compiler_role(string_format_bool)
+private func formatBoolString(value: Bool): String {
+    let slot = joyeer_intrinsic_stack_slot<String>()
+    formatBoolBytes(output: slot, value: value)
     return joyeer_intrinsic_move_out<String>(address: slot)
 }
 

@@ -214,6 +214,13 @@ void FunctionVerifier::verifyParameters() {
                     std::nullopt,
                     "parameter '" + parameter.name + "' references unknown type " +
                             std::to_string(parameter.value.type));
+        } else if (types.at(parameter.value.type)->kind == typing::TypeKind::never) {
+            report(
+                    VerificationErrorId::typeMismatch,
+                    functionId,
+                    std::nullopt,
+                    std::nullopt,
+                    "parameter '" + parameter.name + "' cannot have type 'Never'");
         }
         const auto expectedCategory = parameter.isMutable
                 ? ValueCategory::address

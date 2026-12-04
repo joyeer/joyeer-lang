@@ -120,6 +120,7 @@ std::string signatureText(const syntax::FunctionDeclSyntax& function) {
     for (size_t index = 0; index < function.parameters.size(); ++index) {
         const auto& parameter = function.parameters[index];
         if (index != 0) out << ", ";
+        if (parameter->isCollect) out << "@collect ";
         out << (parameter->label == nullptr ? "<missing>" : parameter->label->rawValue) << ": "
             << (parameter->accessKeyword == nullptr ? "borrowing" : parameter->accessKeyword->rawValue)
             << ' ' << typeText(parameter->type);

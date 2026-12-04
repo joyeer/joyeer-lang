@@ -21,7 +21,7 @@ public func View<A: Copyable>(
     styles: [Style] = [],
     key: String? = nil,
     onClick: A? = nil,
-    children: [Element<A>] = []): Element<A> {
+    @collect children: [Element<A>] = []): Element<A> {
     return Element(
         key: key,
         kind: .Box,
@@ -35,12 +35,10 @@ public func VStack<A: Copyable>(
     gap: Float = 8.0,
     styles: [Style] = [],
     key: String? = nil,
-    children: [Element<A>] = []): Element<A> {
+    @collect children: [Element<A>] = []): Element<A> {
     var combined: [Style] = [.FlexDirection(.Column), .Gap(gap)]
-    var i = 0
-    while i < styles.count {
-        &combined.append(element: styles[i])
-        i += 1
+    for style in styles {
+        &combined.append(element: style)
     }
     return Element(
         key: key,
@@ -55,12 +53,10 @@ public func HStack<A: Copyable>(
     gap: Float = 8.0,
     styles: [Style] = [],
     key: String? = nil,
-    children: [Element<A>] = []): Element<A> {
+    @collect children: [Element<A>] = []): Element<A> {
     var combined: [Style] = [.FlexDirection(.Row), .Gap(gap)]
-    var i = 0
-    while i < styles.count {
-        &combined.append(element: styles[i])
-        i += 1
+    for style in styles {
+        &combined.append(element: style)
     }
     return Element(
         key: key,
@@ -150,12 +146,10 @@ public func Checkbox<A: Copyable>(
 public func ScrollView<A: Copyable>(
     styles: [Style] = [],
     key: String? = nil,
-    children: [Element<A>] = []): Element<A> {
+    @collect children: [Element<A>] = []): Element<A> {
     var combined: [Style] = [.FlexDirection(.Column)]
-    var i = 0
-    while i < styles.count {
-        &combined.append(element: styles[i])
-        i += 1
+    for style in styles {
+        &combined.append(element: style)
     }
     return Element(
         key: key,
@@ -163,4 +157,104 @@ public func ScrollView<A: Copyable>(
         styles: combined,
         onClick: nil,
         children: children)
+}
+
+// Elevated card surface container with default padding, rounded corners, and subtle border.
+public func Card<A: Copyable>(
+    gap: Float = 10.0,
+    styles: [Style] = [],
+    key: String? = nil,
+    @collect children: [Element<A>] = []): Element<A> {
+    var combined: [Style] = [
+        .FlexDirection(.Column),
+        .Gap(gap),
+        .Padding(16.0),
+        .CornerRadius(12.0),
+        .Background(colorRgb8(r: 24, g: 30, b: 42)),
+        .Border(width: 1.0, color: colorRgba8(r: 255, g: 255, b: 255, a: 24)),
+    ]
+    for style in styles {
+        &combined.append(element: style)
+    }
+    return Element(
+        key: key,
+        kind: .Box,
+        styles: combined,
+        onClick: nil,
+        children: children)
+}
+
+// Flexible spacer consuming remaining space along its parent stack's main axis.
+public func Spacer<A: Copyable>(): Element<A> {
+    return Element(
+        key: nil,
+        kind: .Box,
+        styles: [.FlexGrow(1.0)],
+        onClick: nil,
+        children: [])
+}
+
+// Thin horizontal rule divider.
+public func Divider<A: Copyable>(
+    color: Color = colorRgba8(r: 255, g: 255, b: 255, a: 22),
+    height: Float = 1.0): Element<A> {
+    return Element(
+        key: nil,
+        kind: .Box,
+        styles: [.Width(.Percent(100.0)), .Height(.Px(height)), .Background(color)],
+        onClick: nil,
+        children: [])
+}
+
+// Compact pill badge for status labels and counters.
+public func Badge<A: Copyable>(
+    label: String,
+    background: Color = colorRgba8(r: 56, g: 189, b: 248, a: 36),
+    color: Color = colorRgb8(r: 125, g: 211, b: 252)): Element<A> {
+    return View(styles: [
+        .PaddingXY(horizontal: 10.0, vertical: 4.0),
+        .CornerRadius(999.0),
+        .Background(background),
+        .AlignSelf(.Center),
+    ]) {
+        Text(value: label, styles: [.FontSize(12.0), .FontWeight(.SemiBold), .Color(color)])
+    }
+}
+
+// Recursively transforms actions carried by an Element<A> subtree into Element<B> for TEA composition.
+public func mapAction<A: Copyable, B: Copyable>(
+    element: Element<A>,
+    transform: (A): B): Element<B> {
+    let mappedKind: ElementKind<B> = match element.kind {
+        .Box => .Box,
+        .Text(content: c) => .Text(content: c),
+        .Button(label: l, onClick: opt) => .Button(
+            label: l,
+            onClick: match opt {
+                .Some(a) => .Some(transform(a)),
+                .None => nil,
+            }),
+        .Checkbox(label: l, checked: chk, onToggle: opt) => .Checkbox(
+            label: l,
+            checked: chk,
+            onToggle: match opt {
+                .Some(a) => .Some(transform(a)),
+                .None => nil,
+            }),
+        .ScrollView => .ScrollView,
+    }
+    let mappedClick: B? = match element.onClick {
+        .Some(a) => .Some(transform(a)),
+        .None => nil,
+    }
+    var mappedChildren: [Element<B>] = []
+    for child in element.children {
+        &mappedChildren.append(element: mapAction(element: child, transform: transform))
+    }
+    return Element(
+        key: element.key,
+        kind: mappedKind,
+        styles: element.styles,
+        onClick: mappedClick,
+        children: mappedChildren)
 }
