@@ -1,14 +1,14 @@
 import Foundation
 
-// A small Markdown to HTML renderer. Supported blocks: ATX headings, paragraphs,
-// bullet and numbered lists, fenced code, block quotes and horizontal rules.
-// Supported inline forms: `code`, *emphasis*, **strong text**, [links](url) and
-// backslash escapes. Every byte of text is HTML-escaped, so raw HTML in the
-// source is shown as text and never reaches the browser as markup.
-//
-// This is deliberately not CommonMark: no nesting of lists or quotes, no
-// reference links, no tables, no images. Strings here are byte sequences, so
-// all offsets are bytes.
+// A Markdown-to-HTML renderer tailored for technical documentation sites such
+// as the Joyeer language specification. Supported blocks: ATX headings with
+// GitHub-compatible anchor IDs, paragraphs, bullet and numbered lists (with
+// wrapped continuations and one level of nested sub-lists), GFM pipe tables
+// with alignment and escaped pipes, fenced code blocks with language classes,
+// block quotes, and horizontal rules. Supported inline forms: multi-backtick
+// `code` spans, *emphasis*, **strong**, ~~strikethrough~~, [links](url) with
+// optional `../` base-URL rewriting, and backslash escapes. Every byte of text
+// is HTML-escaped so raw HTML in Markdown is displayed, never executed.
 
 private let tabByte: UInt8 = 9
 private let newlineByte: UInt8 = 10
@@ -20,6 +20,7 @@ private let ampersandByte: UInt8 = 38
 private let openParenByte: UInt8 = 40
 private let closeParenByte: UInt8 = 41
 private let starByte: UInt8 = 42
+private let plusByte: UInt8 = 43
 private let dashByte: UInt8 = 45
 private let dotByte: UInt8 = 46
 private let slashByte: UInt8 = 47
@@ -29,11 +30,78 @@ private let colonByte: UInt8 = 58
 private let lessThanByte: UInt8 = 60
 private let greaterThanByte: UInt8 = 62
 private let questionByte: UInt8 = 63
+private let upperAByte: UInt8 = 65
+private let upperZByte: UInt8 = 90
 private let openBracketByte: UInt8 = 91
 private let backslashByte: UInt8 = 92
 private let closeBracketByte: UInt8 = 93
 private let underscoreByte: UInt8 = 95
 private let backtickByte: UInt8 = 96
+private let lowerAByte: UInt8 = 97
+private let lowerZByte: UInt8 = 122
+private let pipeByte: UInt8 = 124
+private let tildeByte: UInt8 = 126
+
+struct Heading {
+    let level: Int
+    let text: String
+    let id: String
+}
+
+struct RenderedDocument {
+    let html: String
+    let title: String
+    let headings: [Heading]
+}
+
+// Joins string chunks pairwise to avoid quadratic string rebuilding on large
+// documentation chapters.
+func joinStrings(parts: borrowing [String]): String {
+    if parts.count == 0 { return "" }
+    if parts.count == 1 { return parts[0] }
+    var working: [String] = []
+    var index = 0
+    while index < parts.count {
+        &working.append(element: parts[index])
+        index = index + 1
+    }
+    var active = working.count
+    while active > 1 {
+        var source = 0
+        var destination = 0
+        while source < active {
+            let first = working[source]
+            var combined = first
+            if active - source > 1 {
+                let second = working[source + 1]
+                combined = first + second
+                source = source + 2
+            } else {
+                source = source + 1
+            }
+            &working[destination] = combined
+            destination = destination + 1
+        }
+        active = destination
+    }
+    return working[0]
+}
+
+struct TextBuilder {
+    var chunks: [String]
+
+    mutating func push(text: String) {
+        if text.count != 0 { &self.chunks.append(element: text) }
+    }
+
+    func build(): String {
+        return joinStrings(parts: self.chunks)
+    }
+}
+
+func newTextBuilder(): TextBuilder {
+    return TextBuilder(chunks: [])
+}
 
 func startsWith(text: String, prefix: String): Bool {
     if prefix.count > text.count { return false }
@@ -56,8 +124,20 @@ func endsWith(text: String, suffix: String): Bool {
     return true
 }
 
+func trimWhitespace(text: String): String {
+    var start = 0
+    while start < text.count && (text[start] == spaceByte || text[start] == tabByte) {
+        start = start + 1
+    }
+    var end = text.count
+    while end > start && (text[end - 1] == spaceByte || text[end - 1] == tabByte) {
+        end = end - 1
+    }
+    return substring(text: text, start: start, end: end)
+}
+
 func escapeHtml(text: String): String {
-    var output = ""
+    var out = newTextBuilder()
     var runStart = 0
     var index = 0
     while index < text.count {
@@ -73,12 +153,14 @@ func escapeHtml(text: String): String {
             replacement = "&quot;"
         }
         if replacement.count != 0 {
-            output = output + substring(text: text, start: runStart, end: index) + replacement
+            if index > runStart { &out.push(text: substring(text: text, start: runStart, end: index)) }
+            &out.push(text: replacement)
             runStart = index + 1
         }
         index = index + 1
     }
-    return output + substring(text: text, start: runStart, end: text.count)
+    if runStart < text.count { &out.push(text: substring(text: text, start: runStart, end: text.count)) }
+    return out.build()
 }
 
 private func findByte(text: String, byte: UInt8, from: Int): Int {
@@ -95,6 +177,63 @@ private func findPair(text: String, byte: UInt8, from: Int): Int {
     var index = from
     while index + 1 < text.count {
         if text[index] == byte && text[index + 1] == byte { return index }
+        index = index + 1
+    }
+    return -1
+}
+
+// Finds a closing run of exactly `ticks` consecutive backticks at or after `from`.
+private func findBacktickRun(text: String, ticks: Int, from: Int): Int {
+    var index = from
+    while index < text.count {
+        if text[index] == backtickByte {
+            let start = index
+            while index < text.count && text[index] == backtickByte { index = index + 1 }
+            if index - start == ticks { return start }
+        } else {
+            index = index + 1
+        }
+    }
+    return -1
+}
+
+private func isAllSpaces(text: String): Bool {
+    var index = 0
+    while index < text.count {
+        if text[index] != spaceByte { return false }
+        index = index + 1
+    }
+    return true
+}
+
+// Finds the matching ']' for '[' at `openIndex`, respecting nested brackets and
+// inline code spans so labels like `[T]` inside links parse intact.
+private func findMatchingBracket(text: String, openIndex: Int): Int {
+    var depth = 1
+    var index = openIndex + 1
+    while index < text.count {
+        let byte = text[index]
+        if byte == backslashByte && index + 1 < text.count {
+            index = index + 2
+            continue
+        }
+        if byte == backtickByte {
+            var ticks = 0
+            while index + ticks < text.count && text[index + ticks] == backtickByte { ticks = ticks + 1 }
+            let close = findBacktickRun(text: text, ticks: ticks, from: index + ticks)
+            if close >= 0 {
+                index = close + ticks
+            } else {
+                index = index + ticks
+            }
+            continue
+        }
+        if byte == openBracketByte {
+            depth = depth + 1
+        } else if byte == closeBracketByte {
+            depth = depth - 1
+            if depth == 0 { return index }
+        }
         index = index + 1
     }
     return -1
@@ -123,15 +262,30 @@ private func isSafeLink(url: String): Bool {
     return true
 }
 
-func renderInline(text: String): String {
-    var output = ""
+private func isExternalUrl(url: String): Bool {
+    return startsWith(text: url, prefix: "http://") || startsWith(text: url, prefix: "https://")
+}
+
+private func resolveLinkUrl(url: String, parentLinkBase: String): String {
+    if parentLinkBase.count != 0 && startsWith(text: url, prefix: "../") {
+        var base = parentLinkBase
+        while base.count > 0 && base[base.count - 1] == slashByte {
+            base = substring(text: base, start: 0, end: base.count - 1)
+        }
+        return base + "/" + substring(text: url, start: 3, end: url.count)
+    }
+    return url
+}
+
+func renderInlineWithBase(text: String, parentLinkBase: String): String {
+    var out = newTextBuilder()
     var plainStart = 0
     var index = 0
     while index < text.count {
         let byte = text[index]
         if byte == backslashByte && index + 1 < text.count && isPunctuation(byte: text[index + 1]) {
-            output = output + escapeHtml(text: substring(text: text, start: plainStart, end: index)) +
-                escapeHtml(text: substring(text: text, start: index + 1, end: index + 2))
+            if index > plainStart { &out.push(text: escapeHtml(text: substring(text: text, start: plainStart, end: index))) }
+            &out.push(text: escapeHtml(text: substring(text: text, start: index + 1, end: index + 2)))
             index = index + 2
             plainStart = index
             continue
@@ -139,48 +293,179 @@ func renderInline(text: String): String {
         var consumedTo = 0
         var html = ""
         if byte == backtickByte {
-            let close = findByte(text: text, byte: backtickByte, from: index + 1)
-            if close > index + 1 {
-                html = "<code>" + escapeHtml(text: substring(text: text, start: index + 1, end: close)) + "</code>"
-                consumedTo = close + 1
+            var ticks = 0
+            while index + ticks < text.count && text[index + ticks] == backtickByte { ticks = ticks + 1 }
+            let close = findBacktickRun(text: text, ticks: ticks, from: index + ticks)
+            if close >= index + ticks {
+                var code = substring(text: text, start: index + ticks, end: close)
+                if code.count >= 2 && code[0] == spaceByte && code[code.count - 1] == spaceByte &&
+                    !isAllSpaces(text: code) {
+                    code = substring(text: code, start: 1, end: code.count - 1)
+                }
+                html = "<code>" + escapeHtml(text: code) + "</code>"
+                consumedTo = close + ticks
+            } else {
+                // Advance past the whole unmatched backtick run so it is emitted literally.
+                index = index + ticks
+                continue
             }
         } else if byte == starByte {
             if index + 1 < text.count && text[index + 1] == starByte {
                 let close = findPair(text: text, byte: starByte, from: index + 2)
                 if close > index + 2 {
-                    html = "<strong>" + renderInline(text: substring(text: text, start: index + 2, end: close)) + "</strong>"
+                    html = "<strong>" + renderInlineWithBase(text: substring(text: text, start: index + 2, end: close),
+                        parentLinkBase: parentLinkBase) + "</strong>"
                     consumedTo = close + 2
                 }
             } else {
                 let close = findByte(text: text, byte: starByte, from: index + 1)
                 if close > index + 1 {
-                    html = "<em>" + renderInline(text: substring(text: text, start: index + 1, end: close)) + "</em>"
+                    html = "<em>" + renderInlineWithBase(text: substring(text: text, start: index + 1, end: close),
+                        parentLinkBase: parentLinkBase) + "</em>"
                     consumedTo = close + 1
                 }
             }
+        } else if byte == tildeByte && index + 1 < text.count && text[index + 1] == tildeByte {
+            let close = findPair(text: text, byte: tildeByte, from: index + 2)
+            if close > index + 2 {
+                html = "<del>" + renderInlineWithBase(text: substring(text: text, start: index + 2, end: close),
+                    parentLinkBase: parentLinkBase) + "</del>"
+                consumedTo = close + 2
+            }
         } else if byte == openBracketByte {
-            let labelEnd = findByte(text: text, byte: closeBracketByte, from: index + 1)
+            let labelEnd = findMatchingBracket(text: text, openIndex: index)
             if labelEnd > index + 1 && labelEnd + 1 < text.count && text[labelEnd + 1] == openParenByte {
                 let urlEnd = findByte(text: text, byte: closeParenByte, from: labelEnd + 2)
                 if urlEnd > labelEnd + 2 {
-                    let url = substring(text: text, start: labelEnd + 2, end: urlEnd)
-                    if isSafeLink(url: url) {
-                        html = "<a href=\"" + escapeHtml(text: url) + "\">" +
-                            renderInline(text: substring(text: text, start: index + 1, end: labelEnd)) + "</a>"
+                    let rawUrl = substring(text: text, start: labelEnd + 2, end: urlEnd)
+                    let resolvedUrl = resolveLinkUrl(url: rawUrl, parentLinkBase: parentLinkBase)
+                    if isSafeLink(url: resolvedUrl) {
+                        let labelHtml = renderInlineWithBase(text: substring(text: text, start: index + 1, end: labelEnd),
+                            parentLinkBase: parentLinkBase)
+                        if isExternalUrl(url: resolvedUrl) {
+                            html = "<a href=\"" + escapeHtml(text: resolvedUrl) +
+                                "\" target=\"_blank\" rel=\"noopener noreferrer\">" + labelHtml + "</a>"
+                        } else {
+                            html = "<a href=\"" + escapeHtml(text: resolvedUrl) + "\">" + labelHtml + "</a>"
+                        }
                         consumedTo = urlEnd + 1
                     }
                 }
             }
         }
         if consumedTo != 0 {
-            output = output + escapeHtml(text: substring(text: text, start: plainStart, end: index)) + html
+            if index > plainStart { &out.push(text: escapeHtml(text: substring(text: text, start: plainStart, end: index))) }
+            &out.push(text: html)
             index = consumedTo
             plainStart = index
         } else {
             index = index + 1
         }
     }
-    return output + escapeHtml(text: substring(text: text, start: plainStart, end: text.count))
+    if plainStart < text.count { &out.push(text: escapeHtml(text: substring(text: text, start: plainStart, end: text.count))) }
+    return out.build()
+}
+
+func renderInline(text: String): String {
+    return renderInlineWithBase(text: text, parentLinkBase: "")
+}
+
+// Extracts plain text from inline Markdown for titles, TOC entries, and anchor slugs.
+func stripInlineMarkdown(text: String): String {
+    var out = newTextBuilder()
+    var plainStart = 0
+    var index = 0
+    while index < text.count {
+        let byte = text[index]
+        if byte == backslashByte && index + 1 < text.count && isPunctuation(byte: text[index + 1]) {
+            if index > plainStart { &out.push(text: substring(text: text, start: plainStart, end: index)) }
+            &out.push(text: substring(text: text, start: index + 1, end: index + 2))
+            index = index + 2
+            plainStart = index
+            continue
+        }
+        var consumedTo = 0
+        var piece = ""
+        if byte == backtickByte {
+            var ticks = 0
+            while index + ticks < text.count && text[index + ticks] == backtickByte { ticks = ticks + 1 }
+            let close = findBacktickRun(text: text, ticks: ticks, from: index + ticks)
+            if close >= index + ticks {
+                var code = substring(text: text, start: index + ticks, end: close)
+                if code.count >= 2 && code[0] == spaceByte && code[code.count - 1] == spaceByte &&
+                    !isAllSpaces(text: code) {
+                    code = substring(text: code, start: 1, end: code.count - 1)
+                }
+                piece = code
+                consumedTo = close + ticks
+            } else {
+                index = index + ticks
+                continue
+            }
+        } else if byte == starByte {
+            if index + 1 < text.count && text[index + 1] == starByte {
+                let close = findPair(text: text, byte: starByte, from: index + 2)
+                if close > index + 2 {
+                    piece = stripInlineMarkdown(text: substring(text: text, start: index + 2, end: close))
+                    consumedTo = close + 2
+                }
+            } else {
+                let close = findByte(text: text, byte: starByte, from: index + 1)
+                if close > index + 1 {
+                    piece = stripInlineMarkdown(text: substring(text: text, start: index + 1, end: close))
+                    consumedTo = close + 1
+                }
+            }
+        } else if byte == tildeByte && index + 1 < text.count && text[index + 1] == tildeByte {
+            let close = findPair(text: text, byte: tildeByte, from: index + 2)
+            if close > index + 2 {
+                piece = stripInlineMarkdown(text: substring(text: text, start: index + 2, end: close))
+                consumedTo = close + 2
+            }
+        } else if byte == openBracketByte {
+            let labelEnd = findMatchingBracket(text: text, openIndex: index)
+            if labelEnd > index + 1 && labelEnd + 1 < text.count && text[labelEnd + 1] == openParenByte {
+                let urlEnd = findByte(text: text, byte: closeParenByte, from: labelEnd + 2)
+                if urlEnd > labelEnd + 2 {
+                    piece = stripInlineMarkdown(text: substring(text: text, start: index + 1, end: labelEnd))
+                    consumedTo = urlEnd + 1
+                }
+            }
+        }
+        if consumedTo != 0 {
+            if index > plainStart { &out.push(text: substring(text: text, start: plainStart, end: index)) }
+            &out.push(text: piece)
+            index = consumedTo
+            plainStart = index
+        } else {
+            index = index + 1
+        }
+    }
+    if plainStart < text.count { &out.push(text: substring(text: text, start: plainStart, end: text.count)) }
+    return out.build()
+}
+
+// GitHub-compatible heading anchor slug: lowercase ASCII alphanumerics, '-' and
+// '_', spaces converted to '-', punctuation and symbols dropped.
+func slugifyHeading(plainText: String): String {
+    var out = newTextBuilder()
+    var index = 0
+    while index < plainText.count {
+        let byte = plainText[index]
+        if byte >= upperAByte && byte <= upperZByte {
+            &out.push(text: byteToString(value: byte + 32))
+        } else if (byte >= lowerAByte && byte <= lowerZByte) ||
+            (byte >= zeroByte && byte <= nineByte) ||
+            byte == dashByte || byte == underscoreByte {
+            &out.push(text: byteToString(value: byte))
+        } else if byte == spaceByte {
+            &out.push(text: "-")
+        }
+        index = index + 1
+    }
+    let slug = out.build()
+    if slug.count == 0 { return "section" }
+    return slug
 }
 
 // Lines without their terminators. "\r\n" and "\n" both end a line; a final
@@ -210,6 +495,30 @@ private func headingLevel(line: String): Int {
     if level == 0 || level > 6 { return 0 }
     if level < line.count && line[level] == spaceByte { return level }
     return 0
+}
+
+private func leadingIndent(line: String): Int {
+    var count = 0
+    var index = 0
+    while index < line.count {
+        if line[index] == spaceByte {
+            count = count + 1
+        } else if line[index] == tabByte {
+            count = count + 4
+        } else {
+            break
+        }
+        index = index + 1
+    }
+    return count
+}
+
+private func leadingIndentBytes(line: String): Int {
+    var index = 0
+    while index < line.count && (line[index] == spaceByte || line[index] == tabByte) {
+        index = index + 1
+    }
+    return index
 }
 
 // Offset of the item text after "- " or "* ", or -1.
@@ -256,31 +565,200 @@ private func isBlank(line: String): Bool {
     return true
 }
 
+// Sanitizes a fenced code block language label to safe identifier characters.
+private func parseFenceLanguage(line: String): String {
+    let trimmed = trimWhitespace(text: substring(text: line, start: 3, end: line.count))
+    var out = newTextBuilder()
+    var index = 0
+    while index < trimmed.count {
+        let byte = trimmed[index]
+        if byte == spaceByte || byte == tabByte { break }
+        if (byte >= lowerAByte && byte <= lowerZByte) ||
+            (byte >= upperAByte && byte <= upperZByte) ||
+            (byte >= zeroByte && byte <= nineByte) ||
+            byte == dashByte || byte == underscoreByte || byte == plusByte || byte == dotByte {
+            if byte >= upperAByte && byte <= upperZByte {
+                &out.push(text: byteToString(value: byte + 32))
+            } else {
+                &out.push(text: byteToString(value: byte))
+            }
+        }
+        index = index + 1
+    }
+    return out.build()
+}
+
+// Splits a GFM pipe table row into trimmed cells, treating `\|` as a literal `|`.
+private func splitTableRow(line: String): [String] {
+    let trimmed = trimWhitespace(text: line)
+    var start = 0
+    var end = trimmed.count
+    if start < end && trimmed[start] == pipeByte { start = start + 1 }
+    if end > start && trimmed[end - 1] == pipeByte {
+        var slashes = 0
+        var check = end - 2
+        while check >= start && trimmed[check] == backslashByte {
+            slashes = slashes + 1
+            check = check - 1
+        }
+        if slashes % 2 == 0 { end = end - 1 }
+    }
+    var cells: [String] = []
+    var cell = newTextBuilder()
+    var segStart = start
+    var index = start
+    while index < end {
+        if trimmed[index] == backslashByte && index + 1 < end && trimmed[index + 1] == pipeByte {
+            if index > segStart { &cell.push(text: substring(text: trimmed, start: segStart, end: index)) }
+            &cell.push(text: "|")
+            index = index + 2
+            segStart = index
+            continue
+        }
+        if trimmed[index] == pipeByte {
+            if index > segStart { &cell.push(text: substring(text: trimmed, start: segStart, end: index)) }
+            &cells.append(element: trimWhitespace(text: cell.build()))
+            cell = newTextBuilder()
+            index = index + 1
+            segStart = index
+            continue
+        }
+        index = index + 1
+    }
+    if segStart < end { &cell.push(text: substring(text: trimmed, start: segStart, end: end)) }
+    &cells.append(element: trimWhitespace(text: cell.build()))
+    return cells
+}
+
+// Parses a GFM table delimiter row (e.g. `| --- | :---: | ---: |`) into per-column
+// alignment strings ("", "left", "center", "right"), or an empty array if invalid.
+private func parseTableAlignments(line: String): [String] {
+    if findByte(text: line, byte: pipeByte, from: 0) < 0 { return [] }
+    let cells = splitTableRow(line: line)
+    if cells.count == 0 { return [] }
+    var alignments: [String] = []
+    var index = 0
+    while index < cells.count {
+        let cell = cells[index]
+        if cell.count == 0 { return [] }
+        var start = 0
+        var end = cell.count
+        var leftColon = false
+        var rightColon = false
+        if cell[start] == colonByte {
+            leftColon = true
+            start = start + 1
+        }
+        if end > start && cell[end - 1] == colonByte {
+            rightColon = true
+            end = end - 1
+        }
+        if end <= start { return [] }
+        var pos = start
+        while pos < end {
+            if cell[pos] != dashByte { return [] }
+            pos = pos + 1
+        }
+        if leftColon && rightColon {
+            &alignments.append(element: "center")
+        } else if rightColon {
+            &alignments.append(element: "right")
+        } else if leftColon {
+            &alignments.append(element: "left")
+        } else {
+            &alignments.append(element: "")
+        }
+        index = index + 1
+    }
+    return alignments
+}
+
+private func isTableRowCandidate(line: String): Bool {
+    if isBlank(line: line) { return false }
+    if startsWith(text: line, prefix: "```") { return false }
+    if headingLevel(line: line) != 0 { return false }
+    if isRule(line: line) { return false }
+    if quoteOffset(line: line) >= 0 { return false }
+    return findByte(text: line, byte: pipeByte, from: 0) >= 0
+}
+
+private func alignAttr(alignment: String): String {
+    if alignment.count == 0 { return "" }
+    return " style=\"text-align:" + alignment + "\""
+}
+
 struct Renderer {
-    var html: String
+    var html: TextBuilder
     var paragraph: String
     var quote: String
     // 0 when no list is open, 1 for a bullet list, 2 for a numbered list.
     var listKind: Int
+    var itemOpen: Bool
+    var itemText: String
+    var subListKind: Int
+    var subItemOpen: Bool
+    var subItemText: String
     var inFence: Bool
+    var parentLinkBase: String
+    var slugCounts: [String: Int]
+    var headings: [Heading]
 
     mutating func flushParagraph() {
         if self.paragraph.count != 0 {
-            &self.html = self.html + "<p>" + renderInline(text: self.paragraph) + "</p>\n"
+            &self.html.push(text: "<p>" + renderInlineWithBase(text: self.paragraph, parentLinkBase: self.parentLinkBase) + "</p>\n")
             &self.paragraph = ""
         }
     }
 
     mutating func flushQuote() {
         if self.quote.count != 0 {
-            &self.html = self.html + "<blockquote><p>" + renderInline(text: self.quote) + "</p></blockquote>\n"
+            &self.html.push(text: "<blockquote><p>" + renderInlineWithBase(text: self.quote, parentLinkBase: self.parentLinkBase) + "</p></blockquote>\n")
             &self.quote = ""
         }
     }
 
+    mutating func flushSubItemText() {
+        if self.subItemText.count != 0 {
+            &self.html.push(text: renderInlineWithBase(text: self.subItemText, parentLinkBase: self.parentLinkBase))
+            &self.subItemText = ""
+        }
+    }
+
+    mutating func closeSubItem() {
+        if self.subItemOpen {
+            &self.flushSubItemText()
+            &self.html.push(text: "</li>\n")
+            &self.subItemOpen = false
+        }
+    }
+
+    mutating func closeSubList() {
+        &self.closeSubItem()
+        if self.subListKind == 1 { &self.html.push(text: "</ul>\n") }
+        if self.subListKind == 2 { &self.html.push(text: "</ol>\n") }
+        &self.subListKind = 0
+    }
+
+    mutating func flushItemText() {
+        if self.itemText.count != 0 {
+            &self.html.push(text: renderInlineWithBase(text: self.itemText, parentLinkBase: self.parentLinkBase))
+            &self.itemText = ""
+        }
+    }
+
+    mutating func closeItem() {
+        if self.itemOpen {
+            &self.flushItemText()
+            &self.closeSubList()
+            &self.html.push(text: "</li>\n")
+            &self.itemOpen = false
+        }
+    }
+
     mutating func closeList() {
-        if self.listKind == 1 { &self.html = self.html + "</ul>\n" }
-        if self.listKind == 2 { &self.html = self.html + "</ol>\n" }
+        &self.closeItem()
+        if self.listKind == 1 { &self.html.push(text: "</ul>\n") }
+        if self.listKind == 2 { &self.html.push(text: "</ol>\n") }
         &self.listKind = 0
     }
 
@@ -294,27 +772,103 @@ struct Renderer {
         if self.listKind != kind {
             &self.closeBlocks()
             if kind == 1 {
-                &self.html = self.html + "<ul>\n"
+                &self.html.push(text: "<ul>\n")
             } else {
-                &self.html = self.html + "<ol>\n"
+                &self.html.push(text: "<ol>\n")
             }
             &self.listKind = kind
+        } else {
+            &self.closeItem()
         }
+        &self.html.push(text: "<li>")
+        &self.itemOpen = true
+    }
+
+    mutating func openSubList(kind: Int) {
+        &self.flushItemText()
+        if self.subListKind != kind {
+            &self.closeSubList()
+            if kind == 1 {
+                &self.html.push(text: "\n<ul>\n")
+            } else {
+                &self.html.push(text: "\n<ol>\n")
+            }
+            &self.subListKind = kind
+        } else {
+            &self.closeSubItem()
+        }
+        &self.html.push(text: "<li>")
+        &self.subItemOpen = true
+    }
+
+    mutating func uniqueSlug(plainText: String): String {
+        let base = slugifyHeading(plainText: plainText)
+        let existing = self.slugCounts.get(key: base)
+        return match existing {
+            .None => {
+                &self.slugCounts[base] = 1
+                base
+            },
+            .Some(count) => {
+                &self.slugCounts[base] = count + 1
+                base + "-" + decimalString(value: count)
+            },
+        }
+    }
+
+    mutating func renderTable(headerCells: [String], alignments: [String], bodyRows: [[String]]) {
+        &self.closeBlocks()
+        let columnCount = headerCells.count
+        &self.html.push(text: "<div class=\"table-wrap\"><table>\n<thead>\n<tr>")
+        var col = 0
+        while col < columnCount {
+            let align = if col < alignments.count { alignAttr(alignment: alignments[col]) } else { "" }
+            &self.html.push(text: "<th" + align + ">" +
+                renderInlineWithBase(text: headerCells[col], parentLinkBase: self.parentLinkBase) + "</th>")
+            col = col + 1
+        }
+        &self.html.push(text: "</tr>\n</thead>\n")
+        if bodyRows.count > 0 {
+            &self.html.push(text: "<tbody>\n")
+            var rowIndex = 0
+            while rowIndex < bodyRows.count {
+                let row = bodyRows[rowIndex]
+                &self.html.push(text: "<tr>")
+                col = 0
+                while col < columnCount {
+                    let align = if col < alignments.count { alignAttr(alignment: alignments[col]) } else { "" }
+                    let cellText = if col < row.count { row[col] } else { "" }
+                    &self.html.push(text: "<td" + align + ">" +
+                        renderInlineWithBase(text: cellText, parentLinkBase: self.parentLinkBase) + "</td>")
+                    col = col + 1
+                }
+                &self.html.push(text: "</tr>\n")
+                rowIndex = rowIndex + 1
+            }
+            &self.html.push(text: "</tbody>\n")
+        }
+        &self.html.push(text: "</table></div>\n")
     }
 
     mutating func addLine(line: String) {
         if self.inFence {
-            if startsWith(text: line, prefix: "```") {
-                &self.html = self.html + "</code></pre>\n"
+            if startsWith(text: trimWhitespace(text: line), prefix: "```") {
+                &self.html.push(text: "</code></pre>\n")
                 &self.inFence = false
             } else {
-                &self.html = self.html + escapeHtml(text: line) + "\n"
+                &self.html.push(text: escapeHtml(text: line) + "\n")
             }
             return
         }
         if startsWith(text: line, prefix: "```") {
             &self.closeBlocks()
-            &self.html = self.html + "<pre><code>"
+            let lang = parseFenceLanguage(line: line)
+            if lang.count != 0 {
+                &self.html.push(text: "<pre data-lang=\"" + escapeHtml(text: lang) + "\"><code class=\"language-" +
+                    escapeHtml(text: lang) + "\">")
+            } else {
+                &self.html.push(text: "<pre><code>")
+            }
             &self.inFence = true
             return
         }
@@ -325,26 +879,67 @@ struct Renderer {
         let level = headingLevel(line: line)
         if level != 0 {
             &self.closeBlocks()
-            let text = substring(text: line, start: level + 1, end: line.count)
+            let rawText = trimWhitespace(text: substring(text: line, start: level + 1, end: line.count))
+            let plain = stripInlineMarkdown(text: rawText)
+            let id = &self.uniqueSlug(plainText: plain)
+            &self.headings.append(element: Heading(level: level, text: plain, id: id))
             let tag = "h" + decimalString(value: level)
-            &self.html = self.html + "<" + tag + ">" + renderInline(text: text) + "</" + tag + ">\n"
+            &self.html.push(text: "<" + tag + " id=\"" + escapeHtml(text: id) + "\"><a class=\"anchor\" href=\"#" +
+                escapeHtml(text: id) + "\" aria-hidden=\"true\">#</a>" +
+                renderInlineWithBase(text: rawText, parentLinkBase: self.parentLinkBase) + "</" + tag + ">\n")
             return
         }
         if isRule(line: line) {
             &self.closeBlocks()
-            &self.html = self.html + "<hr>\n"
+            &self.html.push(text: "<hr>\n")
+            return
+        }
+        let indent = leadingIndent(line: line)
+        if self.itemOpen && indent >= 2 {
+            let trimmed = substring(text: line, start: leadingIndentBytes(line: line), end: line.count)
+            let subBullet = bulletOffset(line: trimmed)
+            if subBullet >= 0 {
+                &self.openSubList(kind: 1)
+                &self.subItemText = substring(text: trimmed, start: subBullet, end: trimmed.count)
+                return
+            }
+            let subNumbered = numberedOffset(line: trimmed)
+            if subNumbered >= 0 {
+                &self.openSubList(kind: 2)
+                &self.subItemText = substring(text: trimmed, start: subNumbered, end: trimmed.count)
+                return
+            }
+            if self.subItemOpen && indent >= 4 {
+                if self.subItemText.count == 0 {
+                    &self.subItemText = trimmed
+                } else {
+                    &self.subItemText = self.subItemText + " " + trimmed
+                }
+                return
+            }
+            if self.subListKind != 0 {
+                // Returning from a nested list back to the parent item's continuation text.
+                &self.closeSubList()
+                &self.html.push(text: "<p>" + renderInlineWithBase(text: trimmed, parentLinkBase: self.parentLinkBase) + "</p>\n")
+                return
+            }
+            if self.itemText.count == 0 {
+                &self.itemText = trimmed
+            } else {
+                &self.itemText = self.itemText + " " + trimmed
+            }
             return
         }
         let bullet = bulletOffset(line: line)
         if bullet >= 0 {
             &self.openList(kind: 1)
-            &self.html = self.html + "<li>" + renderInline(text: substring(text: line, start: bullet, end: line.count)) + "</li>\n"
+            &self.itemText = substring(text: line, start: bullet, end: line.count)
             return
         }
         let numbered = numberedOffset(line: line)
         if numbered >= 0 {
             &self.openList(kind: 2)
-            &self.html = self.html + "<li>" + renderInline(text: substring(text: line, start: numbered, end: line.count)) + "</li>\n"
+            &self.itemText = substring(text: line, start: numbered, end: line.count)
             return
         }
         let quoted = quoteOffset(line: line)
@@ -371,35 +966,94 @@ struct Renderer {
     mutating func finish() {
         &self.closeBlocks()
         if self.inFence {
-            &self.html = self.html + "</code></pre>\n"
+            &self.html.push(text: "</code></pre>\n")
             &self.inFence = false
         }
     }
 }
 
-// The HTML body for a Markdown document.
-func renderMarkdown(source: String): String {
-    var renderer = Renderer(html: "", paragraph: "", quote: "", listKind: 0, inFence: false)
+func renderMarkdownDocument(source: String, parentLinkBase: String): RenderedDocument {
+    var renderer = Renderer(
+        html: newTextBuilder(),
+        paragraph: "",
+        quote: "",
+        listKind: 0,
+        itemOpen: false,
+        itemText: "",
+        subListKind: 0,
+        subItemOpen: false,
+        subItemText: "",
+        inFence: false,
+        parentLinkBase: parentLinkBase,
+        slugCounts: [:],
+        headings: []
+    )
     let lines = splitLines(source: source)
     var index = 0
     while index < lines.count {
+        if !renderer.inFence && index + 1 < lines.count && isTableRowCandidate(line: lines[index]) {
+            let alignments = parseTableAlignments(line: lines[index + 1])
+            if alignments.count > 0 {
+                let headerCells = splitTableRow(line: lines[index])
+                if headerCells.count == alignments.count {
+                    var bodyRows: [[String]] = []
+                    var cursor = index + 2
+                    while cursor < lines.count && isTableRowCandidate(line: lines[cursor]) {
+                        &bodyRows.append(element: splitTableRow(line: lines[cursor]))
+                        cursor = cursor + 1
+                    }
+                    &renderer.renderTable(headerCells: headerCells, alignments: alignments, bodyRows: bodyRows)
+                    index = cursor
+                    continue
+                }
+            }
+        }
         &renderer.addLine(line: lines[index])
         index = index + 1
     }
     &renderer.finish()
-    return renderer.html
+
+    var title = ""
+    var hIndex = 0
+    while hIndex < renderer.headings.count {
+        if renderer.headings[hIndex].level == 1 {
+            title = renderer.headings[hIndex].text
+            break
+        }
+        hIndex = hIndex + 1
+    }
+    if title.count == 0 && renderer.headings.count > 0 {
+        title = renderer.headings[0].text
+    }
+    return RenderedDocument(html: renderer.html.build(), title: title, headings: renderer.headings)
 }
 
-// The text of the first level-one heading, or "" when the document has none.
+// The HTML body for a Markdown document.
+func renderMarkdown(source: String): String {
+    return renderMarkdownDocument(source: source, parentLinkBase: "").html
+}
+
+// The plain text of the first level-one heading, falling back to the first
+// heading of any level (used by spec chapters that start at `## §...`), or "".
 func firstHeading(source: String): String {
     let lines = splitLines(source: source)
+    var fallback = ""
+    var inFence = false
     var index = 0
     while index < lines.count {
         let line = lines[index]
-        if headingLevel(line: line) == 1 {
-            return substring(text: line, start: 2, end: line.count)
+        if startsWith(text: line, prefix: "```") {
+            inFence = !inFence
+        } else if !inFence {
+            let level = headingLevel(line: line)
+            if level == 1 {
+                return stripInlineMarkdown(text: trimWhitespace(text: substring(text: line, start: 2, end: line.count)))
+            }
+            if level > 1 && fallback.count == 0 {
+                fallback = stripInlineMarkdown(text: trimWhitespace(text: substring(text: line, start: level + 1, end: line.count)))
+            }
         }
         index = index + 1
     }
-    return ""
+    return fallback
 }

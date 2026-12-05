@@ -1,13 +1,13 @@
 ## §2 Type System
 
-**Implementation status:** this chapter includes broader type-system design.
-The executable subset is listed in
-[Implemented Language Surface](../docs/impl/supported-features.md). In particular,
-the runtime currently preserves arbitrary string bytes without enforcing the
-valid-UTF-8 invariant described below. `Result` and `Optional` are
-compiler-known builtins in this subset, not user-declared generic enums. Their
-declarations below explain the intended shape, not supported generic
-declaration syntax.
+**Implementation status:** this chapter includes broader type-system design
+(such as `Char`, tuples, `x!`, and `x?.field`). The executable subset is listed
+in [Implemented Language Surface](../docs/impl/supported-features.md). In
+particular, the runtime currently preserves arbitrary string bytes without
+enforcing the valid-UTF-8 invariant described below. `Optional`, `Result`,
+`Array`, and `Dict` are role-bound generic library declarations (§2.4–§2.6,
+§20.12.5), and user-declared generic `struct` and `enum` types are implemented
+(§20.12).
 
 ### 2.1 Primitive types
 

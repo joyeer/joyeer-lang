@@ -582,9 +582,10 @@ introduced. A call that cannot return, and a trap, are not exits.
 
 A function that only borrows, or takes `inout`, a linear value has no owning binding to end, so
 the rule does not apply to it. `defer` remains reserved. **Implementation status:** the exits,
-overwrite, statement-result, borrowed-temporary and match rules are implemented, as is committing
-named moves in array literals and enum payloads. The commit order of ordinary call arguments
-and struct initializers, and `?`/`!`/`??`/`?.` on a linear operand, are not yet implemented.
+overwrite, statement-result, borrowed-temporary, match, and `??`-rejection (§5.12) rules are
+implemented, as is committing named moves in array literals and enum payloads. The commit order
+of ordinary call arguments and struct initializers, and `?`/`!`/`?.` on a linear operand, are
+not yet implemented.
 
 ### 4.8 No reference types
 

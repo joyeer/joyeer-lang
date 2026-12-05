@@ -1,9 +1,11 @@
 import Foundation
 import System
 
-// Just enough HTTP/1.1 for a static site: one request per connection, GET and
-// HEAD only, every response closes the connection. There is no keep-alive, no
-// request body, no chunked encoding and no TLS.
+// Just enough HTTP/1.1 for a static documentation site: one request per
+// connection, GET and HEAD only, conditional ETag / 304 support, and every
+// response closes the connection. There is no keep-alive, no request body, no
+// chunked encoding and no TLS (terminate TLS at a reverse proxy such as Caddy,
+// nginx, or Azure Container Apps ingress).
 
 let maximumHeadBytes: Int = 16384
 private let headTimeoutMillis: Int = 5000
@@ -85,7 +87,22 @@ private func indexOfByte(text: String, byte: UInt8, from: Int): Int {
     return -1
 }
 
-// Parses "METHOD target HTTP/1.x" from the first line. Header fields are ignored.
+private func asciiLower(byte: UInt8): UInt8 {
+    if byte >= 65 && byte <= 90 { return byte + 32 }
+    return byte
+}
+
+private func equalsAsciiIgnoreCase(left: String, right: String): Bool {
+    if left.count != right.count { return false }
+    var index = 0
+    while index < left.count {
+        if asciiLower(byte: left[index]) != asciiLower(byte: right[index]) { return false }
+        index = index + 1
+    }
+    return true
+}
+
+// Parses "METHOD target HTTP/1.x" from the first line.
 func parseRequest(head: String): Optional<Request> {
     var lineEnd = indexOfByte(text: head, byte: 10, from: 0)
     if lineEnd < 0 { lineEnd = head.count }
@@ -104,6 +121,51 @@ func parseRequest(head: String): Optional<Request> {
         target: substring(text: line, start: firstSpace + 1, end: secondSpace)))
 }
 
+// Returns the trimmed value of the first header matching `name` (ASCII
+// case-insensitive), or .None if absent.
+func findHeader(head: String, name: String): Optional<String> {
+    let firstEnd = indexOfByte(text: head, byte: 10, from: 0)
+    if firstEnd < 0 { return .None }
+    var lineStart = firstEnd + 1
+    while lineStart < head.count {
+        var lineEnd = indexOfByte(text: head, byte: 10, from: lineStart)
+        if lineEnd < 0 { lineEnd = head.count }
+        var contentEnd = lineEnd
+        if contentEnd > lineStart && head[contentEnd - 1] == 13 { contentEnd = contentEnd - 1 }
+        if contentEnd == lineStart { break }
+        let line = substring(text: head, start: lineStart, end: contentEnd)
+        let colon = indexOfByte(text: line, byte: 58, from: 0)
+        if colon > 0 {
+            let headerName = trimWhitespace(text: substring(text: line, start: 0, end: colon))
+            if equalsAsciiIgnoreCase(left: headerName, right: name) {
+                return .Some(trimWhitespace(text: substring(text: line, start: colon + 1, end: line.count)))
+            }
+        }
+        lineStart = lineEnd + 1
+    }
+    return .None
+}
+
+// True when an `If-None-Match` header matches `etag` (exact, weak, comma-list, or `*`).
+func etagMatches(headerValue: String, etag: String): Bool {
+    let trimmed = trimWhitespace(text: headerValue)
+    if trimmed == "*" { return true }
+    var start = 0
+    var index = 0
+    while index <= trimmed.count {
+        if index == trimmed.count || trimmed[index] == 44 {
+            var token = trimWhitespace(text: substring(text: trimmed, start: start, end: index))
+            if startsWith(text: token, prefix: "W/") || startsWith(text: token, prefix: "w/") {
+                token = substring(text: token, start: 2, end: token.count)
+            }
+            if token == etag { return true }
+            start = index + 1
+        }
+        index = index + 1
+    }
+    return false
+}
+
 // `extraHeaders` is zero or more complete "Name: value\r\n" lines. With
 // `sendBody` false (HEAD) the headers still describe the body that GET would send.
 func httpResponse(status: Int, reason: String, contentType: String, body: String,
@@ -113,7 +175,19 @@ func httpResponse(status: Int, reason: String, contentType: String, body: String
     head = head + "Content-Length: " + decimalString(value: body.count) + "\r\n"
     head = head + "Connection: close\r\n"
     head = head + "X-Content-Type-Options: nosniff\r\n"
+    head = head + "Referrer-Policy: strict-origin-when-cross-origin\r\n"
+    if startsWith(text: contentType, prefix: "text/html") {
+        head = head + "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'self'; form-action 'none'; frame-ancestors 'none'\r\n"
+    }
     head = head + extraHeaders + "\r\n"
     if sendBody { return head + body }
+    return head
+}
+
+func httpNotModified(extraHeaders: String): String {
+    var head = "HTTP/1.1 304 Not Modified\r\n"
+    head = head + "Connection: close\r\n"
+    head = head + "X-Content-Type-Options: nosniff\r\n"
+    head = head + extraHeaders + "\r\n"
     return head
 }

@@ -130,8 +130,8 @@ module. For every module, independent of the target:
   type, as are `[T]` and `Array<T>`, `T?` and `Optional<T>`, and `[K: V]` and
   `Dict<K, V>`; an omitted access effect is `borrowing`. A module-qualified
   spelling is a different spelling from an unqualified one. Parameter internal names and bodies may differ.
-  Default argument values would be part of the signature if they were
-  supported.
+  Default parameter values (§3.2.5) are not currently compared across `@platform`
+  variants.
 - A variant's name must not also name a struct, enum, or top-level constant
   of the same scope, since that declaration exists on every platform.
 
