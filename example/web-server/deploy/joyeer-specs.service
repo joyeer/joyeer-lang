@@ -12,6 +12,7 @@ Environment=BIND_ADDRESS=127.0.0.1
 Environment=PORT=8080
 Environment=WORKERS=8
 Environment=PARENT_BASE_URL=https://github.com/joyeer/joyeer-lang/blob/main
+Environment=REPO_URL=https://github.com/joyeer/joyeer-lang
 ExecStart=/opt/joyeer-specs/web-server
 Restart=always
 RestartSec=2

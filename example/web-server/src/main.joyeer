@@ -16,6 +16,7 @@ struct Settings {
     let workers: Int
     let title: String
     let parentLinkBase: String
+    let repoUrl: String
     let showHelp: Bool
 }
 
@@ -69,13 +70,14 @@ private func readEnv(name: String): Optional<String> {
 
 private func usage(): String {
     return "usage: web-server [site-directory] [--address a.b.c.d] [--port n] [--workers n]\n" +
-        "                  [--title text] [--parent-base-url url]\n" +
+        "                  [--title text] [--parent-base-url url] [--repo-url url]\n" +
         "  site-directory      folder of .md files (env: SITE_ROOT, default: site)\n" +
         "  --address           IPv4 address to listen on (env: BIND_ADDRESS, default: 127.0.0.1)\n" +
         "  --port              TCP port, 0 picks a free one (env: PORT/WEBSITES_PORT, default: 8080)\n" +
         "  --workers           number of worker tasks, 1 to 64 (env: WORKERS, default: 4)\n" +
         "  --title             site title override (env: SITE_TITLE, default: index/README heading)\n" +
-        "  --parent-base-url   base URL for rewriting ../ links (env: PARENT_BASE_URL)"
+        "  --parent-base-url   base URL for rewriting ../ links (env: PARENT_BASE_URL)\n" +
+        "  --repo-url          repository URL shown in the header (env: REPO_URL)"
 }
 
 private func parseArguments(args: [String]): Result<Settings, String> {
@@ -110,6 +112,7 @@ private func parseArguments(args: [String]): Result<Settings, String> {
     }
     var title = match readEnv(name: "SITE_TITLE") { .Some(v) => v, .None => "", }
     var parentLinkBase = match readEnv(name: "PARENT_BASE_URL") { .Some(v) => v, .None => "", }
+    var repoUrl = match readEnv(name: "REPO_URL") { .Some(v) => v, .None => "", }
 
     var sawRoot = false
     var index = 0
@@ -117,10 +120,10 @@ private func parseArguments(args: [String]): Result<Settings, String> {
         let option = args[index]
         if option == "--help" || option == "-h" {
             return .Ok(Settings(root: root, address: address, port: port, workers: workers,
-                title: title, parentLinkBase: parentLinkBase, showHelp: true))
+                title: title, parentLinkBase: parentLinkBase, repoUrl: repoUrl, showHelp: true))
         }
         if option == "--address" || option == "--port" || option == "--workers" ||
-            option == "--title" || option == "--parent-base-url" {
+            option == "--title" || option == "--parent-base-url" || option == "--repo-url" {
             if index + 1 >= args.count { return .Err(option + " needs a value") }
             let valueText = args[index + 1]
             if option == "--address" {
@@ -129,6 +132,8 @@ private func parseArguments(args: [String]): Result<Settings, String> {
                 title = valueText
             } else if option == "--parent-base-url" {
                 parentLinkBase = valueText
+            } else if option == "--repo-url" {
+                repoUrl = valueText
             } else if option == "--workers" {
                 match parsePort(text: valueText) {
                     .Some(value) => {
@@ -154,7 +159,7 @@ private func parseArguments(args: [String]): Result<Settings, String> {
         }
     }
     return .Ok(Settings(root: root, address: address, port: port, workers: workers,
-        title: title, parentLinkBase: parentLinkBase, showHelp: false))
+        title: title, parentLinkBase: parentLinkBase, repoUrl: repoUrl, showHelp: false))
 }
 
 private func readPage(path: String): Result<String, FileSystemError> {
@@ -413,7 +418,7 @@ private func run(settings: Settings, site: SiteConfig): Result<Int, NetworkError
 
 func main(args: [String]): Int {
     var settings = Settings(root: "site", address: "127.0.0.1", port: 8080, workers: defaultWorkers,
-        title: "", parentLinkBase: "", showHelp: false)
+        title: "", parentLinkBase: "", repoUrl: "", showHelp: false)
     var invalid = false
     match parseArguments(args: args) {
         .Ok(parsed) => { settings = parsed },
@@ -443,7 +448,8 @@ func main(args: [String]): Int {
 
     let nav = discoverNavigation(root: settings.root)
     let title = if settings.title.count != 0 { settings.title } else { inferSiteTitle(nav: nav) }
-    let site = SiteConfig(root: settings.root, title: title, parentLinkBase: settings.parentLinkBase, nav: nav)
+    let site = SiteConfig(root: settings.root, title: title, parentLinkBase: settings.parentLinkBase,
+        repoUrl: settings.repoUrl, nav: nav)
 
     var status = 1
     match run(settings: settings, site: site) {
