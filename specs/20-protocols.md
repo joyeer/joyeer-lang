@@ -30,12 +30,12 @@ them useful.
 | `protocol` declarations with method requirements | Associated types |
 | Conformance by `extension Type: Protocol` | Default method implementations |
 | Generic **top-level functions** with `<T: P & Q>` | Protocol inheritance/refinement |
-| `Self` in requirements | Initializer, static, property, and subscript requirements |
+| Generic `struct`s, `enum`s, and extensions (§20.12) | Generic methods, `where` clauses, and conditional conformance |
+| `Self` in requirements and type bodies | Initializer, static, property, and subscript requirements |
 | Static dispatch by monomorphization | Existential values (`any P`), dynamic dispatch |
-| Builtin marker protocol `Copyable` | Generic structs, enums, methods, and extensions |
-| Orphan rule for conformances | Operator-backed `Comparable` and `Display` |
+| Builtin marker protocol `Copyable` | Operator-backed `Comparable`, `Display`, and `Hashable` |
+| Orphan rule for conformances | Explicit type arguments at call sites |
 | `Equatable`, the protocol of `==` and `!=` (§20.13) | |
-| | Explicit type arguments at call sites |
 
 ### 20.2 Protocol declarations
 

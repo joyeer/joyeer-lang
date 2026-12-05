@@ -137,8 +137,9 @@ subscripts, protocol requirements and C bindings may not
 (`type-checking.invalid-generic-declaration`; a method's message names the
 deferred generic methods of §20.10), and there are no `where` clauses. A
 `struct` or `enum` may declare type parameters (§3.3, §3.4, §20.12), and its
-methods use them. The generic *containers* `Array`, `Dict`, `Optional` and
-`Result` remain built-ins. Operator protocols such as `Comparable` are reserved (§20.10).
+methods use them. The generic *containers* `Array`, `Dict`, `Optional`, and
+`Result` are role-bound library declarations (§2.4–§2.6, §20.12.5). Operator
+protocols such as `Comparable` are reserved (§20.10).
 
 #### 3.2.4 Method receiver effects
 
@@ -475,8 +476,10 @@ deinit_decl     ::= 'deinit' '(' ')' block
 #### 3.7.1 `deinit` rules (provisional)
 
 **Implementation status:** implemented for structs (parser through the native backend; see
-[supported features](../docs/impl/supported-features.md)). Not implemented: `deinit` on an `enum`, `init`
-declarations, and moving a noncopyable value out of a `match` binding or an array. These rules fix the first implementation
+[supported features](../docs/impl/supported-features.md)), including moving a
+noncopyable payload out of a `match` (§7.1.2) and removing one from an array
+with `Array.removeLast()` (§2.6.2). Not implemented: `deinit` on an `enum` and
+`init` declarations. These rules fix the first implementation
 ([decision 0015](../docs/decisions/0015-noncopyable-and-linear-types.md)): `deinit` for
 structs, so that a handle can close the resource it owns. `init` declarations stay
 unimplemented, and a struct with a `deinit` is constructed with its memberwise
@@ -517,11 +520,10 @@ not supported. See §12 for module rules.
 
 ### 3.9 `self` and `Self`
 
-**Implementation status:** implemented for non-generic methods of structs and
-enums and for extensions of such types in the same module. In a generic type
-and its extensions `Self` means `Name<A, B>` with the header's parameters
-(§20.12); that is specified, not yet implemented. Implicit-`self` field
-access is not implemented: write `self.field`. See
+**Implementation status:** implemented for methods of concrete and generic
+structs and enums, and for their same-module extensions (§20.12, where `Self`
+means `Name<A, B>` with the header's parameters). Implicit-`self` field access
+is not implemented: write `self.field`. See
 [methods](../docs/impl/methods.md).
 
 `self` and `Self` are keywords (§1.4) and cannot be declared as identifiers.

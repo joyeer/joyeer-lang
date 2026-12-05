@@ -1,8 +1,9 @@
 import Foundation
 import System
 
-// Maps a request target to a Markdown file under the site root, and wraps
-// rendered pages in an HTML document.
+// Maps a request target to a Markdown file under the site root, builds chapter
+// navigation from top-level Markdown files, and wraps rendered pages in a
+// self-contained responsive documentation layout.
 //
 // The mapping is a whitelist, not a filter: a target is served only when it is
 // absolute, every path segment is nonempty (except a trailing slash) and made
@@ -14,6 +15,23 @@ import System
 // site root free of links that point outside it.
 
 private let slash: UInt8 = 47
+
+struct NavItem {
+    let title: String
+    let href: String
+}
+
+struct ResolvedPage {
+    let filePath: String
+    let canonicalHref: String
+}
+
+struct SiteConfig {
+    let root: String
+    let title: String
+    let parentLinkBase: String
+    let nav: [NavItem]
+}
 
 private func isNameByte(byte: UInt8): Bool {
     return (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) ||
@@ -31,7 +49,7 @@ private func isSafeSegment(segment: String): Bool {
 }
 
 // The path part of a target: everything before the first '?' or '#'.
-private func pathOnly(target: String): String {
+func requestPathOnly(target: String): String {
     var index = 0
     while index < target.count && target[index] != 63 && target[index] != 35 { index = index + 1 }
     return substring(text: target, start: 0, end: index)
@@ -67,6 +85,19 @@ private func joinParts(root: String, parts: [String], count: Int): Optional<Stri
     return .Some(path)
 }
 
+private func joinHref(parts: [String], count: Int, trailingSlash: Bool): String {
+    var out = newTextBuilder()
+    &out.push(text: "/")
+    var index = 0
+    while index < count {
+        if index > 0 { &out.push(text: "/") }
+        &out.push(text: parts[index])
+        index = index + 1
+    }
+    if trailingSlash && count > 0 { &out.push(text: "/") }
+    return out.build()
+}
+
 private func isRegularFile(path: String): Bool {
     return match fileKind(path: path) {
         .Ok(kind) => match kind {
@@ -77,15 +108,19 @@ private func isRegularFile(path: String): Bool {
     }
 }
 
-// The path of the Markdown file that serves `target`, or .None when the target
-// is unsafe or names no page.
+private func appendCandidate(candidates: inout [ResolvedPage], filePath: String, href: String) {
+    &candidates.append(element: ResolvedPage(filePath: filePath, canonicalHref: href))
+}
+
+// Resolves `target` to a regular Markdown file under `root` and its canonical
+// navigation URL, or .None when the target is unsafe or names no page.
 //
-//   /            root/index.md
-//   /about       root/about.md, else root/about/index.md
-//   /docs/       root/docs/index.md
+//   /            root/index.md, else root/README.md
+//   /about       root/about.md, else root/about/index.md, else root/about/README.md
+//   /docs/       root/docs/index.md, else root/docs/README.md
 //   /about.md    root/about.md
-func resolvePage(root: String, target: String): Optional<String> {
-    let path = pathOnly(target: target)
+func resolvePageTarget(root: String, target: String): Optional<ResolvedPage> {
+    let path = requestPathOnly(target: target)
     if path.count == 0 || path[0] != slash { return .None }
     let parts = splitPath(path: substring(text: path, start: 1, end: path.count))
     let last = parts.count - 1
@@ -97,28 +132,41 @@ func resolvePage(root: String, target: String): Optional<String> {
     }
     if parts[last].count != 0 && !isSafeSegment(segment: parts[last]) { return .None }
 
-    var candidates: [String] = []
+    var candidates: [ResolvedPage] = []
     if parts[last].count == 0 {
+        let dirHref = joinHref(parts: parts, count: last, trailingSlash: true)
         match joinParts(root: root, parts: parts, count: last) {
             .Some(directory) => {
                 match joinPath(base: directory, path: "index.md") {
-                    .Ok(file) => { &candidates.append(element: file) },
+                    .Ok(file) => { appendCandidate(candidates: &candidates, filePath: file, href: dirHref) },
+                    .Err(_) => { },
+                }
+                match joinPath(base: directory, path: "README.md") {
+                    .Ok(file) => { appendCandidate(candidates: &candidates, filePath: file, href: dirHref) },
                     .Err(_) => { },
                 }
             },
             .None => { },
         }
     } else if endsWith(text: parts[last], suffix: ".md") {
+        let isRootIndex = parts.count == 1 && (parts[0] == "index.md" || parts[0] == "README.md")
+        let href = if isRootIndex { "/" } else { joinHref(parts: parts, count: parts.count, trailingSlash: false) }
         match joinParts(root: root, parts: parts, count: parts.count) {
-            .Some(file) => { &candidates.append(element: file) },
+            .Some(file) => { appendCandidate(candidates: &candidates, filePath: file, href: href) },
             .None => { },
         }
     } else {
+        let fileHref = joinHref(parts: parts, count: parts.count, trailingSlash: false) + ".md"
+        let dirHref = joinHref(parts: parts, count: parts.count, trailingSlash: true)
         match joinParts(root: root, parts: parts, count: parts.count) {
             .Some(base) => {
-                &candidates.append(element: base + ".md")
+                appendCandidate(candidates: &candidates, filePath: base + ".md", href: fileHref)
                 match joinPath(base: base, path: "index.md") {
-                    .Ok(file) => { &candidates.append(element: file) },
+                    .Ok(file) => { appendCandidate(candidates: &candidates, filePath: file, href: dirHref) },
+                    .Err(_) => { },
+                }
+                match joinPath(base: base, path: "README.md") {
+                    .Ok(file) => { appendCandidate(candidates: &candidates, filePath: file, href: dirHref) },
                     .Err(_) => { },
                 }
             },
@@ -128,30 +176,301 @@ func resolvePage(root: String, target: String): Optional<String> {
 
     var next = 0
     while next < candidates.count {
-        if isRegularFile(path: candidates[next]) { return .Some(candidates[next]) }
+        if isRegularFile(path: candidates[next].filePath) { return .Some(candidates[next]) }
         next = next + 1
     }
     return .None
 }
 
-// A complete HTML document around an already-escaped body.
-func htmlPage(title: String, body: String): String {
-    var page = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
-    page = page + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
-    page = page + "<title>" + escapeHtml(text: title) + "</title>\n<style>\n"
-    page = page + ":root { color-scheme: light dark; }\n"
-    page = page + "body { font: 1.05rem/1.6 system-ui, sans-serif; max-width: 42rem; margin: 2rem auto; padding: 0 1rem; }\n"
-    page = page + "pre { overflow-x: auto; padding: 1rem; background: rgba(127,127,127,.15); border-radius: .4rem; }\n"
-    page = page + "code { font-family: ui-monospace, Consolas, monospace; }\n"
-    page = page + "blockquote { margin-left: 0; padding-left: 1rem; border-left: .25rem solid rgba(127,127,127,.5); }\n"
-    page = page + "footer { margin-top: 3rem; font-size: .85rem; opacity: .7; }\n"
-    page = page + "</style>\n</head>\n<body>\n<nav><a href=\"/\">Home</a></nav>\n<main>\n"
-    page = page + body
-    page = page + "</main>\n<footer>Served by a Joyeer program.</footer>\n</body>\n</html>\n"
-    return page
+func resolvePage(root: String, target: String): Optional<String> {
+    return match resolvePageTarget(root: root, target: target) {
+        .Some(resolved) => .Some(resolved.filePath),
+        .None => .None,
+    }
 }
 
-func errorPage(status: Int, message: String): String {
+private func compareAscii(left: String, right: String): Int {
+    let limit = if left.count < right.count { left.count } else { right.count }
+    var index = 0
+    while index < limit {
+        if left[index] < right[index] { return -1 }
+        if left[index] > right[index] { return 1 }
+        index = index + 1
+    }
+    if left.count < right.count { return -1 }
+    if left.count > right.count { return 1 }
+    return 0
+}
+
+private func sortStrings(values: inout [String]) {
+    var index = 1
+    while index < values.count {
+        let current = values[index]
+        var pos = index - 1
+        while pos >= 0 && compareAscii(left: values[pos], right: current) > 0 {
+            &values[pos + 1] = values[pos]
+            pos = pos - 1
+        }
+        &values[pos + 1] = current
+        index = index + 1
+    }
+}
+
+private func labelForFile(root: String, name: String): String {
+    let fallback = if endsWith(text: name, suffix: ".md") && name.count > 3 {
+        substring(text: name, start: 0, end: name.count - 3)
+    } else {
+        name
+    }
+    match joinPath(base: root, path: name) {
+        .Ok(fullPath) => {
+            match readFilePrefix(path: fullPath, maximumBytes: 8192) {
+                .Ok(prefix) => {
+                    let heading = firstHeading(source: prefix)
+                    if heading.count != 0 { return heading }
+                },
+                .Err(_) => { },
+            }
+        },
+        .Err(_) => { },
+    }
+    return fallback
+}
+
+// Scans top-level `.md` files in `root` once at startup to build sidebar
+// navigation. `index.md` (or `README.md`) is pinned first at `/`; remaining
+// files follow in deterministic byte order (matching `00-...`, `01-...`,
+// `appendix-a-...`).
+func discoverNavigation(root: String): [NavItem] {
+    var nav: [NavItem] = []
+    let listed: [String] = match listDirectory(path: root) {
+        .Ok(names) => names,
+        .Err(_) => [],
+    }
+    var hasIndex = false
+    var hasReadme = false
+    var others: [String] = []
+    var index = 0
+    while index < listed.count {
+        let name = listed[index]
+        if isSafeSegment(segment: name) && endsWith(text: name, suffix: ".md") {
+            match joinPath(base: root, path: name) {
+                .Ok(fullPath) => {
+                    if isRegularFile(path: fullPath) {
+                        if name == "index.md" {
+                            hasIndex = true
+                        } else if name == "README.md" {
+                            hasReadme = true
+                        } else {
+                            &others.append(element: name)
+                        }
+                    }
+                },
+                .Err(_) => { },
+            }
+        }
+        index = index + 1
+    }
+
+    if hasIndex {
+        &nav.append(element: NavItem(title: labelForFile(root: root, name: "index.md"), href: "/"))
+    } else if hasReadme {
+        &nav.append(element: NavItem(title: labelForFile(root: root, name: "README.md"), href: "/"))
+    }
+
+    sortStrings(values: &others)
+    index = 0
+    while index < others.count {
+        let name = others[index]
+        &nav.append(element: NavItem(title: labelForFile(root: root, name: name), href: "/" + name))
+        index = index + 1
+    }
+    return nav
+}
+
+func inferSiteTitle(nav: borrowing [NavItem]): String {
+    if nav.count > 0 && nav[0].href == "/" && nav[0].title.count != 0 {
+        return nav[0].title
+    }
+    return "Documentation"
+}
+
+private func buildNavLinksHtml(nav: borrowing [NavItem], currentHref: String): String {
+    var out = newTextBuilder()
+    &out.push(text: "<ul class=\"nav-list\">\n")
+    var index = 0
+    while index < nav.count {
+        let item = nav[index]
+        let active = item.href == currentHref
+        if active {
+            &out.push(text: "<li><a class=\"active\" aria-current=\"page\" href=\"" +
+                escapeHtml(text: item.href) + "\">" + escapeHtml(text: item.title) + "</a></li>\n")
+        } else {
+            &out.push(text: "<li><a href=\"" + escapeHtml(text: item.href) + "\">" +
+                escapeHtml(text: item.title) + "</a></li>\n")
+        }
+        index = index + 1
+    }
+    &out.push(text: "</ul>\n")
+    return out.build()
+}
+
+private func buildTocHtml(headings: borrowing [Heading]): String {
+    var items: [Heading] = []
+    var index = 0
+    while index < headings.count {
+        let h = headings[index]
+        if (h.level == 2 || h.level == 3) && !(index == 0 && h.level <= 2) {
+            &items.append(element: h)
+        }
+        index = index + 1
+    }
+    if items.count < 3 { return "" }
+    var out = newTextBuilder()
+    &out.push(text: "<details class=\"toc\">\n<summary>On this page (" + decimalString(value: items.count) + " sections)</summary>\n<ul>\n")
+    index = 0
+    while index < items.count {
+        let item = items[index]
+        let cls = if item.level == 3 { " class=\"toc-sub\"" } else { "" }
+        &out.push(text: "<li" + cls + "><a href=\"#" + escapeHtml(text: item.id) + "\">" +
+            escapeHtml(text: item.text) + "</a></li>\n")
+        index = index + 1
+    }
+    &out.push(text: "</ul>\n</details>\n")
+    return out.build()
+}
+
+private func buildPagerHtml(nav: borrowing [NavItem], currentHref: String): String {
+    if nav.count < 2 { return "" }
+    var currentIndex = -1
+    var index = 0
+    while index < nav.count {
+        if nav[index].href == currentHref {
+            currentIndex = index
+            break
+        }
+        index = index + 1
+    }
+    if currentIndex < 0 { return "" }
+    var out = newTextBuilder()
+    &out.push(text: "<nav class=\"pager\" aria-label=\"Chapter navigation\">\n")
+    if currentIndex > 0 {
+        let prev = nav[currentIndex - 1]
+        &out.push(text: "<a class=\"pager-prev\" href=\"" + escapeHtml(text: prev.href) +
+            "\"><span class=\"pager-label\">Previous</span><span class=\"pager-title\">" +
+            escapeHtml(text: prev.title) + "</span></a>\n")
+    } else {
+        &out.push(text: "<span></span>\n")
+    }
+    if currentIndex + 1 < nav.count {
+        let next = nav[currentIndex + 1]
+        &out.push(text: "<a class=\"pager-next\" href=\"" + escapeHtml(text: next.href) +
+            "\"><span class=\"pager-label\">Next</span><span class=\"pager-title\">" +
+            escapeHtml(text: next.title) + "</span></a>\n")
+    }
+    &out.push(text: "</nav>\n")
+    return out.build()
+}
+
+private func stylesheet(): String {
+    var css = newTextBuilder()
+    &css.push(text: ":root{color-scheme:light dark;--bg:#ffffff;--surface:#f6f8fa;--border:#d8dee4;--text:#1f2328;--muted:#59636e;--accent:#0969da;--accent-bg:#ddf4ff;--code-bg:#f3f4f6;--pre-bg:#f6f8fa}\n")
+    &css.push(text: "@media(prefers-color-scheme:dark){:root{--bg:#0d1117;--surface:#161b22;--border:#30363d;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--accent-bg:rgba(56,139,253,.15);--code-bg:#1c2128;--pre-bg:#161b22}}\n")
+    &css.push(text: "*{box-sizing:border-box}\n")
+    &css.push(text: "html{scroll-behavior:smooth}\n")
+    &css.push(text: "body{margin:0;background:var(--bg);color:var(--text);font:16px/1.65 -apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif}\n")
+    &css.push(text: "a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}\n")
+    &css.push(text: ".topbar{position:sticky;top:0;z-index:10;background:var(--bg);border-bottom:1px solid var(--border);padding:.75rem 1.25rem;display:flex;align-items:center;justify-content:space-between;gap:1rem}\n")
+    &css.push(text: ".brand{font-weight:700;font-size:1rem;color:var(--text);text-decoration:none}.brand:hover{color:var(--accent);text-decoration:none}\n")
+    &css.push(text: ".layout{display:grid;grid-template-columns:280px minmax(0,1fr);max-width:80rem;margin:0 auto}\n")
+    &css.push(text: ".layout.no-sidebar{grid-template-columns:minmax(0,1fr);max-width:52rem}\n")
+    &css.push(text: ".sidebar{border-right:1px solid var(--border);padding:1.25rem .75rem 2rem;position:sticky;top:3.1rem;height:calc(100vh - 3.1rem);overflow-y:auto}\n")
+    &css.push(text: ".nav-list{list-style:none;margin:0;padding:0}\n")
+    &css.push(text: ".nav-list li{margin:.1rem 0}\n")
+    &css.push(text: ".nav-list a{display:block;padding:.35rem .65rem;border-radius:.375rem;color:var(--text);font-size:.9rem;line-height:1.35}\n")
+    &css.push(text: ".nav-list a:hover{background:var(--surface);text-decoration:none}\n")
+    &css.push(text: ".nav-list a.active{background:var(--accent-bg);color:var(--accent);font-weight:600}\n")
+    &css.push(text: ".mobile-nav{display:none;border-bottom:1px solid var(--border);background:var(--surface);padding:.5rem 1.25rem}\n")
+    &css.push(text: ".mobile-nav summary{cursor:pointer;font-weight:600;font-size:.92rem;color:var(--text)}\n")
+    &css.push(text: ".mobile-nav .nav-list{margin-top:.5rem}\n")
+    &css.push(text: "main{min-width:0;padding:2rem 2.5rem 3.5rem;max-width:56rem}\n")
+    &css.push(text: "h1,h2,h3,h4,h5,h6{margin-top:1.8em;margin-bottom:.6em;line-height:1.25;scroll-margin-top:4.2rem}\n")
+    &css.push(text: "main>h1:first-child,main>h2:first-child{margin-top:0}\n")
+    &css.push(text: "h1{font-size:2rem;border-bottom:1px solid var(--border);padding-bottom:.35rem}\n")
+    &css.push(text: "h2{font-size:1.5rem;border-bottom:1px solid var(--border);padding-bottom:.25rem}\n")
+    &css.push(text: "h3{font-size:1.2rem}h4{font-size:1.05rem}\n")
+    &css.push(text: ".anchor{float:left;margin-left:-1.1em;padding-right:.25em;color:var(--muted);opacity:0;text-decoration:none;font-weight:400}\n")
+    &css.push(text: "h1:hover .anchor,h2:hover .anchor,h3:hover .anchor,h4:hover .anchor,.anchor:focus{opacity:1;text-decoration:none}\n")
+    &css.push(text: "code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.88em;background:var(--code-bg);padding:.15em .35em;border-radius:.25rem}\n")
+    &css.push(text: "pre{position:relative;overflow-x:auto;padding:1rem 1.1rem;background:var(--pre-bg);border:1px solid var(--border);border-radius:.5rem;line-height:1.5}\n")
+    &css.push(text: "pre[data-lang]::before{content:attr(data-lang);position:absolute;top:.35rem;right:.6rem;font:600 .7rem/1 system-ui,sans-serif;text-transform:uppercase;color:var(--muted)}\n")
+    &css.push(text: "pre code{background:none;padding:0;font-size:.86rem}\n")
+    &css.push(text: "blockquote{margin:1rem 0;padding:.5rem 1rem;border-left:.25rem solid var(--accent);background:var(--surface);border-radius:0 .375rem .375rem 0}\n")
+    &css.push(text: "blockquote p{margin:.25rem 0}\n")
+    &css.push(text: "hr{border:0;border-top:1px solid var(--border);margin:2rem 0}\n")
+    &css.push(text: ".table-wrap{overflow-x:auto;margin:1.1rem 0}\n")
+    &css.push(text: "table{border-collapse:collapse;width:100%;font-size:.93rem}\n")
+    &css.push(text: "th,td{border:1px solid var(--border);padding:.45rem .7rem;text-align:left;vertical-align:top}\n")
+    &css.push(text: "thead th{background:var(--surface);font-weight:600}\n")
+    &css.push(text: "tbody tr:nth-child(even){background:rgba(127,127,127,.04)}\n")
+    &css.push(text: "ul,ol{padding-left:1.5rem}li{margin:.3rem 0}li>ul,li>ol{margin:.25rem 0}\n")
+    &css.push(text: ".toc{margin:0 0 1.5rem;padding:.65rem .9rem;background:var(--surface);border:1px solid var(--border);border-radius:.5rem;font-size:.9rem}\n")
+    &css.push(text: ".toc summary{cursor:pointer;font-weight:600;color:var(--muted)}\n")
+    &css.push(text: ".toc ul{list-style:none;padding-left:0;margin:.5rem 0 0}.toc li{margin:.2rem 0}.toc li.toc-sub{padding-left:1rem}\n")
+    &css.push(text: ".pager{display:grid;grid-template-columns:1fr 1fr;gap:1rem;margin-top:2.5rem;padding-top:1.5rem;border-top:1px solid var(--border)}\n")
+    &css.push(text: ".pager a{display:flex;flex-direction:column;padding:.75rem 1rem;border:1px solid var(--border);border-radius:.5rem;text-decoration:none}\n")
+    &css.push(text: ".pager a:hover{border-color:var(--accent);background:var(--surface);text-decoration:none}\n")
+    &css.push(text: ".pager-next{text-align:right}.pager-label{font-size:.78rem;color:var(--muted)}.pager-title{font-weight:600;color:var(--text)}\n")
+    &css.push(text: "footer{margin-top:2.5rem;padding-top:1rem;border-top:1px solid var(--border);font-size:.82rem;color:var(--muted)}\n")
+    &css.push(text: "@media(max-width:860px){.layout{grid-template-columns:minmax(0,1fr)}.sidebar{display:none}.mobile-nav{display:block}main{padding:1.25rem 1rem 2.5rem}.pager{grid-template-columns:1fr}}\n")
+    return css.build()
+}
+
+// Wraps an already-escaped HTML body in the documentation layout.
+func renderDocPage(site: SiteConfig, pageTitle: String, body: String, headings: borrowing [Heading],
+    currentHref: String): String {
+    let fullTitle = if pageTitle.count == 0 || pageTitle == site.title {
+        site.title
+    } else {
+        pageTitle + " — " + site.title
+    }
+    let hasSidebar = site.nav.count > 1
+    let navHtml = if hasSidebar { buildNavLinksHtml(nav: site.nav, currentHref: currentHref) } else { "" }
+    let tocHtml = buildTocHtml(headings: headings)
+    let pagerHtml = buildPagerHtml(nav: site.nav, currentHref: currentHref)
+
+    var page = newTextBuilder()
+    &page.push(text: "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
+    &page.push(text: "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
+    &page.push(text: "<link rel=\"icon\" href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230969da'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='system-ui,sans-serif' font-size='18' font-weight='700' fill='white'%3EJ%3C/text%3E%3C/svg%3E\">\n")
+    &page.push(text: "<title>" + escapeHtml(text: fullTitle) + "</title>\n<style>\n")
+    &page.push(text: stylesheet())
+    &page.push(text: "</style>\n</head>\n<body>\n")
+    &page.push(text: "<header class=\"topbar\"><a class=\"brand\" href=\"/\">" +
+        escapeHtml(text: site.title) + "</a></header>\n")
+    if hasSidebar {
+        &page.push(text: "<details class=\"mobile-nav\"><summary>Chapters</summary>\n" + navHtml + "</details>\n")
+        &page.push(text: "<div class=\"layout\">\n<aside class=\"sidebar\" aria-label=\"Documentation navigation\">\n" +
+            navHtml + "</aside>\n")
+    } else {
+        &page.push(text: "<div class=\"layout no-sidebar\">\n")
+    }
+    &page.push(text: "<main>\n")
+    if tocHtml.count != 0 { &page.push(text: tocHtml) }
+    &page.push(text: body)
+    if pagerHtml.count != 0 { &page.push(text: pagerHtml) }
+    &page.push(text: "<footer>Served by Joyeer.</footer>\n</main>\n</div>\n</body>\n</html>\n")
+    return page.build()
+}
+
+func htmlPage(title: String, body: String): String {
+    let defaultSite = SiteConfig(root: "", title: title, parentLinkBase: "", nav: [])
+    return renderDocPage(site: defaultSite, pageTitle: title, body: body, headings: [], currentHref: "")
+}
+
+func errorPage(site: SiteConfig, status: Int, message: String): String {
     let title = decimalString(value: status) + " " + message
-    return htmlPage(title: title, body: "<h1>" + escapeHtml(text: title) + "</h1>\n")
+    let body = "<h1>" + escapeHtml(text: title) + "</h1>\n<p><a href=\"/\">Back to " +
+        escapeHtml(text: site.title) + "</a></p>\n"
+    return renderDocPage(site: site, pageTitle: title, body: body, headings: [], currentHref: "")
 }

@@ -5,8 +5,10 @@ the broader language design. It does not introduce a public pointer or
 general-purpose unsafe system.
 
 **Implementation status:** the authorized native implementation supports
-both annotations, bodyless imports, C-callable scalar exports, all §19.4 mappings,
-and the restricted buffer imports in §19.4.3.
+`@c_extern`, `@c_export`, and `@c_data`, bodyless imports, C-callable scalar
+exports, all §19.4 scalar mappings, restricted buffer imports (§19.4.3), bare
+byte pointers (§19.4.4), compiler intrinsics (§19.4.5), and core-unit rules
+(§19.4.7).
 The example in §19.2 requires an explicitly authorized compilation context;
 it is not an ordinary application program. Native platform acceptance is
 recorded in the [C binding implementation](../docs/impl/c-interop.md).

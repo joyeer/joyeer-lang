@@ -330,7 +330,7 @@ shell-script interpretation remain deferred. See §21.6 for the task restriction
 zero, unsuccessful completion or launch/wait failure to one, and invalid CLI
 usage to two. It reports the original child status or platform error rather
 than truncating it to fit its own entry result. This tool policy is detailed in
-[fern status and diagnostics](../docs/impl/fern.md#status-and-diagnostics);
+[fern manifest validation and diagnostics](../docs/impl/fern.md#3-manifest-validation-and-diagnostics);
 it is not a restriction on the language's `ProcessStatus` contract.
 
 ### 18.4 Standard error

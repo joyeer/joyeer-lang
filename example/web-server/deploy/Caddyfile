@@ -1,0 +1,15 @@
+# Replace specs.example.com with your domain pointed at the Azure VM public IP.
+# Caddy provisions and renews TLS certificates automatically via Let's Encrypt.
+specs.example.com {
+    encode zstd gzip
+
+    reverse_proxy 127.0.0.1:8080 {
+        health_uri /healthz
+        health_interval 15s
+        health_timeout 3s
+        transport http {
+            dial_timeout 5s
+            response_header_timeout 10s
+        }
+    }
+}

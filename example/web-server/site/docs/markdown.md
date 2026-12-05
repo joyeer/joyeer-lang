@@ -1,23 +1,32 @@
 # Markdown reference
 
-The renderer implements a small subset. Everything else is shown as text.
+The renderer implements a documentation-focused subset of Markdown. Everything
+else is shown as escaped text.
 
 ## Inline
 
-Use *emphasis*, **strong text**, `inline code` and [links](https://example.com).
+Use *emphasis*, **strong text**, ~~strikethrough~~, `inline code` (including
+multi-backtick spans like `` `code` ``), and [links](https://example.com).
 Escape a marker with a backslash: \*not emphasis\*.
 
 ## Blocks
 
 - bullet lists
-- with several items
+  - with one level of nested items
+- and wrapped multi-line
+  continuations
 
 1. numbered lists
 2. keep their order
 
-```
-fenced code <b>is escaped</b>
-and keeps its line breaks
+| Feature | Status |
+|---|---|
+| GFM pipe tables | Supported (with alignment and `\|` escapes) |
+| Heading anchors | GitHub-compatible `id` slugs |
+
+```joyeer
+// fenced code with optional language badge
+let greeting = "<b>escaped</b>"
 ```
 
 ---
@@ -26,4 +35,4 @@ Raw HTML such as <script>alert(1)</script> is escaped, not executed.
 
 ## Not supported
 
-Nested lists, tables, images, reference links and raw HTML.
+Deeply nested lists beyond two levels, images, reference links, and raw HTML.

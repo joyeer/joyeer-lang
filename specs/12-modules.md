@@ -177,7 +177,9 @@ resolution mechanism is an implementation contract, described in
 |---|---|
 | `Foundation` | Text helpers, UTF-8 validation, decimal formatting, CRC-32 and SHA-256. No host access |
 | `System` | The host operations of §18, target-platform detection, lexical path helpers, and message formatting for the host error types |
-| `Compression` | ZIP and JAR reading; optional, and backed by a native library |
+| `Benchmark` | Pure-Joyeer in-process benchmarking harness (`BenchmarkCase`, warmup/calibration, nanosecond percentiles, checksum verification, JSONL/CSV output); staged from `benchmark/Benchmark/` |
+| `Compression` | Classic ZIP creation, listing, and bounded in-memory extraction; optional, and backed by a native library |
+| `UI`, `UI.PlatformHAL` | Optional, in-progress GPU desktop UI framework and native-backed platform HAL (currently Windows-only); enabled with `-DJOYEER_BUILD_UI=ON` |
 
 Rules:
 

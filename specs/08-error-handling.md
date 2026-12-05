@@ -1,10 +1,9 @@
 ## §8 Error Handling
 
 **Implementation status:** the current compiler supports `Result`, `Optional`,
-explicit `match`, postfix `?`, and the typed `IOError` below (`readFile` is a
-`System` function). `??` and
-several library helpers used in examples are broader, unimplemented design.
-See
+explicit `match`, postfix `?`, binary `??` (§5.12, §8.5), and the typed
+`IOError` below (`readFile` is a `System` function). Several library helpers
+and tuples used in broader examples below remain unimplemented design. See
 [the implemented language surface](../docs/impl/supported-features.md).
 
 ### 8.1 No exceptions

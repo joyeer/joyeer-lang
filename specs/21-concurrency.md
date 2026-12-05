@@ -1,11 +1,10 @@
 ## §21 Concurrency: Tasks
 
-> **Status:** tasks and channels are implemented on Linux and Windows. Their source-library
-> migration ([decision 0023](../docs/decisions/0023-library-concurrency.md), plan 0010 Phase 4)
-> retains this chapter's behavior; migration acceptance is tracked in that plan. The task and
-> channel contracts are [0018](../docs/decisions/0018-tasks.md) and
-> [0019](../docs/decisions/0019-channels.md), on the model in
-> [0013](../docs/decisions/0013-concurrency-model.md).
+> **Status:** tasks and channels are implemented as source-prelude declarations
+> on Windows, Linux, and macOS ARM64 ([decisions 0018](../docs/decisions/0018-tasks.md),
+> [0019](../docs/decisions/0019-channels.md), and
+> [0023](../docs/decisions/0023-library-concurrency.md), on the model in
+> [0013](../docs/decisions/0013-concurrency-model.md)).
 
 ### 21.1 Purpose and model
 
@@ -25,7 +24,7 @@ processes, output order or deadlock.
 func square(value: consuming Int): Int { return value * value }
 
 func main() {
-    let handle = spawn(function: square, input: consume 7)   // JoinHandle<Int>
+    let handle = spawn(function: square, input: 7)            // JoinHandle<Int>
     let answer = consume handle.join()
     print(value: answer)                                      // 49
 }

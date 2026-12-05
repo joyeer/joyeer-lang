@@ -1,21 +1,27 @@
 import Foundation
 import System
 
-// A static web server for a directory of Markdown files, written against the
-// proposed TCP API (spec 18.6, decision 0012). The accept loop hands each connection to a pool of
-// worker tasks through one bounded channel per worker (spec 21, decision 0019); a worker reads one
-// request, sends one response and closes. See ../README.md for how it behaves and how to run it.
+// A static Markdown documentation web server written in Joyeer against the
+// provisional TCP API (spec 18.6, decision 0012). The accept loop hands each
+// connection to an idle worker task through capacity-one channels (spec 21,
+// decision 0019); each worker reads one request within a deadline, renders the
+// page, sends one response within a deadline, and closes the connection.
+// See ../README.md for running locally (e.g. hosting `specs/`) and deploying
+// to Azure.
 
 struct Settings {
     let root: String
     let address: String
     let port: Int
     let workers: Int
+    let title: String
+    let parentLinkBase: String
+    let showHelp: Bool
 }
 
-// How many accepted connections may wait in one worker's queue.
 private let defaultWorkers: Int = 4
 private let maximumWorkers: Int = 64
+private let sendTimeoutMillis: Int = 15000
 
 private func report(message: String) {
     match writeStderr(contents: message + "\n") {
@@ -51,29 +57,80 @@ private func parsePort(text: String): Optional<Int> {
     return .Some(number)
 }
 
+private func readEnv(name: String): Optional<String> {
+    return match environmentVariable(name: name) {
+        .Ok(value) => match value {
+            .Some(text) => if text.count != 0 { .Some(text) } else { .None },
+            .None => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
 private func usage(): String {
     return "usage: web-server [site-directory] [--address a.b.c.d] [--port n] [--workers n]\n" +
-        "  site-directory  folder of .md files (default: site)\n" +
-        "  --address       IPv4 address to listen on (default: 127.0.0.1; 0.0.0.0 serves the network)\n" +
-        "  --port          TCP port, 0 picks a free one (default: 8080)\n" +
-        "  --workers       number of worker tasks, 1 to 64 (default: 4)"
+        "                  [--title text] [--parent-base-url url]\n" +
+        "  site-directory      folder of .md files (env: SITE_ROOT, default: site)\n" +
+        "  --address           IPv4 address to listen on (env: BIND_ADDRESS, default: 127.0.0.1)\n" +
+        "  --port              TCP port, 0 picks a free one (env: PORT/WEBSITES_PORT, default: 8080)\n" +
+        "  --workers           number of worker tasks, 1 to 64 (env: WORKERS, default: 4)\n" +
+        "  --title             site title override (env: SITE_TITLE, default: index/README heading)\n" +
+        "  --parent-base-url   base URL for rewriting ../ links (env: PARENT_BASE_URL)"
 }
 
 private func parseArguments(args: [String]): Result<Settings, String> {
-    var root = "site"
-    var address = "127.0.0.1"
+    var root = match readEnv(name: "SITE_ROOT") { .Some(v) => v, .None => "site", }
+    var address = match readEnv(name: "BIND_ADDRESS") { .Some(v) => v, .None => "127.0.0.1", }
     var port = 8080
+    let envPort: Optional<String> = match readEnv(name: "PORT") {
+        .Some(v) => .Some(v),
+        .None => readEnv(name: "WEBSITES_PORT"),
+    }
+    match envPort {
+        .Some(text) => {
+            match parsePort(text: text) {
+                .Some(value) => { port = value },
+                .None => { return .Err("PORT must be a number from 0 to 65535") },
+            }
+        },
+        .None => { },
+    }
     var workers = defaultWorkers
+    match readEnv(name: "WORKERS") {
+        .Some(text) => {
+            match parsePort(text: text) {
+                .Some(value) => {
+                    if value < 1 || value > maximumWorkers { return .Err("WORKERS must be a number from 1 to 64") }
+                    workers = value
+                },
+                .None => { return .Err("WORKERS must be a number from 1 to 64") },
+            }
+        },
+        .None => { },
+    }
+    var title = match readEnv(name: "SITE_TITLE") { .Some(v) => v, .None => "", }
+    var parentLinkBase = match readEnv(name: "PARENT_BASE_URL") { .Some(v) => v, .None => "", }
+
     var sawRoot = false
     var index = 0
     while index < args.count {
         let option = args[index]
-        if option == "--address" || option == "--port" || option == "--workers" {
+        if option == "--help" || option == "-h" {
+            return .Ok(Settings(root: root, address: address, port: port, workers: workers,
+                title: title, parentLinkBase: parentLinkBase, showHelp: true))
+        }
+        if option == "--address" || option == "--port" || option == "--workers" ||
+            option == "--title" || option == "--parent-base-url" {
             if index + 1 >= args.count { return .Err(option + " needs a value") }
+            let valueText = args[index + 1]
             if option == "--address" {
-                address = args[index + 1]
+                address = valueText
+            } else if option == "--title" {
+                title = valueText
+            } else if option == "--parent-base-url" {
+                parentLinkBase = valueText
             } else if option == "--workers" {
-                match parsePort(text: args[index + 1]) {
+                match parsePort(text: valueText) {
                     .Some(value) => {
                         if value < 1 || value > maximumWorkers { return .Err("--workers must be a number from 1 to 64") }
                         workers = value
@@ -81,7 +138,7 @@ private func parseArguments(args: [String]): Result<Settings, String> {
                     .None => { return .Err("--workers must be a number from 1 to 64") },
                 }
             } else {
-                match parsePort(text: args[index + 1]) {
+                match parsePort(text: valueText) {
                     .Some(value) => { port = value },
                     .None => { return .Err("--port must be a number from 0 to 65535") },
                 }
@@ -96,7 +153,8 @@ private func parseArguments(args: [String]): Result<Settings, String> {
             index = index + 1
         }
     }
-    return .Ok(Settings(root: root, address: address, port: port, workers: workers))
+    return .Ok(Settings(root: root, address: address, port: port, workers: workers,
+        title: title, parentLinkBase: parentLinkBase, showHelp: false))
 }
 
 private func readPage(path: String): Result<String, FileSystemError> {
@@ -104,8 +162,15 @@ private func readPage(path: String): Result<String, FileSystemError> {
     return readFilePrefix(path: path, maximumBytes: 1048577)
 }
 
+private func computeEtag(body: String): String {
+    return match sha256(bytes: body.utf8()) {
+        .Some(digest) => "\"" + substring(text: digest, start: 0, end: 16) + "\"",
+        .None => "",
+    }
+}
+
 // The full response bytes for one request head.
-private func respond(root: String, head: String): String {
+private func respond(site: SiteConfig, head: String): String {
     let parsed = parseRequest(head: head)
     let request = match parsed {
         .Some(value) => value,
@@ -113,26 +178,32 @@ private func respond(root: String, head: String): String {
     }
     if request.method.count == 0 {
         return httpResponse(status: 400, reason: "Bad Request", contentType: "text/html; charset=utf-8",
-            body: errorPage(status: 400, message: "Bad Request"), sendBody: true, extraHeaders: "")
+            body: errorPage(site: site, status: 400, message: "Bad Request"), sendBody: true,
+            extraHeaders: "Cache-Control: no-store\r\n")
     }
     if request.method != "GET" && request.method != "HEAD" {
         return httpResponse(status: 405, reason: "Method Not Allowed", contentType: "text/html; charset=utf-8",
-            body: errorPage(status: 405, message: "Method Not Allowed"), sendBody: true,
-            extraHeaders: "Allow: GET, HEAD\r\n")
+            body: errorPage(site: site, status: 405, message: "Method Not Allowed"), sendBody: true,
+            extraHeaders: "Allow: GET, HEAD\r\nCache-Control: no-store\r\n")
     }
     let sendBody = request.method == "GET"
 
-    let found = resolvePage(root: root, target: request.target)
-    let path = match found {
-        .Some(value) => value,
-        .None => "",
-    }
-    if path.count == 0 {
-        return httpResponse(status: 404, reason: "Not Found", contentType: "text/html; charset=utf-8",
-            body: errorPage(status: 404, message: "Not Found"), sendBody: sendBody, extraHeaders: "")
+    if requestPathOnly(target: request.target) == "/healthz" {
+        return httpResponse(status: 200, reason: "OK", contentType: "text/plain; charset=utf-8",
+            body: "ok\n", sendBody: sendBody, extraHeaders: "Cache-Control: no-store\r\n")
     }
 
-    let loaded = readPage(path: path)
+    let resolved = match resolvePageTarget(root: site.root, target: request.target) {
+        .Some(value) => value,
+        .None => ResolvedPage(filePath: "", canonicalHref: ""),
+    }
+    if resolved.filePath.count == 0 {
+        return httpResponse(status: 404, reason: "Not Found", contentType: "text/html; charset=utf-8",
+            body: errorPage(site: site, status: 404, message: "Not Found"), sendBody: sendBody,
+            extraHeaders: "Cache-Control: no-store\r\n")
+    }
+
+    let loaded = readPage(path: resolved.filePath)
     var source = ""
     var failed = false
     match loaded {
@@ -141,49 +212,65 @@ private func respond(root: String, head: String): String {
     }
     if failed || source.count > 1048576 {
         return httpResponse(status: 500, reason: "Internal Server Error", contentType: "text/html; charset=utf-8",
-            body: errorPage(status: 500, message: "Internal Server Error"), sendBody: sendBody, extraHeaders: "")
+            body: errorPage(site: site, status: 500, message: "Internal Server Error"), sendBody: sendBody,
+            extraHeaders: "Cache-Control: no-store\r\n")
     }
-    var title = firstHeading(source: source)
-    if title.count == 0 { title = "Untitled" }
-    let body = htmlPage(title: title, body: renderMarkdown(source: source))
+
+    let doc = renderMarkdownDocument(source: source, parentLinkBase: site.parentLinkBase)
+    let pageTitle = if doc.title.count != 0 { doc.title } else { site.title }
+    let body = renderDocPage(site: site, pageTitle: pageTitle, body: doc.html, headings: doc.headings,
+        currentHref: resolved.canonicalHref)
+    let etag = computeEtag(body: body)
+    var cacheHeaders = "Cache-Control: public, max-age=60\r\n"
+    if etag.count != 0 {
+        cacheHeaders = cacheHeaders + "ETag: " + etag + "\r\n"
+        match findHeader(head: head, name: "if-none-match") {
+            .Some(clientTag) => {
+                if etagMatches(headerValue: clientTag, etag: etag) {
+                    return httpNotModified(extraHeaders: cacheHeaders)
+                }
+            },
+            .None => { },
+        }
+    }
     return httpResponse(status: 200, reason: "OK", contentType: "text/html; charset=utf-8",
-        body: body, sendBody: sendBody, extraHeaders: "")
+        body: body, sendBody: sendBody, extraHeaders: cacheHeaders)
 }
 
-// Serves one connection and closes it.
-private func serveConnection(connection: TcpConnection, root: String) {
+// Serves one connection within bounded read and write deadlines.
+private func serveConnection(connection: inout TcpConnection, site: SiteConfig) {
     var response = ""
     let head = readRequestHead(connection: connection)
     match head {
-        .Ok(text) => { response = respond(root: root, head: text) },
+        .Ok(text) => { response = respond(site: site, head: text) },
         .Err(error) => {
             match error {
                 .Closed => { },
                 .TooLarge => {
                     response = httpResponse(status: 431, reason: "Request Header Fields Too Large",
                         contentType: "text/html; charset=utf-8",
-                        body: errorPage(status: 431, message: "Request Header Fields Too Large"),
-                        sendBody: true, extraHeaders: "")
+                        body: errorPage(site: site, status: 431, message: "Request Header Fields Too Large"),
+                        sendBody: true, extraHeaders: "Cache-Control: no-store\r\n")
                 },
                 .TimedOut => {
                     response = httpResponse(status: 408, reason: "Request Timeout",
                         contentType: "text/html; charset=utf-8",
-                        body: errorPage(status: 408, message: "Request Timeout"),
-                        sendBody: true, extraHeaders: "")
+                        body: errorPage(site: site, status: 408, message: "Request Timeout"),
+                        sendBody: true, extraHeaders: "Cache-Control: no-store\r\n")
                 },
                 .Clock(_) => {
                     report(message: "could not read the request-head deadline clock")
                     response = httpResponse(status: 500, reason: "Internal Server Error",
                         contentType: "text/html; charset=utf-8",
-                        body: errorPage(status: 500, message: "Internal Server Error"),
-                        sendBody: true, extraHeaders: "")
+                        body: errorPage(site: site, status: 500, message: "Internal Server Error"),
+                        sendBody: true, extraHeaders: "Cache-Control: no-store\r\n")
                 },
                 .Network(_) => { },
             }
         },
     }
     if response.count != 0 {
-        match tcpSend(connection: connection, contents: response) {
+        match tcpSendWithin(connection: &connection, contents: response, timeoutMillis: sendTimeoutMillis) {
             .Ok(_) => { },
             .Err(failure) => { report(message: "send failed: " + describe(error: failure)) },
         }
@@ -193,7 +280,7 @@ private func serveConnection(connection: TcpConnection, root: String) {
 struct Worker {
     var inbox: ChannelReceiver<TcpConnection>
     var ready: ChannelSender<Void>
-    var root: String
+    var site: SiteConfig
 }
 
 // Serves connections from the queue one at a time. A received connection is moved out of the channel
@@ -208,8 +295,9 @@ private func work(worker: consuming Worker): Int {
         }
         match worker.inbox.receive() {
             .Ok(connection) => {
-                serveConnection(connection: connection, root: worker.root)
-                match tcpCloseConnection(connection: consume connection) {
+                var active = consume connection
+                serveConnection(connection: &active, site: worker.site)
+                match tcpCloseConnection(connection: consume active) {
                     .Ok(_) => { },
                     .Err(failure) => { report(message: "close failed: " + describe(error: failure)) },
                 }
@@ -224,7 +312,7 @@ private func work(worker: consuming Worker): Int {
 // A worker advertises exactly one idle token before waiting on its inbox. The
 // accept loop consumes that token before assigning a connection, so work is
 // never queued behind a worker already handling another connection.
-private func serve(listener: TcpListener, root: String, workerCount: Int): Int {
+private func serve(listener: TcpListener, site: SiteConfig, workerCount: Int): Int {
     var senders: [ChannelSender<TcpConnection>] = []
     var idle: [ChannelReceiver<Void>] = []
     var workers: [JoinHandle<Int>] = []
@@ -237,7 +325,7 @@ private func serve(listener: TcpListener, root: String, workerCount: Int): Int {
         channel(capacity: 1, sender: &sender, receiver: &receiver)
         channel(capacity: 1, sender: &ready, receiver: &availability)
         &workers.append(element: consume spawn(function: work,
-            input: consume Worker(inbox: consume receiver, ready: consume ready, root: root)))
+            input: consume Worker(inbox: consume receiver, ready: consume ready, site: site)))
         &senders.append(element: consume sender)
         &idle.append(element: consume availability)
         created = created + 1
@@ -305,16 +393,17 @@ private func serve(listener: TcpListener, root: String, workerCount: Int): Int {
 }
 
 // Listens, serves until serving gives up, and closes the listener.
-private func run(settings: Settings): Result<Int, NetworkError> {
+private func run(settings: Settings, site: SiteConfig): Result<Int, NetworkError> {
     let listener = tcpListen(address: settings.address, port: settings.port, backlog: 64)?
     var shown = settings.port
     match tcpLocalPort(listener: listener) {
         .Ok(actual) => { shown = actual },
         .Err(_) => { },
     }
-    print(value: "Serving " + settings.root + " at http://" + settings.address + ":" +
+    print(value: "Serving " + site.root + " (" + decimalString(value: site.nav.count) +
+        " top-level page(s)) at http://" + settings.address + ":" +
         decimalString(value: shown) + "/ with " + decimalString(value: settings.workers) + " workers")
-    let status = serve(listener: listener, root: settings.root, workerCount: settings.workers)
+    let status = serve(listener: listener, site: site, workerCount: settings.workers)
     match tcpCloseListener(listener: consume listener) {
         .Ok(_) => { },
         .Err(_) => { },
@@ -323,7 +412,8 @@ private func run(settings: Settings): Result<Int, NetworkError> {
 }
 
 func main(args: [String]): Int {
-    var settings = Settings(root: "site", address: "127.0.0.1", port: 8080, workers: defaultWorkers)
+    var settings = Settings(root: "site", address: "127.0.0.1", port: 8080, workers: defaultWorkers,
+        title: "", parentLinkBase: "", showHelp: false)
     var invalid = false
     match parseArguments(args: args) {
         .Ok(parsed) => { settings = parsed },
@@ -334,6 +424,10 @@ func main(args: [String]): Int {
         },
     }
     if invalid { return 2 }
+    if settings.showHelp {
+        print(value: usage())
+        return 0
+    }
 
     let rootIsDirectory = match fileKind(path: settings.root) {
         .Ok(kind) => match kind {
@@ -347,8 +441,12 @@ func main(args: [String]): Int {
         return 2
     }
 
+    let nav = discoverNavigation(root: settings.root)
+    let title = if settings.title.count != 0 { settings.title } else { inferSiteTitle(nav: nav) }
+    let site = SiteConfig(root: settings.root, title: title, parentLinkBase: settings.parentLinkBase, nav: nav)
+
     var status = 1
-    match run(settings: settings) {
+    match run(settings: settings, site: site) {
         .Ok(code) => { status = code },
         .Err(error) => {
             report(message: "cannot listen on " + settings.address + ": " + describe(error: error))
