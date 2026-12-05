@@ -48,7 +48,8 @@ joyeer --module-name example.web_server -O2 -o web-server -- \
   --address 127.0.0.1 \
   --port 8080 \
   --workers 8 \
-  --parent-base-url https://github.com/joyeer/joyeer-lang/blob/main
+  --parent-base-url https://github.com/joyeer/joyeer-lang/blob/main \
+  --repo-url https://github.com/joyeer/joyeer-lang
 ```
 
 Then open <http://127.0.0.1:8080/>.
@@ -65,6 +66,7 @@ CLI flags override environment variables, which override defaults:
 | `--workers n` | `WORKERS` | `4` | Worker tasks (`1` to `64`) |
 | `--title text` | `SITE_TITLE` | index/README heading | Site title shown in the header and `<title>` |
 | `--parent-base-url url` | `PARENT_BASE_URL` | *(none)* | Rewrites `../path` links (e.g. `../docs/...` in `specs/`) to `<url>/path` |
+| `--repo-url url` | `REPO_URL` | *(none)* | Repository URL shown with a GitHub icon link in the page header |
 | `--help` / `-h` | — | — | Print usage and exit `0` |
 
 ## URL mapping and HTTP behavior

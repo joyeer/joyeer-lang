@@ -21,6 +21,7 @@ ENV BIND_ADDRESS=0.0.0.0
 ENV PORT=8080
 ENV WORKERS=8
 ENV PARENT_BASE_URL=https://github.com/joyeer/joyeer-lang/blob/main
+ENV REPO_URL=https://github.com/joyeer/joyeer-lang
 
 EXPOSE 8080
 USER joyeer
