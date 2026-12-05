@@ -364,9 +364,17 @@ if(JOYEER_BUILD_UI)
         "${CMAKE_CURRENT_SOURCE_DIR}/lib/UI/PlatformHAL/wire.joyeer"
         "${CMAKE_CURRENT_SOURCE_DIR}/lib/UI/PlatformHAL/window.joyeer"
         "${CMAKE_CURRENT_SOURCE_DIR}/lib/UI/PlatformHAL/scene.joyeer"
+        "${CMAKE_CURRENT_SOURCE_DIR}/lib/UI/PlatformHAL/text.joyeer"
         "${CMAKE_CURRENT_SOURCE_DIR}/lib/UI/primitives.joyeer"
         "${CMAKE_CURRENT_SOURCE_DIR}/lib/UI/scene.joyeer"
-        "${CMAKE_CURRENT_SOURCE_DIR}/lib/UI/window.joyeer")
+        "${CMAKE_CURRENT_SOURCE_DIR}/lib/UI/window.joyeer"
+        "${CMAKE_CURRENT_SOURCE_DIR}/lib/UI/atlas.joyeer"
+        "${CMAKE_CURRENT_SOURCE_DIR}/lib/UI/text.joyeer"
+        "${CMAKE_CURRENT_SOURCE_DIR}/lib/UI/layout.joyeer"
+        "${CMAKE_CURRENT_SOURCE_DIR}/lib/UI/style.joyeer"
+        "${CMAKE_CURRENT_SOURCE_DIR}/lib/UI/element.joyeer"
+        "${CMAKE_CURRENT_SOURCE_DIR}/lib/UI/retained.joyeer"
+        "${CMAKE_CURRENT_SOURCE_DIR}/lib/UI/app.joyeer")
 endif()
 add_custom_command(
     OUTPUT "${JOYEER_STDLIB_STAMP}"

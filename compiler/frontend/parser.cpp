@@ -33,6 +33,12 @@ std::string quotedToken(const Token::Ptr& token) {
     if (token == nullptr || token->kind == endOfFile) {
         return "end of file";
     }
+    if (token->kind == stringInterpolationStart) {
+        return "string interpolation";
+    }
+    if (token->kind == stringInterpolationMiddle || token->kind == stringInterpolationEnd) {
+        return "')'";
+    }
     return "'" + token->rawValue + "'";
 }
 
@@ -74,6 +80,24 @@ public:
 
 private:
     std::vector<TokenKind>& activeClosers;
+};
+
+class TrailingBlockScope {
+public:
+    TrailingBlockScope(bool& flag, bool value): flag(flag), saved(flag) {
+        flag = value;
+    }
+
+    ~TrailingBlockScope() {
+        flag = saved;
+    }
+
+    TrailingBlockScope(const TrailingBlockScope&) = delete;
+    TrailingBlockScope& operator=(const TrailingBlockScope&) = delete;
+
+private:
+    bool& flag;
+    bool saved;
 };
 
 } // namespace
@@ -457,6 +481,42 @@ syntax::FunctionDeclSyntax::Ptr Parser::parseFunctionDecl(bool hasAttributes) {
 
 syntax::ParameterDeclSyntax::Ptr Parser::parseParameter() {
     const size_t start = cursor.position();
+    Token::Ptr collectToken;
+    bool isCollect = false;
+    while (cursor.at(atSign)) {
+        const size_t attrStart = cursor.position();
+        cursor.advance();
+        Token::Ptr attrName;
+        if (cursor.at(identifier)) {
+            attrName = cursor.advance();
+        }
+        const auto skipParenGroup = [&]() {
+            if (cursor.eat(leftParen) == nullptr) return;
+            size_t depth = 1;
+            while (!cursor.atEnd() && depth > 0) {
+                if (cursor.at(leftParen)) ++depth;
+                else if (cursor.at(rightParen)) --depth;
+                cursor.advance();
+            }
+        };
+        if (attrName != nullptr && attrName->rawValue == "collect") {
+            if (cursor.at(leftParen)) {
+                skipParenGroup();
+                report(DiagnosticId::unsupportedSyntax, spanFrom(attrStart),
+                       "'@collect' takes no arguments; write '@collect' before the parameter label");
+            } else if (isCollect) {
+                report(DiagnosticId::unsupportedSyntax, spanFrom(attrStart),
+                       "duplicate '@collect' annotation on parameter");
+            } else {
+                collectToken = attrName;
+                isCollect = true;
+            }
+        } else {
+            skipParenGroup();
+            report(DiagnosticId::unsupportedSyntax, spanFrom(attrStart),
+                   "only '@collect' is supported as a parameter annotation");
+        }
+    }
     auto label = expect(identifier, "a parameter label");
     auto name = label;
     if (cursor.at(identifier, 0) && cursor.at(colon, 1)) {
@@ -469,12 +529,24 @@ syntax::ParameterDeclSyntax::Ptr Parser::parseParameter() {
         accessKeyword = cursor.advance();
     }
     auto type = parseType();
-    return std::make_shared<syntax::ParameterDeclSyntax>(
+    syntax::ExprPtr defaultValue;
+    if (cursor.eat(equal) != nullptr) {
+        defaultValue = parseExpression();
+        if (defaultValue == nullptr) {
+            reportExpected(DiagnosticId::expectedExpression, "a default value after '='");
+            defaultValue = std::make_shared<syntax::ErrorExprSyntax>(insertionSpan());
+        }
+    }
+    auto parameter = std::make_shared<syntax::ParameterDeclSyntax>(
             spanFrom(start),
             std::move(label),
             std::move(name),
             std::move(accessKeyword),
-            std::move(type));
+            std::move(type),
+            std::move(defaultValue));
+    parameter->collectToken = std::move(collectToken);
+    parameter->isCollect = isCollect;
+    return parameter;
 }
 
 bool Parser::isMethodStart() const {
@@ -1063,6 +1135,11 @@ syntax::TypePtr Parser::parseType() {
 
     if (cursor.eat(question) != nullptr) {
         type = std::make_shared<syntax::OptionalTypeSyntax>(spanFrom(start), std::move(type));
+    } else if (const auto qq = cursor.eat(questionQuestion)) {
+        report(DiagnosticId::unsupportedSyntax,
+               tokenSpan(qq),
+               "nested optional types are written 'Optional<T?>', not 'T??'");
+        type = std::make_shared<syntax::OptionalTypeSyntax>(spanFrom(start), std::move(type));
     }
     return type;
 }
@@ -1193,6 +1270,7 @@ syntax::BlockExprSyntax::Ptr Parser::parseBlock() {
                 insertionSpan(), std::vector<syntax::NodePtr> {});
     }
     DelimiterScope delimiter(activeClosers, rightCurly);
+    TrailingBlockScope trailingScope(allowTrailingBlock, true);
 
     std::vector<syntax::NodePtr> items;
     while (!cursor.at(rightCurly) && !cursor.atEnd()) {
@@ -1251,7 +1329,11 @@ syntax::NodePtr Parser::parseBlockItem() {
 syntax::WhileStmtSyntax::Ptr Parser::parseWhileStmt() {
     const size_t start = cursor.position();
     cursor.advance();
-    auto condition = parseExpression();
+    syntax::ExprPtr condition;
+    {
+        TrailingBlockScope trailingScope(allowTrailingBlock, false);
+        condition = parseExpression();
+    }
     if (condition == nullptr) {
         reportExpected(DiagnosticId::expectedExpression, "a while condition");
         condition = std::make_shared<syntax::ErrorExprSyntax>(insertionSpan());
@@ -1292,21 +1374,25 @@ syntax::NodePtr Parser::parseForStmt() {
     }
     expect(kwIn, "'in' after the loop variable");
 
-    auto lower = parsePrecedence(6);
-    if (lower == nullptr) {
-        reportExpected(DiagnosticId::expectedExpression, "a collection or range to iterate");
-        lower = std::make_shared<syntax::ErrorExprSyntax>(insertionSpan());
-    }
+    syntax::ExprPtr lower;
     syntax::ExprPtr upper;
     bool isRange = false;
     bool inclusive = false;
-    if (cursor.at(dotDotLess) || cursor.at(dotDotDot)) {
-        isRange = true;
-        inclusive = cursor.advance()->kind == dotDotDot;
-        upper = parsePrecedence(6);
-        if (upper == nullptr) {
-            reportExpected(DiagnosticId::expectedExpression, "the end of the range");
-            upper = std::make_shared<syntax::ErrorExprSyntax>(insertionSpan());
+    {
+        TrailingBlockScope trailingScope(allowTrailingBlock, false);
+        lower = parsePrecedence(6);
+        if (lower == nullptr) {
+            reportExpected(DiagnosticId::expectedExpression, "a collection or range to iterate");
+            lower = std::make_shared<syntax::ErrorExprSyntax>(insertionSpan());
+        }
+        if (cursor.at(dotDotLess) || cursor.at(dotDotDot)) {
+            isRange = true;
+            inclusive = cursor.advance()->kind == dotDotDot;
+            upper = parsePrecedence(6);
+            if (upper == nullptr) {
+                reportExpected(DiagnosticId::expectedExpression, "the end of the range");
+                upper = std::make_shared<syntax::ErrorExprSyntax>(insertionSpan());
+            }
         }
     }
     auto body = parseBlock();
@@ -1459,6 +1545,14 @@ syntax::ExprPtr Parser::parsePrecedence(int minimumBindingPower) {
         syntax::ExprPtr right;
         if (info.assignment) {
             right = parseExpression();
+        } else if (op->kind == questionQuestion && cursor.at(kwReturn)) {
+            right = parseReturnExpr();
+        } else if (op->kind == questionQuestion && (cursor.at(kwBreak) || cursor.at(kwContinue))) {
+            const auto kw = cursor.advance();
+            report(DiagnosticId::expectedExpression,
+                   tokenSpan(kw),
+                   "'" + kw->rawValue + "' is a statement and cannot be the right operand of '??'; use 'if' or 'match'");
+            right = std::make_shared<syntax::ErrorExprSyntax>(tokenSpan(kw));
         } else {
             const int rightBindingPower = info.rightAssociative
                     ? info.bindingPower
@@ -1596,15 +1690,33 @@ syntax::ExprPtr Parser::parsePostfixExpr() {
 
         if (cursor.at(leftParen)) {
             auto arguments = parseArgumentClause();
+            syntax::BlockExprSyntax::Ptr trailingBlock;
+            if (allowTrailingBlock && cursor.at(leftCurly) && !cursor.peek()->startsLine) {
+                trailingBlock = parseBlock();
+            }
             expression = std::make_shared<syntax::CallExprSyntax>(
                     coveringSpan(expression->span, tokenSpan(cursor.previous())),
                     std::move(expression),
-                    std::move(arguments));
+                    std::move(arguments),
+                    std::move(trailingBlock));
+            continue;
+        }
+
+        if (allowTrailingBlock && cursor.at(leftCurly) && !cursor.peek()->startsLine &&
+            (expression->kind == syntax::Kind::nameExpr ||
+             expression->kind == syntax::Kind::memberExpr)) {
+            auto trailingBlock = parseBlock();
+            expression = std::make_shared<syntax::CallExprSyntax>(
+                    coveringSpan(expression->span, trailingBlock->span),
+                    std::move(expression),
+                    std::vector<syntax::CallArgumentSyntax::Ptr> {},
+                    std::move(trailingBlock));
             continue;
         }
 
         if (cursor.eat(leftSquare) != nullptr) {
             DelimiterScope delimiter(activeClosers, rightSquare);
+            TrailingBlockScope trailingScope(allowTrailingBlock, true);
             auto index = parseExpression();
             if (index == nullptr) {
                 reportExpected(DiagnosticId::expectedExpression, "a subscript index");
@@ -1657,6 +1769,9 @@ syntax::ExprPtr Parser::parsePrimaryExpr() {
         auto literal = cursor.advance();
         return std::make_shared<syntax::LiteralExprSyntax>(tokenSpan(literal), std::move(literal));
     }
+    if (cursor.at(stringInterpolationStart)) {
+        return parseStringInterpolation();
+    }
     if (cursor.at(identifier) || cursor.at(kwSelf)) {
         auto name = cursor.advance();
         return std::make_shared<syntax::NameExprSyntax>(tokenSpan(name), std::move(name));
@@ -1689,10 +1804,65 @@ syntax::ExprPtr Parser::parsePrimaryExpr() {
     return nullptr;
 }
 
+syntax::ExprPtr Parser::parseStringInterpolation() {
+    const size_t start = cursor.position();
+    // `parseExpression()` counts one nesting level for each `\(...)` via `parsePrecedence`.
+    TrailingBlockScope trailingScope(allowTrailingBlock, true);
+    std::vector<std::string> segments;
+    std::vector<syntax::ExprPtr> expressions;
+    auto open = cursor.advance(); // stringInterpolationStart
+    segments.push_back(open->rawValue);
+
+    while (!cursor.atEnd()) {
+        auto expr = parseExpression();
+        if (expr == nullptr) {
+            reportExpected(DiagnosticId::expectedExpression, "an expression inside string interpolation");
+            expr = std::make_shared<syntax::ErrorExprSyntax>(insertionSpan());
+        }
+        expressions.push_back(std::move(expr));
+
+        if (!cursor.at(stringInterpolationMiddle) && !cursor.at(stringInterpolationEnd)) {
+            reportExpected(DiagnosticId::expectedToken, "')' to close string interpolation");
+            size_t nestedInterpDepth = 0;
+            while (!cursor.atEnd()) {
+                if (cursor.at(stringInterpolationStart)) {
+                    ++nestedInterpDepth;
+                    cursor.advance();
+                    continue;
+                }
+                if (cursor.at(stringInterpolationEnd)) {
+                    if (nestedInterpDepth == 0) break;
+                    --nestedInterpDepth;
+                    cursor.advance();
+                    continue;
+                }
+                if (cursor.at(stringInterpolationMiddle) && nestedInterpDepth == 0) break;
+                if (nestedInterpDepth == 0 && cursor.peek()->startsLine && isTopLevelStart(cursor.peek())) break;
+                cursor.advance();
+            }
+        }
+        if (cursor.at(stringInterpolationMiddle)) {
+            auto mid = cursor.advance();
+            segments.push_back(mid->rawValue);
+            continue;
+        }
+        if (cursor.at(stringInterpolationEnd)) {
+            auto close = cursor.advance();
+            segments.push_back(close->rawValue);
+            break;
+        }
+        break;
+    }
+
+    return std::make_shared<syntax::StringInterpolationExprSyntax>(
+            spanFrom(start), std::move(segments), std::move(expressions));
+}
+
 syntax::ExprPtr Parser::parseParenthesizedExpr() {
     const size_t start = cursor.position();
     cursor.advance();
     DelimiterScope delimiter(activeClosers, rightParen);
+    TrailingBlockScope trailingScope(allowTrailingBlock, true);
     if (cursor.eat(rightParen) != nullptr) {
         return std::make_shared<syntax::UnitExprSyntax>(spanFrom(start));
     }
@@ -1710,6 +1880,7 @@ syntax::ExprPtr Parser::parseArrayOrDictionaryExpr() {
     const size_t start = cursor.position();
     cursor.advance();
     DelimiterScope delimiter(activeClosers, rightSquare);
+    TrailingBlockScope trailingScope(allowTrailingBlock, true);
 
     if (cursor.eat(colon) != nullptr) {
         expect(rightSquare, "']' to close the empty dictionary");
@@ -1785,7 +1956,11 @@ syntax::ExprPtr Parser::parseArrayOrDictionaryExpr() {
 syntax::IfExprSyntax::Ptr Parser::parseIfExpr() {
     const size_t start = cursor.position();
     cursor.advance();
-    auto condition = parseExpression();
+    syntax::ExprPtr condition;
+    {
+        TrailingBlockScope trailingScope(allowTrailingBlock, false);
+        condition = parseExpression();
+    }
     if (condition == nullptr) {
         reportExpected(DiagnosticId::expectedExpression, "an if condition");
         condition = std::make_shared<syntax::ErrorExprSyntax>(insertionSpan());
@@ -1825,7 +2000,11 @@ syntax::ReturnExprSyntax::Ptr Parser::parseReturnExpr() {
 syntax::MatchExprSyntax::Ptr Parser::parseMatchExpr() {
     const size_t start = cursor.position();
     cursor.advance();
-    auto scrutinee = parseExpression();
+    syntax::ExprPtr scrutinee;
+    {
+        TrailingBlockScope trailingScope(allowTrailingBlock, false);
+        scrutinee = parseExpression();
+    }
     if (scrutinee == nullptr) {
         reportExpected(DiagnosticId::expectedExpression, "a match scrutinee");
         scrutinee = std::make_shared<syntax::ErrorExprSyntax>(insertionSpan());
@@ -1838,6 +2017,7 @@ syntax::MatchExprSyntax::Ptr Parser::parseMatchExpr() {
                 std::vector<syntax::MatchArmSyntax::Ptr> {});
     }
     DelimiterScope delimiter(activeClosers, rightCurly);
+    TrailingBlockScope trailingScope(allowTrailingBlock, true);
 
     std::vector<syntax::MatchArmSyntax::Ptr> arms;
     if (cursor.at(rightCurly)) {
@@ -1885,6 +2065,7 @@ syntax::CallArgumentSyntax::Ptr Parser::parseCallArgument() {
 std::vector<syntax::CallArgumentSyntax::Ptr> Parser::parseArgumentClause() {
     cursor.advance();
     DelimiterScope delimiter(activeClosers, rightParen);
+    TrailingBlockScope trailingScope(allowTrailingBlock, true);
     std::vector<syntax::CallArgumentSyntax::Ptr> arguments;
     if (cursor.eat(rightParen) != nullptr) {
         return arguments;
@@ -1924,6 +2105,12 @@ syntax::PatternPtr Parser::parsePattern() {
     if (isLiteral(cursor.peek()->kind)) {
         auto literal = cursor.advance();
         return std::make_shared<syntax::LiteralPatternSyntax>(tokenSpan(literal), std::move(literal));
+    }
+    if (cursor.at(stringInterpolationStart)) {
+        const auto interp = parseStringInterpolation();
+        report(DiagnosticId::expectedPattern, interp->span,
+               "string interpolation is not allowed in a pattern");
+        return std::make_shared<syntax::ErrorPatternSyntax>(interp->span);
     }
     if (cursor.at(dot) || (cursor.at(identifier) && cursor.at(dot, 1))) {
         return parseEnumCasePattern();
@@ -2035,7 +2222,8 @@ bool Parser::isLiteral(TokenKind kind) const {
 
 bool Parser::isExpressionStart(const Token::Ptr& token) const {
     return token != nullptr &&
-           (isLiteral(token->kind) || token->kind == identifier ||
+           (isLiteral(token->kind) || token->kind == stringInterpolationStart ||
+            token->kind == identifier ||
             token->kind == kwSelf ||
             token->kind == leftParen || token->kind == leftSquare ||
             token->kind == dot || token->kind == kwIf ||
@@ -2095,24 +2283,25 @@ Parser::InfixInfo Parser::infixInfo(TokenKind kind) const {
         case caretEqual:
         case shiftLeftEqual:
         case shiftRightEqual: return {1, true, false, true};
-        case orOr: return {2, false, false, false};
-        case andAnd: return {3, false, false, false};
+        case questionQuestion: return {2, true, false, false};
+        case orOr: return {3, false, false, false};
+        case andAnd: return {4, false, false, false};
         case equalEqual:
-        case notEqual: return {4, false, true, false};
+        case notEqual: return {5, false, true, false};
         case less:
         case lessEqual:
         case greater:
-        case greaterEqual: return {5, false, true, false};
-        case verticalBar: return {6, false, false, false};
-        case caret: return {7, false, false, false};
-        case ampersand: return {8, false, false, false};
+        case greaterEqual: return {6, false, true, false};
+        case verticalBar: return {7, false, false, false};
+        case caret: return {8, false, false, false};
+        case ampersand: return {9, false, false, false};
         case shiftLeft:
-        case shiftRight: return {9, false, false, false};
+        case shiftRight: return {10, false, false, false};
         case plus:
-        case minus: return {10, false, false, false};
+        case minus: return {11, false, false, false};
         case multiply:
         case divide:
-        case percentage: return {11, false, false, false};
+        case percentage: return {12, false, false, false};
         default: return {0, false, false, false};
     }
 }
@@ -2265,7 +2454,8 @@ void Parser::synchronizeTopLevel() {
 }
 
 void Parser::synchronizeBlock() {
-    while (!cursor.atEnd() && !cursor.at(rightCurly)) {
+    while (!cursor.atEnd() && !cursor.at(rightCurly) &&
+           !cursor.at(stringInterpolationMiddle) && !cursor.at(stringInterpolationEnd)) {
         if (cursor.peek()->startsLine && isBlockItemStart(cursor.peek())) return;
         cursor.advance();
     }
@@ -2274,7 +2464,8 @@ void Parser::synchronizeBlock() {
 void Parser::synchronizeList(TokenKind closingKind) {
     while (!cursor.atEnd() && !cursor.at(closingKind) && !cursor.at(comma)) {
         if (cursor.at(rightParen) || cursor.at(rightSquare) ||
-            cursor.at(rightCurly) || cursor.at(greater)) {
+            cursor.at(rightCurly) || cursor.at(greater) ||
+            cursor.at(stringInterpolationMiddle) || cursor.at(stringInterpolationEnd)) {
             return;
         }
         if (cursor.peek()->startsLine &&
@@ -2286,7 +2477,8 @@ void Parser::synchronizeList(TokenKind closingKind) {
 }
 
 void Parser::synchronizeMatchArm() {
-    while (!cursor.atEnd() && !cursor.at(rightCurly) && !cursor.at(comma)) {
+    while (!cursor.atEnd() && !cursor.at(rightCurly) && !cursor.at(comma) &&
+           !cursor.at(stringInterpolationMiddle) && !cursor.at(stringInterpolationEnd)) {
         if (cursor.peek()->startsLine &&
             (cursor.at(wildcard) || cursor.at(dot) || cursor.at(identifier) ||
              isLiteral(cursor.peek()->kind))) {

@@ -16,13 +16,108 @@ bool TypeCheckingBuilder::isOpenCaseReference(const syntax::ExprPtr& value) cons
             symbol->containingSymbol.has_value() && model->genericParameters(*symbol->containingSymbol) != nullptr;
 }
 
-// Spec 20.4.1: literals are unified after typed arguments; `nil`, `[]`, `[:]`, `.Case` say nothing.
+// Decision 0044: strength of a generic call's own return type for inference and `==` symmetry:
+//   0 = at least one return-type parameter is uncovered (open generic call),
+//   1 = all return-type parameters are covered, weakest only by a non-float literal,
+//   2 = all return-type parameters are covered, weakest only by a float literal,
+//   3 = non-generic call or every return-type parameter is covered by a typed argument.
+int TypeCheckingBuilder::genericCallTypeStrength(const syntax::CallExprSyntax::Ptr& call) const {
+    if (call == nullptr || call->callee == nullptr) return 3;
+    if (call->callee->kind == syntax::Kind::contextualCaseExpr) return 0;
+    auto target = model->callTarget(call);
+    if (!target.has_value()) {
+        const auto referenced = model->referencedSymbol(call->callee);
+        if (referenced.has_value()) {
+            const auto* refSymbol = symbolOf(*referenced);
+            if (refSymbol != nullptr && refSymbol->kind == semantic::SymbolKind::structure &&
+                refSymbol->synthesizedInitializer.has_value()) {
+                target = refSymbol->synthesizedInitializer;
+            } else {
+                target = referenced;
+            }
+        }
+    }
+    if (!target.has_value()) return 3;
+    const auto* symbol = symbolOf(*target);
+    if (symbol == nullptr) return 3;
+    const bool constructs = symbol->kind == semantic::SymbolKind::synthesizedInitializer ||
+            symbol->kind == semantic::SymbolKind::enumCase;
+    if (symbol->kind != semantic::SymbolKind::function && !constructs) return 3;
+    const auto* parameters = model->genericParameters(*target);
+    const auto* signature = model->callable(*target);
+    if (parameters == nullptr || parameters->empty() || signature == nullptr) return 3;
+
+    std::unordered_map<semantic::SymbolId, int> coverage;
+    const auto markCovered = [&](auto&& self, TypeId type, int strength) -> void {
+        const auto* record = model->typeContext.type(type);
+        if (record == nullptr) return;
+        if (record->kind == TypeKind::typeParameter &&
+            std::find(parameters->begin(), parameters->end(), record->symbol) != parameters->end()) {
+            auto& entry = coverage[record->symbol];
+            if (strength > entry) entry = strength;
+            return;
+        }
+        for (const auto argument : record->arguments) self(self, argument, strength);
+    };
+    for (size_t index = 0; index < call->arguments.size(); ++index) {
+        const auto info = argumentInformation(call->arguments[index]->value);
+        if (info == ArgumentInformation::none) continue;
+        const int strength = info == ArgumentInformation::typed
+                ? 3
+                : (!isNumericLiteral(call->arguments[index]->value)
+                        ? 3
+                        : (isFloatLiteral(call->arguments[index]->value) ? 2 : 1));
+        const auto paramIndex = parameterIndexForArgument(*symbol, *call->arguments[index], index);
+        if (!paramIndex.has_value() || *paramIndex >= signature->parameters.size()) continue;
+        markCovered(markCovered, signature->parameters[*paramIndex], strength);
+    }
+
+    int weakest = 3;
+    const auto checkResult = [&](auto&& self, TypeId type) -> void {
+        const auto* record = model->typeContext.type(type);
+        if (record == nullptr) return;
+        if (record->kind == TypeKind::typeParameter &&
+            std::find(parameters->begin(), parameters->end(), record->symbol) != parameters->end()) {
+            const auto found = coverage.find(record->symbol);
+            const int strength = found == coverage.end() ? 0 : found->second;
+            if (strength < weakest) weakest = strength;
+            return;
+        }
+        for (const auto argument : record->arguments) self(self, argument);
+    };
+    checkResult(checkResult, signature->result);
+    return weakest;
+}
+
+bool TypeCheckingBuilder::isOpenGenericCall(const syntax::CallExprSyntax::Ptr& call) const {
+    return genericCallTypeStrength(call) == 0;
+}
+
+// Spec 20.4.1 & decision 0044: literals are unified after typed arguments; `nil`, `[]`, `[:]`,
+// `.Case`, open generic calls, and containers/branches whose type depends on them say nothing.
 TypeCheckingBuilder::ArgumentInformation TypeCheckingBuilder::argumentInformation(const syntax::ExprPtr& value) const {
     if (value == nullptr) return ArgumentInformation::none;
     switch (value->kind) {
         case syntax::Kind::parenthesizedExpr:
             return argumentInformation(
                     std::static_pointer_cast<syntax::ParenthesizedExprSyntax>(value)->expression);
+        case syntax::Kind::accessExpr:
+            return argumentInformation(
+                    std::static_pointer_cast<syntax::AccessExprSyntax>(value)->operand) ==
+                            ArgumentInformation::none
+                    ? ArgumentInformation::none : ArgumentInformation::typed;
+        case syntax::Kind::propagateExpr:
+            return argumentInformation(
+                    std::static_pointer_cast<syntax::PropagateExprSyntax>(value)->operand) ==
+                            ArgumentInformation::none
+                    ? ArgumentInformation::none : ArgumentInformation::typed;
+        case syntax::Kind::blockExpr: {
+            const auto block = std::static_pointer_cast<syntax::BlockExprSyntax>(value);
+            if (block->items.empty()) return ArgumentInformation::typed;
+            const auto tail = std::dynamic_pointer_cast<syntax::ExprSyntax>(block->items.back());
+            return tail != nullptr && argumentInformation(tail) == ArgumentInformation::none
+                    ? ArgumentInformation::none : ArgumentInformation::typed;
+        }
         case syntax::Kind::literalExpr: {
             const auto literal = std::static_pointer_cast<syntax::LiteralExprSyntax>(value);
             if (literal->literal != nullptr && literal->literal->kind == nilLiteral) {
@@ -42,19 +137,42 @@ TypeCheckingBuilder::ArgumentInformation TypeCheckingBuilder::argumentInformatio
             return isOpenCaseReference(value) ? ArgumentInformation::none : ArgumentInformation::typed;
         case syntax::Kind::arrayExpr: {
             const auto& elements = std::static_pointer_cast<syntax::ArrayExprSyntax>(value)->elements;
-            return std::all_of(elements.begin(), elements.end(),
-                               [&](const auto& element) { return isOpenCaseReference(element); })
+            if (elements.empty()) return ArgumentInformation::none;
+            return argumentInformation(elements.front()) == ArgumentInformation::none
                     ? ArgumentInformation::none : ArgumentInformation::typed;
         }
-        case syntax::Kind::dictionaryExpr:
-            return std::static_pointer_cast<syntax::DictionaryExprSyntax>(value)->entries.empty()
+        case syntax::Kind::dictionaryExpr: {
+            const auto& entries = std::static_pointer_cast<syntax::DictionaryExprSyntax>(value)->entries;
+            if (entries.empty()) return ArgumentInformation::none;
+            return entries.front() == nullptr ||
+                            argumentInformation(entries.front()->key) == ArgumentInformation::none ||
+                            argumentInformation(entries.front()->value) == ArgumentInformation::none
                     ? ArgumentInformation::none : ArgumentInformation::typed;
+        }
         case syntax::Kind::contextualCaseExpr:
             return ArgumentInformation::none;
         case syntax::Kind::callExpr: {
             const auto call = std::static_pointer_cast<syntax::CallExprSyntax>(value);
-            return call->callee != nullptr && call->callee->kind == syntax::Kind::contextualCaseExpr
-                    ? ArgumentInformation::none : ArgumentInformation::typed;
+            return isOpenGenericCall(call) ? ArgumentInformation::none : ArgumentInformation::typed;
+        }
+        case syntax::Kind::ifExpr: {
+            const auto ifExpr = std::static_pointer_cast<syntax::IfExprSyntax>(value);
+            // An `if` without `else` always has concrete type `Void`.
+            if (ifExpr->elseBranch == nullptr) return ArgumentInformation::typed;
+            if (argumentInformation(ifExpr->thenBranch) == ArgumentInformation::none ||
+                argumentInformation(ifExpr->elseBranch) == ArgumentInformation::none) {
+                return ArgumentInformation::none;
+            }
+            return ArgumentInformation::typed;
+        }
+        case syntax::Kind::matchExpr: {
+            const auto matchExpr = std::static_pointer_cast<syntax::MatchExprSyntax>(value);
+            for (const auto& arm : matchExpr->arms) {
+                if (arm != nullptr && argumentInformation(arm->body) == ArgumentInformation::none) {
+                    return ArgumentInformation::none;
+                }
+            }
+            return ArgumentInformation::typed;
         }
         default:
             return ArgumentInformation::typed;
@@ -72,10 +190,33 @@ bool TypeCheckingBuilder::mentionsAny(TypeId type, const std::vector<semantic::S
             [&](TypeId argument) { return mentionsAny(argument, parameters); });
 }
 
+// True when every callee type parameter occurring in `type` has a non-conflicted binding.
+// Uses map membership rather than `!mentionsAny(substituted)` so self-recursive generic calls
+// where caller and callee share type-parameter SymbolIds work cleanly (decision 0044 B2).
+bool TypeCheckingBuilder::allMentionedBound(
+        TypeId type,
+        const std::vector<semantic::SymbolId>& parameters,
+        const Inference& inference) const {
+    const auto* record = model->typeContext.type(type);
+    if (record == nullptr) return true;
+    if (record->kind == TypeKind::typeParameter &&
+        std::find(parameters.begin(), parameters.end(), record->symbol) != parameters.end()) {
+        return inference.bindings.contains(record->symbol) && !inference.conflicted.contains(record->symbol);
+    }
+    const auto arguments = record->arguments;
+    return std::all_of(arguments.begin(), arguments.end(),
+            [&](TypeId argument) { return allMentionedBound(argument, parameters, inference); });
+}
+
 // Structural unification of a parameter type with an argument type (spec 20.4.1). A mismatch
 // binds nothing; the ordinary argument check reports it afterwards.
-void TypeCheckingBuilder::unify(TypeId parameter, TypeId argument, Inference& inference, SourceSpan span) {
-    if (argument == model->typeContext.errorType()) return;
+void TypeCheckingBuilder::unify(
+        TypeId parameter,
+        TypeId argument,
+        Inference& inference,
+        SourceSpan span,
+        bool reportConflict) {
+    if (argument == model->typeContext.errorType() || argument == model->typeContext.anyType()) return;
     const auto* record = model->typeContext.type(parameter);
     if (record == nullptr) return;
     if (record->kind == TypeKind::typeParameter &&
@@ -87,11 +228,13 @@ void TypeCheckingBuilder::unify(TypeId parameter, TypeId argument, Inference& in
             inference.bindings.emplace(symbol, argument);
         } else if (bound->second != argument && !inference.conflicted.contains(symbol)) {
             inference.conflicted.insert(symbol);
-            report(TypeCheckingDiagnosticId::conflictingTypeArgument, span,
-                   "type parameter '" + symbolName(symbol) + "' is inferred as both '" +
-                           model->typeContext.displayName(bound->second) + "' and '" +
-                           model->typeContext.displayName(argument) + "'",
-                   "every use of one type parameter must have one type (spec 20.4.1)");
+            if (reportConflict) {
+                report(TypeCheckingDiagnosticId::conflictingTypeArgument, span,
+                       "type parameter '" + symbolName(symbol) + "' is inferred as both '" +
+                               model->typeContext.displayName(bound->second) + "' and '" +
+                               model->typeContext.displayName(argument) + "'",
+                       "every use of one type parameter must have one type (spec 20.4.1)");
+            }
         }
         return;
     }
@@ -104,34 +247,74 @@ void TypeCheckingBuilder::unify(TypeId parameter, TypeId argument, Inference& in
     const auto parameterArguments = record->arguments;
     const auto argumentArguments = actual->arguments;
     for (size_t index = 0; index < parameterArguments.size(); ++index) {
-        unify(parameterArguments[index], argumentArguments[index], inference, span);
+        unify(parameterArguments[index], argumentArguments[index], inference, span, reportConflict);
     }
 }
 
-// Spec 20.12.1: after the non-literal arguments, the expected type of a construction binds the
-// parameters still open, so `var b: Box<Double> = Box(value: 1)` is a `Box<Double>`. It never
-// overrides what an argument determined, and one `?` around the expected type is looked through.
+// Spec 20.4.1 & decision 0044: after non-literal arguments, structurally unify the declared return
+// type against the enclosing expected type to bind any type parameters still open. Concrete
+// arguments always win; one `?` layer is looked through unless the return type is itself a bare
+// callee type parameter or an `Optional` role instance.
 void TypeCheckingBuilder::bindFromExpectedType(
         const semantic::Symbol& targetSymbol,
+        const TypedCallableSignature& signature,
         const std::vector<semantic::SymbolId>& parameters,
         std::optional<TypeId> expectedResult,
-        Inference& inference) {
-    if (!expectedResult.has_value() || !targetSymbol.containingSymbol.has_value()) return;
-    const auto* expected = model->typeContext.type(*expectedResult);
-    // Spec 5.4.1: constructing the optional role enum itself never looks through a layer.
-    const bool constructsOptional = targetSymbol.containingSymbol == model->semanticModelValue->roleSymbol(semantic::LibraryRole::optional);
-    if (!constructsOptional && model->typeContext.isOptional(expected) && expected->arguments.size() == 1) {
-        expected = model->typeContext.type(expected->arguments[0]);
-    }
-    if (expected == nullptr || (expected->kind != TypeKind::structure && expected->kind != TypeKind::enumeration) ||
-        expected->symbol != *targetSymbol.containingSymbol || expected->arguments.size() != parameters.size()) {
+        Inference& inference,
+        SourceSpan span) {
+    if (!expectedResult.has_value()) return;
+    if (*expectedResult == model->typeContext.errorType() ||
+        *expectedResult == model->typeContext.anyType()) {
         return;
     }
-    for (size_t index = 0; index < parameters.size(); ++index) {
-        if (inference.bindings.contains(parameters[index])) continue;
-        if (expected->arguments[index] == model->typeContext.errorType()) continue;
-        inference.bindings.emplace(parameters[index], expected->arguments[index]);
-        inference.fromExpected.insert(parameters[index]);
+    const bool hasOpen = std::any_of(parameters.begin(), parameters.end(), [&](const auto parameter) {
+        return !inference.bindings.contains(parameter);
+    });
+    if (!hasOpen) return;
+
+    const auto returnType = signature.result;
+    const auto* returnRecord = model->typeContext.type(returnType);
+    const auto* expectedRecord = model->typeContext.type(*expectedResult);
+    if (returnRecord == nullptr || expectedRecord == nullptr) return;
+
+    const bool returnIsBareParam = returnRecord->kind == TypeKind::typeParameter &&
+            std::find(parameters.begin(), parameters.end(), returnRecord->symbol) != parameters.end();
+    const bool constructsOptional = targetSymbol.containingSymbol.has_value() &&
+            targetSymbol.containingSymbol ==
+                    model->semanticModelValue->roleSymbol(semantic::LibraryRole::optional);
+    const bool returnIsOptional = constructsOptional || model->typeContext.isOptional(returnRecord);
+
+    TypeId targetExpected = *expectedResult;
+    const bool directHeadMatches = returnIsBareParam ||
+            (expectedRecord->kind == returnRecord->kind &&
+             expectedRecord->symbol == returnRecord->symbol &&
+             expectedRecord->arguments.size() == returnRecord->arguments.size() &&
+             expectedRecord->effects == returnRecord->effects);
+    if (!directHeadMatches && !returnIsOptional &&
+        model->typeContext.isOptional(expectedRecord) && expectedRecord->arguments.size() == 1) {
+        targetExpected = expectedRecord->arguments[0];
+    }
+
+    Inference expectedInference { parameters, {}, {} };
+    unify(returnType, targetExpected, expectedInference, span, /*reportConflict=*/false);
+
+    for (const auto parameter : parameters) {
+        if (inference.bindings.contains(parameter)) continue;
+        if (expectedInference.conflicted.contains(parameter)) {
+            inference.conflicted.insert(parameter);
+            inference.bindings.emplace(parameter, model->typeContext.errorType());
+            report(TypeCheckingDiagnosticId::conflictingTypeArgument, span,
+                   "type parameter '" + symbolName(parameter) + "' of '" + targetSymbol.name +
+                           "' has conflicting types in the expected result type '" +
+                           model->typeContext.displayName(*expectedResult) + "'",
+                   "every occurrence of one type parameter must match one type (spec 20.4.1)");
+            continue;
+        }
+        const auto bound = expectedInference.bindings.find(parameter);
+        if (bound != expectedInference.bindings.end()) {
+            inference.bindings.emplace(parameter, bound->second);
+            inference.fromExpected.insert(parameter);
+        }
     }
 }
 
@@ -175,7 +358,7 @@ TypedCallableSignature TypeCheckingBuilder::inferGenericCall(
     });
     for (const auto pass : { ArgumentInformation::typed, ArgumentInformation::literal }) {
         if (pass == ArgumentInformation::literal) bindFromExpectedType(
-                targetSymbol, parameters, expectedResult, inference);
+                targetSymbol, signature, parameters, expectedResult, inference, expression->span);
         for (const auto index : order) {
             const auto& argument = expression->arguments[index];
             const auto type = parameterType(index);
@@ -183,19 +366,20 @@ TypedCallableSignature TypeCheckingBuilder::inferGenericCall(
                 argumentInformation(argument->value) != pass) {
                 continue;
             }
+            const bool boundReady = allMentionedBound(*type, parameters, inference);
             const auto expected = model->typeContext.substitute(*type, inference.bindings);
             const bool taskInput = targetSymbol.libraryRole == semantic::LibraryRole::taskStart &&
                     parameterIndices[index] == std::optional<size_t>(1) &&
-                    !mentionsAny(expected, parameters);
+                    boundReady;
             const auto actual = checkExpression(
                     argument->value,
-                    taskInput || (pass == ArgumentInformation::literal && !mentionsAny(expected, parameters))
+                    taskInput || (pass == ArgumentInformation::literal && boundReady)
                             ? std::optional<TypeId>(expected) : std::optional<TypeId>());
             checked[index] = actual;
             // A literal checked against a type the expected type fixed may be assignable to it
             // without being it (`Box<Int?> = Box(value: 1)`); the argument check that follows decides.
             const bool fixedByExpectedType = pass == ArgumentInformation::literal &&
-                    !mentionsAny(expected, parameters) &&
+                    boundReady &&
                     std::any_of(parameters.begin(), parameters.end(), [&](const auto parameter) {
                         return inference.fromExpected.contains(parameter) && mentionsAny(*type, { parameter });
                     });
@@ -215,16 +399,16 @@ TypedCallableSignature TypeCheckingBuilder::inferGenericCall(
         }
         report(TypeCheckingDiagnosticId::cannotInferTypeParameter, expression->span,
                "cannot infer type parameter '" + symbolName(parameter) + "' of '" + targetSymbol.name +
-                       "' from the arguments",
-               "pass an argument whose type determines it; 'nil', '[]', '.Case' and the result type do not "
-               "(spec 20.4.1)");
+                       "' from the arguments or expected type",
+               "pass an argument whose type determines it or provide an expected type (for example, a binding annotation); "
+               "'nil', '[]', and '.Case' alone do not determine it (spec 20.4.1)");
         arguments.push_back(model->typeContext.errorType());
     }
     std::unordered_map<semantic::SymbolId, TypeId> substitution;
     for (size_t index = 0; index < parameters.size(); ++index) {
         substitution.emplace(parameters[index], arguments[index]);
     }
-    checkTypeArguments(expression, targetSymbol, parameters, arguments);
+    checkTypeArguments(expression, targetSymbol, parameters, arguments, &inference.fromExpected);
     // Constructing a generic type needs a layout, found from its type, not a function instance.
     if (targetSymbol.kind == semantic::SymbolKind::function) {
         model->genericCalls[*model->semanticModelValue->nodeId(expression)] = GenericCall {
@@ -240,8 +424,9 @@ void TypeCheckingBuilder::checkTypeArguments(
         const syntax::CallExprSyntax::Ptr& expression,
         const semantic::Symbol& targetSymbol,
         const std::vector<semantic::SymbolId>& parameters,
-        const std::vector<TypeId>& arguments) {
-    checkTypeArguments(expression->span, targetSymbol, parameters, arguments);
+        const std::vector<TypeId>& arguments,
+        const std::unordered_set<semantic::SymbolId>* fromExpected) {
+    checkTypeArguments(expression->span, targetSymbol, parameters, arguments, fromExpected);
 }
 
 void TypeCheckingBuilder::checkPendingTypeArguments() {
@@ -258,7 +443,8 @@ void TypeCheckingBuilder::checkTypeArguments(
         SourceSpan span,
         const semantic::Symbol& targetSymbol,
         const std::vector<semantic::SymbolId>& parameters,
-        const std::vector<TypeId>& arguments) {
+        const std::vector<TypeId>& arguments,
+        const std::unordered_set<semantic::SymbolId>* fromExpected) {
     // The role-bound enums take linear and `Never` arguments (decision 0024): an instance is linear
     // exactly when its payload is, and the declaration has no code that could drop one.
     if (targetSymbol.libraryRole == semantic::LibraryRole::optional ||
@@ -328,8 +514,23 @@ void TypeCheckingBuilder::checkTypeArguments(
                         symbolName(protocol) + "' satisfies it";
             } else if (model->typeContext.isOptional(argument) || model->typeContext.isResult(argument)) {
                 // An optional or result type cannot be extended (decision 0024), so no extension can fix this.
-                help = "an optional or result type cannot conform to '" + symbolName(protocol) +
-                        "'; match the value first, as in 'match p { .Some(v) => show(value: v), .None => ... }'";
+                bool bareParamReturn = false;
+                if (targetSymbol.kind == semantic::SymbolKind::function) {
+                    if (const auto* sig = model->callable(targetSymbol.id)) {
+                        const auto* ret = model->typeContext.type(sig->result);
+                        bareParamReturn = ret != nullptr && ret->kind == TypeKind::typeParameter &&
+                                ret->symbol == parameters[index];
+                    }
+                }
+                if (bareParamReturn && model->typeContext.isOptional(argument) &&
+                    fromExpected != nullptr && fromExpected->contains(parameters[index])) {
+                    help = "an optional type cannot conform to '" + symbolName(protocol) +
+                            "'; if you meant to wrap the result, write '.Some(" + targetSymbol.name +
+                            "(...))', or match the value first";
+                } else {
+                    help = "an optional or result type cannot conform to '" + symbolName(protocol) +
+                            "'; match the value first, as in 'match p { .Some(v) => show(value: v), .None => ... }'";
+                }
             } else {
                 help = "declare 'extension " + model->typeContext.displayName(argument) + ": " +
                         symbolName(protocol) + " { ... }'";

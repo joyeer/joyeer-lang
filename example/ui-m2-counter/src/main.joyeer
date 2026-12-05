@@ -1,0 +1,137 @@
+import UI
+
+struct CounterState {
+    var count: Int
+    var stepByTen: Bool
+}
+
+enum CounterAction {
+    Increment,
+    Decrement,
+    Reset,
+    ToggleStep,
+}
+
+func formatInt(value: Int): String {
+    if value == 0 { return "0" }
+    var v = value
+    var out = ""
+    if v < 0 {
+        out = "-"
+        v = 0 - v
+    }
+    let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+    var rev: [String] = []
+    while v > 0 {
+        &rev.append(element: digits[v % 10])
+        v = v / 10
+    }
+    var i = rev.count - 1
+    while i >= 0 {
+        out = out + rev[i]
+        i -= 1
+    }
+    return out
+}
+
+func update(
+    state: inout CounterState,
+    action: CounterAction,
+    tasks: inout UI.AppTasks<CounterAction>): UI.Command<CounterAction> {
+    let step = if state.stepByTen { 10 } else { 1 }
+    match action {
+        .Increment => { &state.count += step },
+        .Decrement => { &state.count -= step },
+        .Reset => { &state.count = 0 },
+        .ToggleStep => { &state.stepByTen = !state.stepByTen },
+    }
+    return UI.commandNone()
+}
+
+func view(state: CounterState): UI.Element<CounterAction> {
+    let cardBase: [UI.Style] = [
+        .Padding(28.0),
+        .CornerRadius(16.0),
+        .Background(UI.colorRgb8(r: 26, g: 32, b: 44)),
+        .Border(width: 1.0, color: UI.colorRgba8(r: 255, g: 255, b: 255, a: 32)),
+        .Shadow(blur: 24.0, offsetY: 10.0, color: UI.colorRgba(r: 0.0, g: 0.0, b: 0.0, a: 0.4)),
+    ]
+    let secondaryButton: [UI.Style] = [
+        .Background(UI.colorRgb8(r: 45, g: 55, b: 72)),
+        .Hover([.Background(UI.colorRgb8(r: 74, g: 85, b: 104))]),
+    ]
+    let resetButton: [UI.Style] = [
+        .Background(UI.colorRgb8(r: 185, g: 28, b: 28)),
+        .Hover([.Background(UI.colorRgb8(r: 220, g: 38, b: 38))]),
+    ]
+
+    let countText = "Count: " + formatInt(value: state.count)
+    let stepLabel = if state.stepByTen { "Step size: 10" } else { "Step size: 1" }
+
+    return UI.VStack(
+        gap: 20.0,
+        styles: [
+            .Width(.Percent(100.0)),
+            .Height(.Percent(100.0)),
+            .Justify(.Center),
+            .Align(.Center),
+            .Padding(32.0),
+        ],
+        children: [
+            UI.VStack(
+                gap: 18.0,
+                styles: [
+                    .Group(cardBase),
+                    .Width(.Px(420.0)),
+                ],
+                children: [
+                    UI.Text(
+                        value: "Joyeer UI · M2 TEA Counter",
+                        styles: [
+                            .FontSize(13.0),
+                            .FontWeight(.SemiBold),
+                            .Color(UI.colorRgb8(r: 129, g: 161, b: 248)),
+                        ]),
+                    UI.Text(
+                        value: countText,
+                        styles: [
+                            .FontSize(34.0),
+                            .FontWeight(.Bold),
+                            .Color(UI.colorRgb8(r: 248, g: 250, b: 252)),
+                        ]),
+                    UI.Text(
+                        value: stepLabel,
+                        styles: [
+                            .FontSize(13.0),
+                            .Color(UI.colorRgb8(r: 148, g: 163, b: 184)),
+                        ]),
+                    UI.HStack(
+                        gap: 12.0,
+                        children: [
+                            UI.Button(label: "- Decrement", onClick: .Decrement, styles: secondaryButton),
+                            UI.Button(label: "+ Increment", onClick: .Increment),
+                            UI.Button(label: "Reset", onClick: .Reset, styles: resetButton),
+                        ]),
+                    UI.Checkbox(
+                        label: "Increment / decrement by 10",
+                        checked: state.stepByTen,
+                        onToggle: .ToggleStep),
+                ]),
+        ])
+}
+
+func main(args: [String]): Int {
+    if args.count < 0 { return 1 }
+    let res = UI.runApp(
+        options: UI.AppOptions(
+            title: "Joyeer UI M2 — TEA Counter",
+            width: 640,
+            height: 440),
+        initialState: consume CounterState(count: 0, stepByTen: false),
+        update: update,
+        view: view)
+    return match res {
+        .Ok(()) => 0,
+        .Err(_) => 1,
+    }
+}

@@ -87,6 +87,10 @@ std::vector<NameResolutionDiagnostic> validateCallArguments(
                 "call target '" + target.name + "' expects " + expectation +
                         " argument(s), but got " + std::to_string(call.arguments.size()));
     };
+    if (callable.kind == CallableKind::enumCase && call.trailingBlock != nullptr) {
+        // Type checking reports type-checking.unexpected-trailing-block consistently.
+        return diagnostics;
+    }
     if (!callable.acceptsArgumentClause) {
         report(
                 NameResolutionDiagnosticId::unexpectedArgumentClause,
@@ -107,6 +111,12 @@ std::vector<NameResolutionDiagnostic> validateCallArguments(
                     call.arguments[index]->span,
                     diagnostics);
         }
+        return diagnostics;
+    }
+
+    const bool hasCollectTail = !callable.parameters.empty() && callable.parameters.back().isCollect;
+    if (call.trailingBlock != nullptr && !hasCollectTail) {
+        // Type checking reports type-checking.unexpected-trailing-block consistently for functions and methods.
         return diagnostics;
     }
 
@@ -162,6 +172,11 @@ std::vector<NameResolutionDiagnostic> validateCallArguments(
         matched[index] = true;
         previousIndex = index;
         hasPrevious = true;
+    }
+
+    if (call.trailingBlock != nullptr && hasCollectTail) {
+        // If matched.back() is already true, type checking reports duplicate-collect-argument.
+        matched.back() = true;
     }
 
     bool hasMissingRequired = false;
@@ -317,6 +332,8 @@ private:
     // The type parameters of the generic struct, enum or extension whose methods are being resolved
     // (spec 20.12): each method scope can name them.
     std::vector<SymbolId> ambientTypeParameters;
+    std::optional<ScopeId> defaultScopeRoot;
+    std::unordered_set<std::string> forbiddenDefaultNames;
     std::unordered_map<std::string, ScopeId> namedModules;
     std::unordered_map<ScopeId, std::unordered_map<std::string, ScopeId>> fileImports;
 
@@ -382,6 +399,7 @@ private:
             case Kind::parameterDecl: {
                 const auto value = std::static_pointer_cast<syntax::ParameterDeclSyntax>(node);
                 indexNode(value->type);
+                indexNode(value->defaultValue);
                 break;
             }
             case Kind::structDecl: {
@@ -490,6 +508,7 @@ private:
                 indexNode(value->callee);
                 for (const auto& typeArgument : value->typeArguments) indexNode(typeArgument);
                 for (const auto& argument : value->arguments) indexNode(argument);
+                if (value->trailingBlock != nullptr) indexNode(value->trailingBlock);
                 break;
             }
             case Kind::callArgument:
@@ -504,6 +523,11 @@ private:
             case Kind::arrayExpr: {
                 const auto value = std::static_pointer_cast<syntax::ArrayExprSyntax>(node);
                 for (const auto& element : value->elements) indexNode(element);
+                break;
+            }
+            case Kind::stringInterpolationExpr: {
+                const auto value = std::static_pointer_cast<syntax::StringInterpolationExprSyntax>(node);
+                for (const auto& expr : value->expressions) indexNode(expr);
                 break;
             }
             case Kind::dictionaryExpr: {
@@ -650,6 +674,9 @@ private:
                         else if (name == "array_copy") value.libraryRole = LibraryRole::arrayCopy;
                         else if (name == "container_end") value.libraryRole = LibraryRole::containerEnd;
                         else if (name == "array_literal") value.libraryRole = LibraryRole::arrayLiteral;
+                        else if (name == "array_append") value.libraryRole = LibraryRole::arrayAppend;
+                        else if (name == "array_splice_move") value.libraryRole = LibraryRole::arraySpliceMove;
+                        else if (name == "array_splice_copy") value.libraryRole = LibraryRole::arraySpliceCopy;
                         // The dictionary roles own no linear key or value: the role is affine-only (decision 0027).
                         else if (name == "dict_type") value.libraryRole = LibraryRole::dictType;
                         else if (name == "dict_element") value.libraryRole = LibraryRole::dictElement;
@@ -664,6 +691,11 @@ private:
                         else if (name == "string_equal") value.libraryRole = LibraryRole::stringEqual;
                         else if (name == "string_order") value.libraryRole = LibraryRole::stringOrder;
                         else if (name == "string_utf8") value.libraryRole = LibraryRole::stringUtf8;
+                        else if (name == "string_format_int") value.libraryRole = LibraryRole::stringFormatInt;
+                        else if (name == "string_format_uint") value.libraryRole = LibraryRole::stringFormatUint;
+                        else if (name == "string_format_float") value.libraryRole = LibraryRole::stringFormatFloat;
+                        else if (name == "string_format_double") value.libraryRole = LibraryRole::stringFormatDouble;
+                        else if (name == "string_format_bool") value.libraryRole = LibraryRole::stringFormatBool;
                         else if (name == "equatable") value.libraryRole = LibraryRole::equatable;
                         else if (name == "array_equal") value.libraryRole = LibraryRole::arrayEqual;
                         else report(NameResolutionDiagnosticId::invalidPrelude, attribute.span,
@@ -1128,11 +1160,12 @@ private:
                 }
                 signature.parameters.push_back(CallableParameter {
                     tokenText(parameter->label),
-                    true,
+                    parameter->defaultValue == nullptr || symbol(type).kind == SymbolKind::protocol,
                     nodeId(parameter),
                     nodeId(parameter->type),
                     std::nullopt,
                     parameter->accessEffect(),
+                    parameter->isCollect && symbol(type).kind != SymbolKind::protocol,
                 });
             }
             const auto id = declareSymbol(
@@ -1164,11 +1197,12 @@ private:
         for (const auto& parameter : declaration->parameters) {
             signature.parameters.push_back(CallableParameter {
                 tokenText(parameter->label),
-                true,
+                parameter->defaultValue == nullptr,
                 nodeId(parameter),
                 nodeId(parameter->type),
                 std::nullopt,
                 parameter->accessEffect(),
+                parameter->isCollect,
             });
         }
 
@@ -1613,6 +1647,38 @@ private:
         ambientTypeParameters = previous;
     }
 
+    void resolveParameterDefaults(
+            const syntax::FunctionDeclSyntax::Ptr& declaration,
+            ScopeId functionScope) {
+        const bool hasDefault = std::any_of(
+                declaration->parameters.begin(),
+                declaration->parameters.end(),
+                [](const auto& parameter) { return parameter != nullptr && parameter->defaultValue != nullptr; });
+        if (!hasDefault) return;
+
+        // Default expressions resolve in the enclosing file scope with the callable's generic
+        // type parameters (and `Self` when inside a type), never its parameters or `self` (decision 0045).
+        const auto defaultScope = createScope(ScopeKind::block, model->fileScope_, std::nullopt);
+        scope(defaultScope).types = scope(functionScope).types;
+        const auto previousRoot = defaultScopeRoot;
+        const auto previousForbidden = forbiddenDefaultNames;
+        defaultScopeRoot = defaultScope;
+        forbiddenDefaultNames.clear();
+        if (declaration->isMethod()) forbiddenDefaultNames.insert("self");
+        for (const auto& parameter : declaration->parameters) {
+            if (parameter == nullptr || parameter->isReceiver) continue;
+            if (parameter->label != nullptr) forbiddenDefaultNames.insert(parameter->label->rawValue);
+            if (parameter->name != nullptr) forbiddenDefaultNames.insert(parameter->name->rawValue);
+        }
+        for (const auto& parameter : declaration->parameters) {
+            if (parameter != nullptr && parameter->defaultValue != nullptr) {
+                resolveExpression(parameter->defaultValue, defaultScope);
+            }
+        }
+        defaultScopeRoot = previousRoot;
+        forbiddenDefaultNames = previousForbidden;
+    }
+
     void resolveMethodBodies(
             std::optional<SymbolId> owner,
             const std::vector<syntax::FunctionDeclSyntax::Ptr>& methods) {
@@ -1621,7 +1687,10 @@ private:
         selfType = owner;
         for (const auto& method : methods) {
             const auto functionScope = introducedScopeId(method);
-            if (functionScope.has_value()) resolveBlock(method->body, *functionScope);
+            if (functionScope.has_value()) {
+                resolveParameterDefaults(method, *functionScope);
+                resolveBlock(method->body, *functionScope);
+            }
         }
         selfType = previous;
     }
@@ -1639,6 +1708,7 @@ private:
                         std::static_pointer_cast<syntax::FunctionDeclSyntax>(node);
                 const auto functionScope = introducedScopeId(declaration);
                 if (functionScope.has_value()) {
+                    resolveParameterDefaults(declaration, *functionScope);
                     resolveBlock(declaration->body, *functionScope);
                 }
                 break;
@@ -1669,11 +1739,20 @@ private:
                 break;
             }
             case syntax::Kind::protocolDecl: {
-                // A requirement has no body; one written anyway is resolved so the type checker can
-                // report it without cascading errors.
+                // Protocol requirement defaults are rejected by type checking (`invalid-protocol-member`),
+                // so do not resolve them and create unconsumed deferred references.
                 const auto declaration =
                         std::static_pointer_cast<syntax::ProtocolDeclSyntax>(node);
-                resolveMethodBodies(declaredSymbolId(declaration), declaration->requirements);
+                const auto owner = declaredSymbolId(declaration);
+                if (owner.has_value()) {
+                    const auto previous = selfType;
+                    selfType = owner;
+                    for (const auto& requirement : declaration->requirements) {
+                        const auto functionScope = introducedScopeId(requirement);
+                        if (functionScope.has_value()) resolveBlock(requirement->body, *functionScope);
+                    }
+                    selfType = previous;
+                }
                 break;
             }
             default:
@@ -1944,6 +2023,7 @@ private:
             case syntax::Kind::errorExpr:
             case syntax::Kind::nameExpr:
             case syntax::Kind::literalExpr:
+            case syntax::Kind::stringInterpolationExpr:
             case syntax::Kind::unitExpr:
             case syntax::Kind::parenthesizedExpr:
             case syntax::Kind::prefixExpr:
@@ -2029,6 +2109,11 @@ private:
                 for (const auto& element : array->elements) resolveExpression(element, currentScope);
                 break;
             }
+            case syntax::Kind::stringInterpolationExpr: {
+                const auto interp = std::static_pointer_cast<syntax::StringInterpolationExprSyntax>(expression);
+                for (const auto& expr : interp->expressions) resolveExpression(expr, currentScope);
+                break;
+            }
             case syntax::Kind::dictionaryExpr: {
                 // A literal mentions a dictionary even without an annotation: a missing role is reported here once.
                 dictionaryRole();
@@ -2070,6 +2155,26 @@ private:
 
     void resolveName(const syntax::NameExprSyntax::Ptr& expression, ScopeId currentScope) {
         const auto name = tokenText(expression->name);
+        if (defaultScopeRoot.has_value() && forbiddenDefaultNames.contains(name)) {
+            bool definedLocallyInDefault = false;
+            std::optional<ScopeId> cursor = currentScope;
+            while (cursor.has_value() && *cursor != *defaultScopeRoot) {
+                if (scope(*cursor).values.contains(name)) {
+                    definedLocallyInDefault = true;
+                    break;
+                }
+                cursor = scope(*cursor).parent;
+            }
+            if (!definedLocallyInDefault) {
+                report(NameResolutionDiagnosticId::parameterInDefaultExpression,
+                       tokenSpan(expression->name, expression->span),
+                       name == "self"
+                               ? "default parameter expression cannot reference 'self'"
+                               : "default parameter expression cannot reference parameter '" + name +
+                                       "' of the same callable");
+                return;
+            }
+        }
         if (name == "Self") {
             if (!selfType.has_value()) {
                 report(NameResolutionDiagnosticId::selfOutsideType, expression->span,
@@ -2155,6 +2260,9 @@ private:
         for (const auto& argument : expression->arguments) {
             setContainingScope(argument, currentScope);
             resolveExpression(argument->value, currentScope);
+        }
+        if (expression->trailingBlock != nullptr) {
+            resolveBlock(expression->trailingBlock, currentScope);
         }
 
         const auto referenced = referencedSymbol(expression->callee);
@@ -2405,6 +2513,8 @@ private:
             }
             case syntax::Kind::unitExpr:
                 return lookupType(model->preludeScope_, "Void").symbol;
+            case syntax::Kind::stringInterpolationExpr:
+                return lookupType(model->preludeScope_, "String").symbol;
             case syntax::Kind::literalExpr: {
                 const auto literal = std::static_pointer_cast<syntax::LiteralExprSyntax>(expression);
                 switch (literal->literal->kind) {
@@ -2673,6 +2783,8 @@ const char* diagnosticName(NameResolutionDiagnosticId id) {
             return "name-resolution.reserved-name";
         case NameResolutionDiagnosticId::invalidPrelude:
             return "name-resolution.invalid-prelude";
+        case NameResolutionDiagnosticId::parameterInDefaultExpression:
+            return "name-resolution.parameter-in-default-expression";
     }
     return "name-resolution.unknown";
 }

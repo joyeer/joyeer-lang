@@ -54,6 +54,15 @@ public:
             forEachFunction(root, [this](const syntax::FunctionDeclSyntax::Ptr& function) {
                 analyzeFunction(function);
             });
+            for (const auto& item : root->items) {
+                if (item != nullptr && item->kind == syntax::Kind::structDecl) {
+                    for (const auto& field : std::static_pointer_cast<syntax::StructDeclSyntax>(item)->fields) {
+                        if (field != nullptr && field->initializer != nullptr) {
+                            (void) analyzeExpression(field->initializer);
+                        }
+                    }
+                }
+            }
         }
         return Result { std::move(diagnostics) };
     }
@@ -77,6 +86,11 @@ private:
         if (signature == nullptr) return;
         const auto* binding = model->nativeBinding(*symbol);
         if (binding != nullptr && binding->kind == NativeBindingKind::cImport) return;
+        for (const auto& parameter : declaration->parameters) {
+            if (parameter != nullptr && parameter->defaultValue != nullptr) {
+                (void) analyzeExpression(parameter->defaultValue);
+            }
+        }
 
         const auto terminates = analyzeBlock(declaration->body);
         if (signature->result == model->types().voidType() || terminates) return;
@@ -157,6 +171,23 @@ private:
         return false;
     }
 
+    // Pure check whether an omitted default expression unconditionally diverges (e.g. Never
+    // call or string interpolation containing a Never expression, decision 0046 H2).
+    bool defaultExpressionTerminates(const syntax::ExprPtr& expr) const {
+        if (expr == nullptr) return false;
+        if (model->typeOf(expr) == model->types().neverType()) return true;
+        if (expr->kind == syntax::Kind::parenthesizedExpr) {
+            return defaultExpressionTerminates(
+                    std::static_pointer_cast<syntax::ParenthesizedExprSyntax>(expr)->expression);
+        }
+        if (expr->kind == syntax::Kind::stringInterpolationExpr) {
+            const auto interp = std::static_pointer_cast<syntax::StringInterpolationExprSyntax>(expr);
+            return std::any_of(interp->expressions.begin(), interp->expressions.end(),
+                    [this](const auto& part) { return defaultExpressionTerminates(part); });
+        }
+        return false;
+    }
+
     bool analyzeExpression(const syntax::ExprPtr& expression) {
         if (expression == nullptr) return false;
         switch (expression->kind) {
@@ -205,7 +236,8 @@ private:
                 if (analyzeExpression(binary->left)) return true;
                 const auto rightTerminates = analyzeExpression(binary->right);
                 return (binary->op == nullptr ||
-                        (binary->op->kind != andAnd && binary->op->kind != orOr)) &&
+                        (binary->op->kind != andAnd && binary->op->kind != orOr &&
+                         binary->op->kind != questionQuestion)) &&
                         rightTerminates;
             }
             case syntax::Kind::assignmentExpr: {
@@ -220,8 +252,59 @@ private:
             case syntax::Kind::callExpr: {
                 const auto call = std::static_pointer_cast<syntax::CallExprSyntax>(expression);
                 if (analyzeExpression(call->callee)) return true;
-                for (const auto& argument : call->arguments) {
-                    if (analyzeExpression(argument->value)) return true;
+                const auto target = model->callTarget(call);
+                const auto* callableSymbol = target.has_value()
+                        ? model->semanticModel()->symbol(*target)
+                        : nullptr;
+                if (callableSymbol != nullptr && callableSymbol->callable.has_value() &&
+                    callableSymbol->callable->kind != semantic::CallableKind::enumCase) {
+                    const auto& params = callableSymbol->callable->parameters;
+                    std::vector<std::optional<size_t>> argForParam(params.size(), std::nullopt);
+                    std::vector<size_t> unmatchedArgs;
+                    for (size_t argIdx = 0; argIdx < call->arguments.size(); ++argIdx) {
+                        const auto& arg = call->arguments[argIdx];
+                        std::optional<size_t> matched;
+                        if (arg->label != nullptr) {
+                            for (size_t pIdx = 0; pIdx < params.size(); ++pIdx) {
+                                if (params[pIdx].label.has_value() &&
+                                    *params[pIdx].label == arg->label->rawValue) {
+                                    matched = pIdx;
+                                    break;
+                                }
+                            }
+                        }
+                        if (matched.has_value() && !argForParam[*matched].has_value()) {
+                            argForParam[*matched] = argIdx;
+                        } else {
+                            unmatchedArgs.push_back(argIdx);
+                        }
+                    }
+                    for (size_t pIdx = 0; pIdx < params.size(); ++pIdx) {
+                        if (argForParam[pIdx].has_value()) {
+                            if (analyzeExpression(call->arguments[*argForParam[pIdx]]->value)) return true;
+                        } else if (call->trailingBlock != nullptr && params[pIdx].isCollect &&
+                                   pIdx + 1 == params.size()) {
+                            if (analyzeBlock(call->trailingBlock)) return true;
+                        } else if (!params[pIdx].required && params[pIdx].declaration.has_value()) {
+                            const auto declNode = model->semanticModel()->node(*params[pIdx].declaration);
+                            syntax::ExprPtr defaultExpr;
+                            if (declNode != nullptr && declNode->kind == syntax::Kind::parameterDecl) {
+                                defaultExpr = std::static_pointer_cast<syntax::ParameterDeclSyntax>(declNode)->defaultValue;
+                            } else if (declNode != nullptr && declNode->kind == syntax::Kind::structFieldDecl) {
+                                defaultExpr = std::static_pointer_cast<syntax::StructFieldDeclSyntax>(declNode)->initializer;
+                            }
+                            if (defaultExpr != nullptr && defaultExpressionTerminates(defaultExpr)) {
+                                return true;
+                            }
+                        }
+                    }
+                    for (const auto argIdx : unmatchedArgs) {
+                        if (analyzeExpression(call->arguments[argIdx]->value)) return true;
+                    }
+                } else {
+                    for (const auto& argument : call->arguments) {
+                        if (analyzeExpression(argument->value)) return true;
+                    }
                 }
                 return model->typeOf(expression) == model->types().neverType();
             }
@@ -237,6 +320,13 @@ private:
                         array->elements.begin(),
                         array->elements.end(),
                         [this](const auto& element) { return analyzeExpression(element); });
+            }
+            case syntax::Kind::stringInterpolationExpr: {
+                const auto interp = std::static_pointer_cast<syntax::StringInterpolationExprSyntax>(expression);
+                return std::any_of(
+                        interp->expressions.begin(),
+                        interp->expressions.end(),
+                        [this](const auto& part) { return analyzeExpression(part); });
             }
             case syntax::Kind::dictionaryExpr: {
                 const auto dictionary =
@@ -269,6 +359,7 @@ private:
             case syntax::Kind::errorExpr:
             case syntax::Kind::nameExpr:
             case syntax::Kind::literalExpr:
+            case syntax::Kind::stringInterpolationExpr:
             case syntax::Kind::unitExpr:
             case syntax::Kind::parenthesizedExpr:
             case syntax::Kind::prefixExpr:
@@ -330,6 +421,19 @@ public:
             forEachFunction(root, [this](const syntax::FunctionDeclSyntax::Ptr& function) {
                 analyzeFunction(function);
             });
+            for (const auto& item : root->items) {
+                if (item != nullptr && item->kind == syntax::Kind::structDecl) {
+                    for (const auto& field : std::static_pointer_cast<syntax::StructDeclSyntax>(item)->fields) {
+                        if (field != nullptr && field->initializer != nullptr) {
+                            tracked.clear();
+                            initializingParameters.clear();
+                            linearParameters.clear();
+                            InitializationState fieldState;
+                            analyzeExpression(field->initializer, fieldState);
+                        }
+                    }
+                }
+            }
         }
         return Result { std::move(diagnostics) };
     }
@@ -372,6 +476,11 @@ private:
         const auto function = model->semanticModel()->declaredSymbol(declaration);
         const auto* binding = function.has_value() ? model->nativeBinding(*function) : nullptr;
         if (binding != nullptr && binding->kind == NativeBindingKind::cImport) return;
+        for (const auto& parameter : declaration->parameters) {
+            if (parameter == nullptr || parameter->defaultValue == nullptr) continue;
+            InitializationState defaultState;
+            analyzeExpression(parameter->defaultValue, defaultState);
+        }
         InitializationState state;
         for (const auto& parameter : declaration->parameters) {
             const auto symbol = model->semanticModel()->declaredSymbol(parameter);
@@ -855,20 +964,21 @@ private:
                     const auto* record = calleeType.has_value() ? model->types().type(*calleeType) : nullptr;
                     if (record != nullptr && record->kind == typing::TypeKind::function) valueEffects = record->effects;
                 }
-                for (size_t index = 0; state.reachable && index < call->arguments.size(); ++index) {
-                    const auto& argument = call->arguments[index];
+                const auto analyzeSuppliedArgument = [&](size_t argIndex, std::optional<size_t> paramIndex) {
+                    const auto& argument = call->arguments[argIndex];
                     // A `consume` marker on an argument that is stored (initializer, enum case,
                     // `append`) moves it even though the parameter itself only borrows.
                     const auto marked = argument->accessMarker != nullptr &&
                             argument->accessMarker->kind == kwConsume;
+                    const auto resolvedIndex = paramIndex.value_or(argIndex);
                     auto effect = callableSymbol != nullptr &&
                                         callableSymbol->callable.has_value() &&
-                                        index < callableSymbol->callable->parameters.size()
-                            ? callableSymbol->callable->parameters[index].access
-                            : index < valueEffects.size() ? valueEffects[index]
-                                                          : syntax::AccessEffect::borrowing;
+                                        resolvedIndex < callableSymbol->callable->parameters.size()
+                            ? callableSymbol->callable->parameters[resolvedIndex].access
+                            : argIndex < valueEffects.size() ? valueEffects[argIndex]
+                                                             : syntax::AccessEffect::borrowing;
                     const bool ownedArgument = target.has_value() &&
-                            model->isOwnedArgumentContext(*target, index);
+                            model->isOwnedArgumentContext(*target, resolvedIndex);
                     if (ownedArgument && !marked) effect = syntax::AccessEffect::borrowing;
                     if (marked && effect == syntax::AccessEffect::borrowing) {
                         effect = syntax::AccessEffect::consuming;
@@ -899,6 +1009,79 @@ private:
                         (effect == syntax::AccessEffect::consuming ||
                          !storagePath(argument->value).has_value())) {
                         ++pendingLinearMoves;
+                    }
+                };
+
+                if (callableSymbol != nullptr && callableSymbol->callable.has_value() &&
+                    callableSymbol->callable->kind != semantic::CallableKind::enumCase) {
+                    const auto& params = callableSymbol->callable->parameters;
+                    std::vector<std::optional<size_t>> argForParam(params.size(), std::nullopt);
+                    std::vector<size_t> unmatchedArgs;
+                    for (size_t argIndex = 0; argIndex < call->arguments.size(); ++argIndex) {
+                        const auto& argument = call->arguments[argIndex];
+                        std::optional<size_t> matched;
+                        if (argument->label != nullptr) {
+                            for (size_t pIdx = 0; pIdx < params.size(); ++pIdx) {
+                                if (params[pIdx].label.has_value() &&
+                                    *params[pIdx].label == argument->label->rawValue) {
+                                    matched = pIdx;
+                                    break;
+                                }
+                            }
+                        }
+                        if (matched.has_value() && !argForParam[*matched].has_value()) {
+                            argForParam[*matched] = argIndex;
+                        } else {
+                            unmatchedArgs.push_back(argIndex);
+                        }
+                    }
+                    const auto* typedSig = target.has_value() ? model->callable(*target) : nullptr;
+                    for (size_t pIdx = 0; state.reachable && pIdx < params.size(); ++pIdx) {
+                        if (argForParam[pIdx].has_value()) {
+                            analyzeSuppliedArgument(*argForParam[pIdx], pIdx);
+                        } else if (call->trailingBlock != nullptr && params[pIdx].isCollect &&
+                                   pIdx + 1 == params.size()) {
+                            analyzeBlock(call->trailingBlock, state);
+                        } else if (!params[pIdx].required && params[pIdx].declaration.has_value()) {
+                            const auto declNode = model->semanticModel()->node(*params[pIdx].declaration);
+                            syntax::ExprPtr defaultExpr;
+                            if (declNode != nullptr && declNode->kind == syntax::Kind::parameterDecl) {
+                                defaultExpr = std::static_pointer_cast<syntax::ParameterDeclSyntax>(declNode)->defaultValue;
+                            } else if (declNode != nullptr && declNode->kind == syntax::Kind::structFieldDecl) {
+                                defaultExpr = std::static_pointer_cast<syntax::StructFieldDeclSyntax>(declNode)->initializer;
+                            }
+                            const auto divergesDefault = [&](const syntax::ExprPtr& expr) -> bool {
+                                const auto check = [&](auto&& self, const syntax::ExprPtr& e) -> bool {
+                                    if (e == nullptr) return false;
+                                    if (model->typeOf(e) == model->types().neverType()) return true;
+                                    if (e->kind == syntax::Kind::parenthesizedExpr) {
+                                        return self(self, std::static_pointer_cast<syntax::ParenthesizedExprSyntax>(e)->expression);
+                                    }
+                                    if (e->kind == syntax::Kind::stringInterpolationExpr) {
+                                        const auto interp = std::static_pointer_cast<syntax::StringInterpolationExprSyntax>(e);
+                                        return std::any_of(interp->expressions.begin(), interp->expressions.end(),
+                                                [&](const auto& part) { return self(self, part); });
+                                    }
+                                    return false;
+                                };
+                                return check(check, expr);
+                            };
+                            if (defaultExpr != nullptr && divergesDefault(defaultExpr)) {
+                                state.reachable = false;
+                            } else if (typedSig != nullptr && pIdx < typedSig->parameters.size() &&
+                                       model->isLinear(typedSig->parameters[pIdx])) {
+                                // Omitted linear default is a pending linear temporary until the call commits (decision 0045 B8).
+                                ++pendingLinearMoves;
+                            }
+                        }
+                    }
+                    for (const auto argIndex : unmatchedArgs) {
+                        if (!state.reachable) break;
+                        analyzeSuppliedArgument(argIndex, std::nullopt);
+                    }
+                } else {
+                    for (size_t index = 0; state.reachable && index < call->arguments.size(); ++index) {
+                        analyzeSuppliedArgument(index, index);
                     }
                 }
                 pendingLinearMoves = pendingAtEntry;
@@ -940,6 +1123,14 @@ private:
                     analyzeConstructionOperand(element, false, state);
                 }
                 finishConstruction(firstMove, pendingAtEntry, state);
+                break;
+            }
+            case syntax::Kind::stringInterpolationExpr: {
+                const auto interp = std::static_pointer_cast<syntax::StringInterpolationExprSyntax>(expression);
+                for (const auto& part : interp->expressions) {
+                    if (!state.reachable) break;
+                    analyzeExpression(part, state);
+                }
                 break;
             }
             case syntax::Kind::dictionaryExpr: {
@@ -1144,7 +1335,8 @@ private:
         analyzeExpression(expression->left, state);
         if (!state.reachable) return;
         if (expression->op != nullptr &&
-            (expression->op->kind == andAnd || expression->op->kind == orOr)) {
+            (expression->op->kind == andAnd || expression->op->kind == orOr ||
+             expression->op->kind == questionQuestion)) {
             const auto skippedRight = state;
             auto evaluatedRight = state;
             analyzeExpression(expression->right, evaluatedRight);
@@ -1429,20 +1621,28 @@ private:
         if (expression->kind == syntax::Kind::nameExpr) {
             const auto symbol = model->referencedSymbol(expression);
             if (!symbol.has_value()) return std::nullopt;
+            const auto* sym = model->semanticModel()->symbol(*symbol);
+            if (sym == nullptr ||
+                (sym->kind != semantic::SymbolKind::binding &&
+                 sym->kind != semantic::SymbolKind::patternBinding &&
+                 sym->kind != semantic::SymbolKind::parameter)) {
+                return std::nullopt;
+            }
             return InitializationState::ProjectionPath { *symbol, {} };
         }
         if (expression->kind == syntax::Kind::memberExpr) {
             const auto member = std::static_pointer_cast<syntax::MemberExprSyntax>(expression);
-            auto path = storagePath(member->base);
-            if (!path.has_value()) return std::nullopt;
             const auto symbol = model->referencedSymbol(member);
             const auto* semanticMember = symbol.has_value()
                     ? model->semanticModel()->symbol(*symbol)
                     : nullptr;
-            if (semanticMember != nullptr &&
-                semanticMember->kind == semantic::SymbolKind::structureField) {
-                path->projections.push_back({ *symbol, std::nullopt, std::nullopt });
+            if (semanticMember == nullptr ||
+                semanticMember->kind != semantic::SymbolKind::structureField) {
+                return std::nullopt;
             }
+            auto path = storagePath(member->base);
+            if (!path.has_value()) return std::nullopt;
+            path->projections.push_back({ *symbol, std::nullopt, std::nullopt });
             return path;
         }
         if (expression->kind == syntax::Kind::subscriptExpr) {
@@ -1759,6 +1959,7 @@ private:
             case syntax::Kind::errorExpr:
             case syntax::Kind::nameExpr:
             case syntax::Kind::literalExpr:
+            case syntax::Kind::stringInterpolationExpr:
             case syntax::Kind::unitExpr:
             case syntax::Kind::parenthesizedExpr:
             case syntax::Kind::prefixExpr:
@@ -1793,6 +1994,18 @@ public:
             forEachFunction(root, [this](const syntax::FunctionDeclSyntax::Ptr& function) {
                 analyzeFunction(function);
             });
+            for (const auto& item : root->items) {
+                if (item != nullptr && item->kind == syntax::Kind::structDecl) {
+                    for (const auto& field : std::static_pointer_cast<syntax::StructDeclSyntax>(item)->fields) {
+                        if (field != nullptr && field->initializer != nullptr) {
+                            candidates.clear();
+                            reads.clear();
+                            visitNode(field->initializer);
+                            reportUnusedCandidates();
+                        }
+                    }
+                }
+            }
         }
         return Result { std::move(diagnostics) };
     }
@@ -1806,7 +2019,16 @@ private:
     void analyzeFunction(const syntax::FunctionDeclSyntax::Ptr& declaration) {
         candidates.clear();
         reads.clear();
+        for (const auto& parameter : declaration->parameters) {
+            if (parameter != nullptr && parameter->defaultValue != nullptr) {
+                visitNode(parameter->defaultValue);
+            }
+        }
         visitBlock(declaration->body);
+        reportUnusedCandidates();
+    }
+
+    void reportUnusedCandidates() {
         for (const auto symbolId : candidates) {
             if (reads.contains(symbolId)) continue;
             const auto* symbol = model->semanticModel()->symbol(symbolId);
@@ -1901,6 +2123,9 @@ private:
                 for (const auto& argument : call->arguments) {
                     visitExpression(argument->value);
                 }
+                if (call->trailingBlock != nullptr) {
+                    visitBlock(call->trailingBlock);
+                }
                 break;
             }
             case syntax::Kind::subscriptExpr: {
@@ -1913,6 +2138,11 @@ private:
             case syntax::Kind::arrayExpr: {
                 const auto array = std::static_pointer_cast<syntax::ArrayExprSyntax>(expression);
                 for (const auto& element : array->elements) visitExpression(element);
+                break;
+            }
+            case syntax::Kind::stringInterpolationExpr: {
+                const auto interp = std::static_pointer_cast<syntax::StringInterpolationExprSyntax>(expression);
+                for (const auto& part : interp->expressions) visitExpression(part);
                 break;
             }
             case syntax::Kind::dictionaryExpr: {
@@ -2009,6 +2239,7 @@ private:
             case syntax::Kind::errorExpr:
             case syntax::Kind::nameExpr:
             case syntax::Kind::literalExpr:
+            case syntax::Kind::stringInterpolationExpr:
             case syntax::Kind::unitExpr:
             case syntax::Kind::parenthesizedExpr:
             case syntax::Kind::prefixExpr:

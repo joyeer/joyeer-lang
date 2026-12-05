@@ -276,4 +276,200 @@ std::optional<ir::Value> Builder::lowerPropagation(
             expression->span);
 }
 
+std::optional<ir::Value> Builder::lowerCoalesce(
+        const syntax::BinaryExprSyntax::Ptr& expression) {
+    auto operand = lowerExpression(expression->left);
+    const auto resultType = typeOf(expression);
+    if (!operand.has_value() || !resultType.has_value() || currentBlockTerminated()) return std::nullopt;
+    const auto* operandType = model->types().type(operand->type);
+    const bool isResult = model->types().isResult(operandType);
+    const auto role = isResult ? ir::EnumerationRole::result : ir::EnumerationRole::optional;
+    const auto successCase = findRoleCase(operand->type, role, false);
+    const auto failureCase = findRoleCase(operand->type, role, true);
+    if (operandType == nullptr || operandType->arguments.empty() ||
+        !successCase.has_value() || !failureCase.has_value()) {
+        report(DiagnosticId::missingSymbol, expression->span,
+               "coalescing requires matching concrete enum cases");
+        return std::nullopt;
+    }
+
+    const typing::TypeId unwrappedType = operandType->arguments[0];
+    // Take ownership of the LHS only when it is already an owned temporary or explicitly consumed;
+    // a borrowed place with copyable T (including Result<T, NonCopyErr>) stays borrowed so we
+    // never copy or destroy its error payload (spec 5.12).
+    const bool ownsOperand = liveOwnedTemporaries.contains(operand->id) ||
+            (ownership.contains(operand->id) && ownership.at(operand->id) == ValueOwnership::owned);
+    if (ownsOperand) {
+        operand = acquireOwned(*operand, expression->left->span);
+        if (!operand.has_value()) return std::nullopt;
+    }
+
+    const bool hasResultValue = *resultType != model->types().voidType() &&
+            *resultType != model->types().neverType();
+    const auto resultAddress = hasResultValue
+            ? std::optional<ir::Value>(emitValue(
+                    ir::Opcode::stackAllocate,
+                    *resultType,
+                    ir::ValueCategory::address,
+                    {},
+                    expression->span))
+            : std::nullopt;
+
+    const auto successBlock = createBlock("coalesce.success");
+    const auto fallbackBlock = createBlock("coalesce.fallback");
+    const auto mergeBlock = createBlock("coalesce.merge");
+
+    auto dispatch = makeInstruction(ir::Opcode::switchPattern, expression->span);
+    dispatch.operands = { operand->id };
+    for (const auto [caseSymbol, target] :
+         { std::pair { *successCase, successBlock },
+           std::pair { *failureCase, fallbackBlock } }) {
+        const auto* definition = enumCaseDefinition(operand->type, caseSymbol);
+        if (definition == nullptr) {
+            report(DiagnosticId::missingSymbol, expression->span,
+                   "coalescing case has no concrete definition");
+            return std::nullopt;
+        }
+        ir::Pattern pattern;
+        pattern.kind = ir::PatternKind::enumCase;
+        pattern.type = operand->type;
+        pattern.symbol = caseSymbol;
+        for (const auto payloadType : definition->payloadTypes) {
+            ir::Pattern wildcard;
+            wildcard.kind = ir::PatternKind::wildcard;
+            wildcard.type = payloadType;
+            pattern.payloads.push_back(std::move(wildcard));
+        }
+        dispatch.switchCases.push_back(ir::SwitchCase { pattern, target });
+    }
+    emit(std::move(dispatch));
+
+    bool hasMergePredecessor = false;
+
+    // Success branch: `.Some(v)` or `.Ok(v)`.
+    switchToBlock(successBlock);
+    if (unwrappedType == model->types().neverType()) {
+        emit(makeInstruction(ir::Opcode::unreachable, expression->span));
+    } else {
+        pushScope();
+        auto extracted = emitExtractPayload(
+                unwrappedType, operand->id, *successCase, 0, expression->span);
+        if (requiresDestroy(extracted.type)) {
+            recordValue(extracted, ownsOperand ? ValueOwnership::owned : ValueOwnership::borrowed);
+        } else {
+            recordValue(extracted, ValueOwnership::trivial);
+        }
+
+        std::optional<ir::Value> produced = extracted;
+        if (*resultType != unwrappedType) {
+            // Wrap `v` into `Optional<T>.Some(v)` or `Result<T, E2>.Ok(v)`.
+            const auto* resTypeRec = model->types().type(*resultType);
+            const auto resRole = model->types().isResult(resTypeRec)
+                    ? ir::EnumerationRole::result
+                    : ir::EnumerationRole::optional;
+            const auto resSuccessCase = findRoleCase(*resultType, resRole, false);
+            if (!resSuccessCase.has_value()) {
+                discardScopeAfterTerminator();
+                emit(makeInstruction(ir::Opcode::unreachable, expression->span, true));
+                report(DiagnosticId::missingSymbol, expression->span,
+                       "coalescing result type has no matching success case");
+                return std::nullopt;
+            }
+            // Copying a copyable unwrapped payload `T` out of a borrowed `Result<T, NonCopyErr>`
+            // must not be rejected by `currentNoncopyableSpans` keyed on the outer `Result<T, E>` span.
+            const auto* prevNoncopyable = currentNoncopyableSpans;
+            if (!ownsOperand) currentNoncopyableSpans = nullptr;
+            const auto ownedPayload = prepareOwned(extracted, expression->span);
+            currentNoncopyableSpans = prevNoncopyable;
+            if (!ownedPayload.has_value()) {
+                discardScopeAfterTerminator();
+                emit(makeInstruction(ir::Opcode::unreachable, expression->span, true));
+                return std::nullopt;
+            }
+            produced = emitEnumConstruction(*resultType, *resSuccessCase, { *ownedPayload }, expression->span);
+        }
+        if (produced.has_value() && resultAddress.has_value()) {
+            const auto* prevNoncopyable = currentNoncopyableSpans;
+            if (!ownsOperand) currentNoncopyableSpans = nullptr;
+            const auto owned = acquireOwned(*produced, expression->span);
+            currentNoncopyableSpans = prevNoncopyable;
+            if (!owned.has_value()) {
+                discardScopeAfterTerminator();
+                emit(makeInstruction(ir::Opcode::unreachable, expression->span, true));
+                return std::nullopt;
+            }
+            emitRawStore(*owned, *resultAddress, expression->span);
+        }
+        cleanupAndPopScope(expression->span);
+        emitBranch(mergeBlock, expression->span);
+        hasMergePredecessor = true;
+    }
+
+    // Fallback branch: `.None` or `.Err(e)` -> destroy owned error payload, then evaluate RHS.
+    switchToBlock(fallbackBlock);
+    const bool neverFailure = isResult && operandType->arguments.size() > 1 &&
+            operandType->arguments[1] == model->types().neverType();
+    if (neverFailure) {
+        emit(makeInstruction(ir::Opcode::unreachable, expression->span));
+    } else {
+        pushScope();
+        if (ownsOperand && isResult && operandType->arguments.size() > 1 &&
+            requiresDestroy(operandType->arguments[1])) {
+            const auto error = emitExtractPayload(
+                    operandType->arguments[1], operand->id, *failureCase, 0, expression->span);
+            emitDestroyTemporary(error, expression->span);
+        }
+        const auto rightValue = lowerExpression(expression->right);
+        if (!currentBlockTerminated()) {
+            if (resultAddress.has_value()) {
+                if (rightValue.has_value()) {
+                    const auto coerced = coerce(*rightValue, *resultType, expression->right->span);
+                    if (!coerced.has_value()) {
+                        discardScopeAfterTerminator();
+                        emit(makeInstruction(ir::Opcode::unreachable, expression->right->span, true));
+                        return std::nullopt;
+                    }
+                    const auto owned = acquireOwned(*coerced, expression->right->span);
+                    if (!owned.has_value()) {
+                        discardScopeAfterTerminator();
+                        emit(makeInstruction(ir::Opcode::unreachable, expression->right->span, true));
+                        return std::nullopt;
+                    }
+                    emitRawStore(*owned, *resultAddress, expression->right->span);
+                } else {
+                    report(DiagnosticId::missingType, expression->right->span,
+                           "coalescing fallback did not lower a value");
+                }
+            }
+            cleanupAndPopScope(expression->right->span);
+            emitBranch(mergeBlock, expression->right->span);
+            hasMergePredecessor = true;
+        } else {
+            discardScopeAfterTerminator();
+        }
+    }
+
+    switchToBlock(mergeBlock);
+    if (!hasMergePredecessor) {
+        emit(makeInstruction(ir::Opcode::unreachable, expression->span, true));
+        return std::nullopt;
+    }
+    if (!resultAddress.has_value()) return emitUnit(expression->span);
+    if (requiresDestroy(*resultType)) {
+        registerOwnedStorage(*resultAddress);
+        return emitValue(
+                ir::Opcode::take,
+                *resultType,
+                ir::ValueCategory::value,
+                { resultAddress->id },
+                expression->span);
+    }
+    return emitValue(
+            ir::Opcode::load,
+            *resultType,
+            ir::ValueCategory::value,
+            { resultAddress->id },
+            expression->span);
+}
+
 } // namespace joyeer::lowering::detail

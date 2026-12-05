@@ -211,14 +211,28 @@ void TypeCheckingBuilder::instantiate() {
     std::vector<std::pair<semantic::NodeId, const GenericCall*>> calls;
     for (const auto& [node, call] : model->genericCalls) {
         const auto source = model->semanticModelValue->node(node);
-        // The arguments are checked, but a diverging argument prevents the call from reaching its instance.
-        if (source != nullptr && source->kind == syntax::Kind::callExpr &&
-            std::any_of(std::static_pointer_cast<syntax::CallExprSyntax>(source)->arguments.begin(),
-                        std::static_pointer_cast<syntax::CallExprSyntax>(source)->arguments.end(),
-                        [&](const auto& argument) {
-                            return model->typeOf(argument->value) == model->typeContext.neverType();
-                        })) {
-            continue;
+        // A diverging supplied argument skips instantiating the callee only when no earlier
+        // omitted parameter default needs the callee's concrete types before divergence (review-ir-m1a #5).
+        if (source != nullptr && source->kind == syntax::Kind::callExpr) {
+            const auto callSyntax = std::static_pointer_cast<syntax::CallExprSyntax>(source);
+            const bool hasNeverArg = std::any_of(
+                    callSyntax->arguments.begin(),
+                    callSyntax->arguments.end(),
+                    [&](const auto& argument) {
+                        return model->typeOf(argument->value) == model->typeContext.neverType();
+                    });
+            const bool hasNeverTypeArg = std::any_of(
+                    call.arguments.begin(),
+                    call.arguments.end(),
+                    [&](TypeId arg) { return arg == model->typeContext.neverType(); });
+            const auto* calleeSym = symbolOf(call.callee);
+            const size_t suppliedCount = callSyntax->arguments.size() +
+                    (callSyntax->trailingBlock != nullptr ? 1u : 0u);
+            const bool hasOmittedDefault = calleeSym != nullptr && calleeSym->callable.has_value() &&
+                    suppliedCount < calleeSym->callable->parameters.size();
+            if (hasNeverArg && (!hasOmittedDefault || hasNeverTypeArg)) {
+                continue;
+            }
         }
         calls.emplace_back(node, &call);
     }
@@ -387,8 +401,72 @@ void TypeCheckingBuilder::instantiate() {
     }
     // The `deinit` of every concrete instance of a generic struct is an instance too (spec 20.12);
     // finding one can intern new types, so the two are run until neither adds anything.
+    std::unordered_set<semantic::NodeId> reportedVoidCollects;
     const auto requireDeinitInstances = [&]() -> std::optional<bool> {
         bool added = false;
+        // Precompute every concrete Array<T> used by `@collect` blocks across root bodies,
+        // instantiated generic functions/methods, and concrete generic struct field defaults.
+        std::unordered_set<TypeId> collectArrayTypes;
+        const auto recordCollectInstance = [&](semantic::NodeId callNodeId,
+                                               const CollectBlockInfo& collectInfo,
+                                               const std::unordered_map<semantic::SymbolId, TypeId>* sub,
+                                               std::optional<size_t> requiredBy) {
+            const auto elem = sub != nullptr
+                    ? model->typeContext.substitute(collectInfo.elementType, *sub)
+                    : collectInfo.elementType;
+            const auto arr = sub != nullptr
+                    ? model->typeContext.substitute(collectInfo.arrayType, *sub)
+                    : collectInfo.arrayType;
+            if (model->typeContext.mentionsTypeParameter(arr)) return;
+            if (elem == model->typeContext.voidType() || elem == model->typeContext.neverType()) {
+                if (reportedVoidCollects.insert(callNodeId).second) {
+                    report(TypeCheckingDiagnosticId::invalidCollectParameter,
+                           collectInfo.span,
+                           "a '@collect' trailing block cannot collect element type '" +
+                                   model->typeContext.displayName(elem) + "' (spec 3.2.8)",
+                           "pass the array explicitly by label instead",
+                           std::nullopt,
+                           instantiationChain(requiredBy));
+                }
+                return;
+            }
+            collectArrayTypes.insert(arr);
+        };
+        const size_t typeSnapshotSize = model->typeContext.size();
+        for (const auto& [callNodeId, collectInfo] : model->collectBlocks) {
+            if (!model->typeContext.mentionsTypeParameter(collectInfo.arrayType)) {
+                recordCollectInstance(callNodeId, collectInfo, nullptr, std::nullopt);
+                continue;
+            }
+            if (!collectInfo.caller.has_value()) continue;
+            for (size_t instIdx = 0; instIdx < model->instanceList.size(); ++instIdx) {
+                const auto& inst = model->instanceList[instIdx];
+                if (inst.function == *collectInfo.caller) {
+                    recordCollectInstance(callNodeId, collectInfo, &inst.substitution, instIdx);
+                }
+            }
+            const auto* callerSym = symbolOf(*collectInfo.caller);
+            if (callerSym != nullptr && callerSym->kind == semantic::SymbolKind::structure) {
+                const auto* structParams = model->genericParameters(*collectInfo.caller);
+                if (structParams != nullptr) {
+                    for (TypeId tid = 0; tid < typeSnapshotSize; ++tid) {
+                        const auto* trec = model->typeContext.type(tid);
+                        if (trec == nullptr || trec->kind != TypeKind::structure ||
+                            trec->symbol != *collectInfo.caller ||
+                            trec->arguments.size() != structParams->size() ||
+                            model->typeContext.mentionsTypeParameter(tid)) {
+                            continue;
+                        }
+                        const auto concreteArgs = trec->arguments;
+                        std::unordered_map<semantic::SymbolId, TypeId> structSub;
+                        for (size_t i = 0; i < structParams->size(); ++i) {
+                            structSub.emplace((*structParams)[i], concreteArgs[i]);
+                        }
+                        recordCollectInstance(callNodeId, collectInfo, &structSub, std::nullopt);
+                    }
+                }
+            }
+        }
         for (TypeId id = 0; id < model->typeContext.size(); ++id) {
             const auto* record = model->typeContext.type(id);
             if (record == nullptr || record->kind != TypeKind::structure || record->arguments.empty() ||
@@ -400,6 +478,26 @@ void TypeCheckingBuilder::instantiate() {
             const auto node = model->semanticModelValue->node(*symbol->declaration);
             if (node == nullptr || node->kind != syntax::Kind::structDecl) continue;
             const auto deinitializer = std::static_pointer_cast<syntax::StructDeclSyntax>(node)->deinitializer;
+            // Generic calls inside a generic struct's field default initializers (review-ts-m1a #2c).
+            if (const auto fieldCalls = callsIn.find(record->symbol); fieldCalls != callsIn.end()) {
+                const auto* structParams = model->genericParameters(record->symbol);
+                if (structParams != nullptr && structParams->size() == record->arguments.size()) {
+                    std::unordered_map<semantic::SymbolId, TypeId> structSub;
+                    for (size_t i = 0; i < structParams->size(); ++i) {
+                        structSub.emplace((*structParams)[i], record->arguments[i]);
+                    }
+                    for (const auto* call : fieldCalls->second) {
+                        std::vector<TypeId> substitutedArgs;
+                        substitutedArgs.reserve(call->arguments.size());
+                        for (const auto arg : call->arguments) {
+                            substitutedArgs.push_back(model->typeContext.substitute(arg, structSub));
+                        }
+                        if (model->instanceIndex(call->callee, substitutedArgs).has_value()) continue;
+                        if (!require(*call, std::move(substitutedArgs), std::nullopt)) return std::nullopt;
+                        added = true;
+                    }
+                }
+            }
             if (deinitializer == nullptr) continue;
             const auto deinit = model->semanticModelValue->declaredSymbol(deinitializer);
             if (!deinit.has_value() || model->genericParameters(*deinit) == nullptr) continue;
@@ -423,6 +521,20 @@ void TypeCheckingBuilder::instantiate() {
                 if (const auto utf8 = model->arrayRoleMethod(id, semantic::LibraryRole::stringUtf8);
                     utf8.has_value() && arguments == std::vector<TypeId> { model->typeContext.uint8Type() }) {
                     required.push_back(*utf8);
+                }
+                // `@collect` trailing blocks use `array_append`, `array_splice_move`, and (when copyable)
+                // `array_splice_copy` on the collected array type (decision 0042).
+                if (collectArrayTypes.contains(id)) {
+                    if (const auto append = model->arrayRoleMethod(id, semantic::LibraryRole::arrayAppend)) {
+                        required.push_back(*append);
+                    }
+                    if (const auto spliceMove = model->arrayRoleMethod(id, semantic::LibraryRole::arraySpliceMove)) {
+                        required.push_back(*spliceMove);
+                    }
+                    if (const auto spliceCopy = model->arrayRoleMethod(id, semantic::LibraryRole::arraySpliceCopy);
+                        spliceCopy.has_value() && model->isCopyable(id)) {
+                        required.push_back(*spliceCopy);
+                    }
                 }
             }
             if (model->isDictRoleType(id)) {

@@ -40,8 +40,9 @@ lexical scope takes precedence over it; a name imported from another module does
   identifier). It is **not** a value: a variable is not a valid argument
   (`spawn-target-not-function`).
 - `input:` is the argument for the target's only parameter. As for every `consuming` argument
-  (§4.3), it must be written with `consume`, a literal or a temporary included
-  (`type-checking.invalid-consume-argument`).
+  (§4.3), a place expression must be written with `consume`
+  (`type-checking.invalid-consume-argument`), while an rvalue temporary (such as
+  a literal or constructor) omits `consume`.
 
 The call has type `JoinHandle<R>`, where `R` is the function's result type (`Void` included).
 
@@ -196,7 +197,7 @@ Type checking unless noted.
 | `spawn-target-parameters` | the target does not have exactly one parameter, or it is not `consuming` |
 | `spawn-target-never` | the target returns `Never` |
 | `name-resolution.argument-out-of-order`, `argument-count-mismatch`, `unexpected-argument-label` | wrong labels, order, or a missing or extra argument of `spawn` |
-| `invalid-consume-argument` | `input:` without `consume`; `join` without `consume` or on a temporary, borrowed, or `inout` handle |
+| `invalid-consume-argument` | `input:` on a place without `consume`; `join` without `consume` or on a temporary, borrowed, or `inout` handle |
 | `copy-of-noncopyable` | copying a `JoinHandle` |
 | `linear-collection-element`, `linear-top-level-binding`, `linear-in-deinit-type` | a handle in a `Dict` or `for-in`, a top-level `let`, or a `deinit` type |
 | `semantic-analysis.linear-not-consumed` | a path leaves a handle unjoined |
@@ -346,5 +347,5 @@ wake this thread`. A channel of capacity `n` holds at most `n` values.
 | `lexer.unsupported-syntax` | written `Any`, including as a channel type argument |
 | `type-checking.channel-element-type` | an element type of `Never` |
 | `type-checking.copy-of-noncopyable` | copying an end |
-| `type-checking.invalid-consume-argument` | `send` without `consume` on its value; `close` without `consume`, on a borrowed end, or on an array element |
+| `type-checking.invalid-consume-argument` | `send` without `consume` on a place value; `close` without `consume`, on a borrowed end, or on an array element |
 | `semantic-analysis.use-after-consume` | using an end after `close` |

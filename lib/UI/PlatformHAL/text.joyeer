@@ -1,0 +1,254 @@
+// Authorized C ABI wrapper for native text shaping and glyph rasterization (M1).
+
+@c_extern(symbol: "joyeer_ui_text_create")
+private func nativeTextCreate(): Int
+
+@c_extern(symbol: "joyeer_ui_text_destroy")
+private func nativeTextDestroy(engine: Int): Void
+
+@c_extern(symbol: "joyeer_ui_text_resolve_font")
+private func nativeTextResolveFont(
+    engine: Int,
+    family: String,
+    weight: UInt32,
+    style: UInt32): Int32
+
+@c_extern(symbol: "joyeer_ui_text_shape_line",
+    pointer: "outMetrics", pointer: "outGlyphs")
+private func nativeTextShapeLine(
+    engine: Int,
+    fontId: Int32,
+    fontSizePx: Float,
+    dpiScale: Float,
+    text: String,
+    outMetrics: inout [UInt8],
+    outGlyphs: inout [UInt8],
+    maxGlyphs: Int32): Int32
+
+@c_extern(symbol: "joyeer_ui_text_rasterize_glyph",
+    pointer: "outInfo", pointer: "outPixels")
+private func nativeTextRasterizeGlyph(
+    engine: Int,
+    fontFaceId: UInt32,
+    glyphId: UInt32,
+    fontSizePx: Float,
+    dpiScale: Float,
+    outInfo: inout [UInt8],
+    outPixels: inout [UInt8],
+    outPixelsCap: Int32): Int32
+
+public let fontStyleNormal: UInt32 = 0
+public let fontStyleItalic: UInt32 = 1
+
+public let textMetricsWireBytes: Int = 16
+public let shapedGlyphWireBytes: Int = 24
+public let glyphInfoWireBytes: Int = 16
+
+public struct HalLineMetrics {
+    public let advanceWidth: Float
+    public let ascent: Float
+    public let descent: Float
+    public let lineGap: Float
+}
+
+public struct HalShapedGlyph {
+    public let fontFaceId: UInt32
+    public let glyphId: UInt32
+    public let x: Float
+    public let y: Float
+    public let advance: Float
+    public let utf8Offset: UInt32
+}
+
+public struct HalShapedLine {
+    public let metrics: HalLineMetrics
+    public let glyphs: [HalShapedGlyph]
+}
+
+public struct HalRasterizedGlyph {
+    public let width: UInt32
+    public let height: UInt32
+    public let bearingX: Int32
+    public let bearingY: Int32
+    public let pixels: [UInt8]
+}
+
+public func readI32LE(buffer: [UInt8], offset: Int): Int32 {
+    let bits = readU32LE(buffer: buffer, offset: offset)
+    return bits &as Int32
+}
+
+public func decodeLineMetricsBuffer(bytes: [UInt8]): Result<HalLineMetrics, HalError> {
+    if bytes.count < textMetricsWireBytes {
+        return .Err(.InvalidArgument)
+    }
+    return .Ok(HalLineMetrics(
+        advanceWidth: readF32LE(buffer: bytes, offset: 0),
+        ascent: readF32LE(buffer: bytes, offset: 4),
+        descent: readF32LE(buffer: bytes, offset: 8),
+        lineGap: readF32LE(buffer: bytes, offset: 12)))
+}
+
+public func decodeShapedGlyphsBuffer(bytes: [UInt8], count: Int): Result<[HalShapedGlyph], HalError> {
+    if count < 0 || bytes.count < count * shapedGlyphWireBytes {
+        return .Err(.InvalidArgument)
+    }
+    var glyphs: [HalShapedGlyph] = []
+    var index = 0
+    while index < count {
+        let base = index * shapedGlyphWireBytes
+        &glyphs.append(element: HalShapedGlyph(
+            fontFaceId: readU32LE(buffer: bytes, offset: base),
+            glyphId: readU32LE(buffer: bytes, offset: base + 4),
+            x: readF32LE(buffer: bytes, offset: base + 8),
+            y: readF32LE(buffer: bytes, offset: base + 12),
+            advance: readF32LE(buffer: bytes, offset: base + 16),
+            utf8Offset: readU32LE(buffer: bytes, offset: base + 20)))
+        index += 1
+    }
+    return .Ok(glyphs)
+}
+
+// Noncopyable native text engine owner with deterministic cleanup on drop.
+public struct NativeTextEngine {
+    var handle: Int
+
+    deinit() {
+        if self.handle != 0 {
+            nativeTextDestroy(engine: self.handle)
+            &self.handle = 0
+        }
+    }
+
+    public func isOpen(): Bool {
+        return self.handle != 0
+    }
+
+    public func resolveFont(family: String, weight: UInt32, style: UInt32): Result<Int32, HalError> {
+        if self.handle == 0 { return .Err(.InvalidHandle) }
+        let id = nativeTextResolveFont(
+            engine: self.handle, family: family, weight: weight, style: style)
+        if id < 0 {
+            return .Err(halErrorFromStatus(status: id))
+        }
+        if id == 0 {
+            return .Err(.PlatformFailure)
+        }
+        return .Ok(id)
+    }
+
+    public func shapeLine(
+        fontId: Int32,
+        fontSizePx: Float,
+        dpiScale: Float,
+        text: String): Result<HalShapedLine, HalError> {
+        if self.handle == 0 { return .Err(.InvalidHandle) }
+        var metricsBuf = zeroBuffer(length: textMetricsWireBytes)
+        var cap: Int32 = 64
+        let estimated = text.count + 16
+        if estimated > 64 {
+            cap = estimated as Int32
+        }
+        var glyphBuf = zeroBuffer(length: (cap as Int) * shapedGlyphWireBytes)
+        var total = nativeTextShapeLine(
+            engine: self.handle,
+            fontId: fontId,
+            fontSizePx: fontSizePx,
+            dpiScale: dpiScale,
+            text: text,
+            outMetrics: &metricsBuf,
+            outGlyphs: &glyphBuf,
+            maxGlyphs: cap)
+        if total < 0 {
+            return .Err(halErrorFromStatus(status: total))
+        }
+        if total > cap {
+            cap = total
+            glyphBuf = zeroBuffer(length: (cap as Int) * shapedGlyphWireBytes)
+            total = nativeTextShapeLine(
+                engine: self.handle,
+                fontId: fontId,
+                fontSizePx: fontSizePx,
+                dpiScale: dpiScale,
+                text: text,
+                outMetrics: &metricsBuf,
+                outGlyphs: &glyphBuf,
+                maxGlyphs: cap)
+            if total < 0 {
+                return .Err(halErrorFromStatus(status: total))
+            }
+        }
+        let metrics = decodeLineMetricsBuffer(bytes: metricsBuf)?
+        let glyphs = decodeShapedGlyphsBuffer(bytes: glyphBuf, count: total as Int)?
+        return .Ok(HalShapedLine(metrics: metrics, glyphs: glyphs))
+    }
+
+    public func rasterizeGlyph(
+        fontFaceId: UInt32,
+        glyphId: UInt32,
+        fontSizePx: Float,
+        dpiScale: Float): Result<HalRasterizedGlyph, HalError> {
+        if self.handle == 0 { return .Err(.InvalidHandle) }
+        var infoBuf = zeroBuffer(length: glyphInfoWireBytes)
+        var pixelBuf = zeroBuffer(length: 1024)
+        var required = nativeTextRasterizeGlyph(
+            engine: self.handle,
+            fontFaceId: fontFaceId,
+            glyphId: glyphId,
+            fontSizePx: fontSizePx,
+            dpiScale: dpiScale,
+            outInfo: &infoBuf,
+            outPixels: &pixelBuf,
+            outPixelsCap: 1024)
+        if required < 0 {
+            return .Err(halErrorFromStatus(status: required))
+        }
+        if required > 1024 {
+            pixelBuf = zeroBuffer(length: required as Int)
+            required = nativeTextRasterizeGlyph(
+                engine: self.handle,
+                fontFaceId: fontFaceId,
+                glyphId: glyphId,
+                fontSizePx: fontSizePx,
+                dpiScale: dpiScale,
+                outInfo: &infoBuf,
+                outPixels: &pixelBuf,
+                outPixelsCap: required)
+            if required < 0 {
+                return .Err(halErrorFromStatus(status: required))
+            }
+        }
+        let width = readU32LE(buffer: infoBuf, offset: 0)
+        let height = readU32LE(buffer: infoBuf, offset: 4)
+        let bearingX = readI32LE(buffer: infoBuf, offset: 8)
+        let bearingY = readI32LE(buffer: infoBuf, offset: 12)
+        var trimmed: [UInt8] = []
+        var idx = 0
+        let count = required as Int
+        while idx < count {
+            &trimmed.append(element: pixelBuf[idx])
+            idx += 1
+        }
+        return .Ok(HalRasterizedGlyph(
+            width: width,
+            height: height,
+            bearingX: bearingX,
+            bearingY: bearingY,
+            pixels: trimmed))
+    }
+
+    public consuming func close(): Void {
+        if self.handle != 0 {
+            nativeTextDestroy(engine: self.handle)
+            &self.handle = 0
+        }
+    }
+}
+
+public func createNativeTextEngine(): Result<NativeTextEngine, HalError> {
+    let handle = nativeTextCreate()
+    if handle == 0 {
+        return .Err(.PlatformFailure)
+    }
+    return .Ok(NativeTextEngine(handle: handle))
+}

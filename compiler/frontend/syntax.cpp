@@ -31,6 +31,7 @@ const char* kindName(Kind kind) {
         case Kind::errorExpr: return "error_expr";
         case Kind::nameExpr: return "name_expr";
         case Kind::literalExpr: return "literal_expr";
+        case Kind::stringInterpolationExpr: return "string_interpolation_expr";
         case Kind::unitExpr: return "unit_expr";
         case Kind::parenthesizedExpr: return "parenthesized_expr";
         case Kind::prefixExpr: return "prefix_expr";
@@ -135,9 +136,11 @@ void appendNode(std::ostringstream& out, const NodePtr& node, size_t depth) {
                 << " access=" << (value->accessKeyword == nullptr
                         ? "borrowing"
                         : tokenText(value->accessKeyword))
+                << (value->isCollect ? " collect=yes" : "")
                 << (value->isReceiver ? " receiver=yes" : "")
                 << '\n';
             appendNode(out, value->type, depth + 1);
+            if (value->defaultValue != nullptr) appendNode(out, value->defaultValue, depth + 1);
             return;
         }
         case Kind::structDecl: {
@@ -244,6 +247,12 @@ void appendNode(std::ostringstream& out, const NodePtr& node, size_t depth) {
             out << " value=" << std::quoted(tokenText(value->literal)) << '\n';
             return;
         }
+        case Kind::stringInterpolationExpr: {
+            const auto value = std::static_pointer_cast<StringInterpolationExprSyntax>(node);
+            out << " parts=" << value->expressions.size() << '\n';
+            for (const auto& expr : value->expressions) appendNode(out, expr, depth + 1);
+            return;
+        }
         case Kind::parenthesizedExpr: {
             const auto value = std::static_pointer_cast<ParenthesizedExprSyntax>(node);
             out << '\n';
@@ -293,6 +302,7 @@ void appendNode(std::ostringstream& out, const NodePtr& node, size_t depth) {
             out << '\n';
             appendNode(out, value->callee, depth + 1);
             for (const auto& argument : value->arguments) appendNode(out, argument, depth + 1);
+            if (value->trailingBlock != nullptr) appendNode(out, value->trailingBlock, depth + 1);
             return;
         }
         case Kind::callArgument: {

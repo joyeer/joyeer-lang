@@ -113,6 +113,22 @@ public func zeroEdges(): Edges {
     return uniformEdges(width: 0.0)
 }
 
+public struct Size {
+    public let width: Float
+    public let height: Float
+}
+
+public func zeroSize(): Size {
+    return Size(width: 0.0, height: 0.0)
+}
+
+public struct UvRect {
+    public let u0: Float
+    public let v0: Float
+    public let u1: Float
+    public let v1: Float
+}
+
 public struct Quad {
     public let bounds: Rect
     public let clip: Rect
@@ -130,4 +146,18 @@ public struct Shadow {
     public let blurRadius: Float
     public let offsetX: Float
     public let offsetY: Float
+}
+
+public struct MonochromeSprite {
+    public let bounds: Rect
+    public let clip: Rect
+    public let uv: UvRect
+    public let color: Color
+}
+
+public struct PolychromeSprite {
+    public let bounds: Rect
+    public let clip: Rect
+    public let uv: UvRect
+    public let tint: Color
 }

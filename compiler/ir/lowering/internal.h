@@ -182,6 +182,11 @@ private:
     // lowering reads is substituted with its arguments, and requirement calls reach witnesses.
     const typing::Instance* currentInstance = nullptr;
     std::optional<size_t> currentInstanceIndex;
+    // Active type-parameter substitution when lowering an omitted default expression of a generic callee.
+    const std::unordered_map<semantic::SymbolId, typing::TypeId>* activeSubstitution = nullptr;
+    // When set, instructions emitted for an omitted default expression stamp the call site's span
+    // in the caller's debug scope and avoid creating duplicate lexical scopes/variables.
+    std::optional<SourceSpan> defaultEvalSpan;
     std::vector<ir::FunctionId> instanceFunctions;
     // Per generic function: spans of the expressions whose type is noncopyable in the generic body
     // (see prepareOwned).
@@ -208,6 +213,13 @@ private:
     // temporary, so a later operand that consumes or reassigns the binding it
     // was read from cannot leave the deferred lookup with a dangling key.
     using DeferredAddress = std::function<std::optional<ir::Value>()>;
+
+    // Target stack slot and types for lowering a `@collect` trailing block (decision 0042).
+    struct CollectLowerTarget {
+        ir::Value slot;
+        typing::TypeId elementType = typing::invalidTypeId;
+        typing::TypeId arrayType = typing::invalidTypeId;
+    };
 
     // ---- module.cpp: the driver, diagnostics, and the substituted types lowering reads
     // Appends one diagnostic. Lowering continues after a report; `build` returns them all.
@@ -401,7 +413,9 @@ private:
     // Lowers `break` or `continue`, destroying the loop body's live cleanups first.
     void lowerLoopControl(const syntax::NodePtr& statement);
     // Lowers `while` to header, body and exit blocks.
-    void lowerWhile(const syntax::WhileStmtSyntax::Ptr& statement);
+    void lowerWhile(
+            const syntax::WhileStmtSyntax::Ptr& statement,
+            const CollectLowerTarget* collectTarget = nullptr);
     // Lowers `return`, with or without a value.
     void lowerReturn(const syntax::ReturnExprSyntax::Ptr& expression);
     // Lowers a returned value; a noncopyable place rooted in a local is moved out, not copied.
@@ -417,6 +431,8 @@ private:
     // Lowers a literal to a constant, or `nil` to Optional's absent case.
     std::optional<ir::Value> lowerLiteral(
             const syntax::LiteralExprSyntax::Ptr& expression);
+    std::optional<ir::Value> lowerStringInterpolation(
+            const syntax::StringInterpolationExprSyntax::Ptr& expression);
     // Lowers a function named as a value (spec 5.6.1) to its address.
     std::optional<ir::Value> lowerFunctionAddress(semantic::SymbolId symbol, const syntax::NodePtr& expression);
     // Whether `expression` names a function used as a value rather than called.
@@ -556,13 +572,17 @@ private:
     // Lowers `x?`: the success payload continues; the failure returns from the function.
     std::optional<ir::Value> lowerPropagation(
             const syntax::PropagateExprSyntax::Ptr& expression);
+    std::optional<ir::Value> lowerCoalesce(
+            const syntax::BinaryExprSyntax::Ptr& expression);
 
     // ---- patterns.cpp: `match`, patterns, and pattern bindings
     // Noncopyable bindings must move; bindings needing destruction can also move from a temporary.
     bool patternBindsMovablePayload(const syntax::PatternPtr& pattern, bool moveCopyable) const;
     // Lowers `match` to a pattern switch, one block per arm up to the first that matches every
     // value, and a merge block.
-    std::optional<ir::Value> lowerMatch(const syntax::MatchExprSyntax::Ptr& expression);
+    std::optional<ir::Value> lowerMatch(
+            const syntax::MatchExprSyntax::Ptr& expression,
+            const CollectLowerTarget* collectTarget = nullptr);
     // Whether a top-level arm pattern matches every value, so no later arm can run.
     static bool catchesEveryValue(const syntax::PatternPtr& pattern);
     // Lowers a syntax pattern to the IR pattern the switch tests.
@@ -584,6 +604,20 @@ private:
     // ---- calls.cpp: direct and indirect calls, arguments, and struct construction
     // Lowers a call: special targets first, then the receiver and arguments, then the call.
     std::optional<ir::Value> lowerCall(const syntax::CallExprSyntax::Ptr& expression);
+    std::optional<ir::Value> lowerCollectBlock(
+            const syntax::CallExprSyntax::Ptr& expression,
+            const typing::CollectBlockInfo& collectInfo,
+            bool consumesValue,
+            std::vector<ir::Value>& consumedArguments);
+    void lowerCollectBlockItems(
+            const syntax::BlockExprSyntax::Ptr& block,
+            const CollectLowerTarget& target);
+    void lowerCollectItem(
+            const syntax::NodePtr& item,
+            const CollectLowerTarget& target);
+    void lowerCollectIf(
+            const syntax::IfExprSyntax::Ptr& expression,
+            const CollectLowerTarget& target);
     // The IR function of `requirement`'s witness for `base`: an instance for a generic witness.
     std::optional<ir::FunctionId> witnessFunction(typing::TypeId base, semantic::SymbolId requirement);
     // The IR function a direct call reaches: the target, a generic instance or a witness.

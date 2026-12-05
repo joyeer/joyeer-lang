@@ -1,0 +1,260 @@
+// Declarative Element<A> value tree and core pure-function UI primitives (docs/impl/ui.md §6).
+
+public enum ElementKind<A: Copyable> {
+    Box,
+    Text(content: String),
+    Button(label: String, onClick: A?),
+    Checkbox(label: String, checked: Bool, onToggle: A?),
+    ScrollView,
+}
+
+public struct Element<A: Copyable> {
+    public let key: String?
+    public let kind: ElementKind<A>
+    public let styles: [Style]
+    public let onClick: A?
+    public let children: [Element<A>]
+}
+
+// Generic styled container (defaults to Column direction).
+public func View<A: Copyable>(
+    styles: [Style] = [],
+    key: String? = nil,
+    onClick: A? = nil,
+    @collect children: [Element<A>] = []): Element<A> {
+    return Element(
+        key: key,
+        kind: .Box,
+        styles: styles,
+        onClick: onClick,
+        children: children)
+}
+
+// Vertical stack container.
+public func VStack<A: Copyable>(
+    gap: Float = 8.0,
+    styles: [Style] = [],
+    key: String? = nil,
+    @collect children: [Element<A>] = []): Element<A> {
+    var combined: [Style] = [.FlexDirection(.Column), .Gap(gap)]
+    for style in styles {
+        &combined.append(element: style)
+    }
+    return Element(
+        key: key,
+        kind: .Box,
+        styles: combined,
+        onClick: nil,
+        children: children)
+}
+
+// Horizontal stack container.
+public func HStack<A: Copyable>(
+    gap: Float = 8.0,
+    styles: [Style] = [],
+    key: String? = nil,
+    @collect children: [Element<A>] = []): Element<A> {
+    var combined: [Style] = [.FlexDirection(.Row), .Gap(gap)]
+    for style in styles {
+        &combined.append(element: style)
+    }
+    return Element(
+        key: key,
+        kind: .Box,
+        styles: combined,
+        onClick: nil,
+        children: children)
+}
+
+// Single-line text leaf measured by DirectWrite during Flexbox layout.
+public func Text<A: Copyable>(
+    value: String,
+    styles: [Style] = [],
+    key: String? = nil): Element<A> {
+    return Element(
+        key: key,
+        kind: .Text(content: value),
+        styles: styles,
+        onClick: nil,
+        children: [])
+}
+
+// Interactive button with default styling, hover transition, and click action.
+public func Button<A: Copyable>(
+    label: String,
+    onClick: A,
+    styles: [Style] = [],
+    key: String? = nil): Element<A> {
+    var combined: [Style] = [
+        .PaddingXY(horizontal: 14.0, vertical: 8.0),
+        .CornerRadius(8.0),
+        .Background(colorRgb8(r: 45, g: 108, b: 223)),
+        .Color(colorRgb8(r: 255, g: 255, b: 255)),
+        .FontSize(14.0),
+        .FontWeight(.SemiBold),
+        .AlignSelf(.Start),
+        .Transition(ms: 140),
+        .Hover([
+            .Background(colorRgb8(r: 68, g: 132, b: 245)),
+        ]),
+    ]
+    var i = 0
+    while i < styles.count {
+        &combined.append(element: styles[i])
+        i += 1
+    }
+    return Element(
+        key: key,
+        kind: .Button(label: label, onClick: onClick),
+        styles: combined,
+        onClick: nil,
+        children: [])
+}
+
+// Interactive checkbox with retained hover transition and toggle action.
+public func Checkbox<A: Copyable>(
+    label: String,
+    checked: Bool,
+    onToggle: A,
+    styles: [Style] = [],
+    key: String? = nil): Element<A> {
+    var combined: [Style] = [
+        .PaddingXY(horizontal: 6.0, vertical: 6.0),
+        .CornerRadius(6.0),
+        .Color(colorRgb8(r: 226, g: 232, b: 240)),
+        .FontSize(14.0),
+        .AlignSelf(.Start),
+        .Transition(ms: 120),
+        .Hover([
+            .Background(colorRgba8(r: 255, g: 255, b: 255, a: 18)),
+        ]),
+    ]
+    var i = 0
+    while i < styles.count {
+        &combined.append(element: styles[i])
+        i += 1
+    }
+    return Element(
+        key: key,
+        kind: .Checkbox(label: label, checked: checked, onToggle: onToggle),
+        styles: combined,
+        onClick: nil,
+        children: [])
+}
+
+// Vertically scrollable clipped viewport preserving scroll offset in the retained arena.
+public func ScrollView<A: Copyable>(
+    styles: [Style] = [],
+    key: String? = nil,
+    @collect children: [Element<A>] = []): Element<A> {
+    var combined: [Style] = [.FlexDirection(.Column)]
+    for style in styles {
+        &combined.append(element: style)
+    }
+    return Element(
+        key: key,
+        kind: .ScrollView,
+        styles: combined,
+        onClick: nil,
+        children: children)
+}
+
+// Elevated card surface container with default padding, rounded corners, and subtle border.
+public func Card<A: Copyable>(
+    gap: Float = 10.0,
+    styles: [Style] = [],
+    key: String? = nil,
+    @collect children: [Element<A>] = []): Element<A> {
+    var combined: [Style] = [
+        .FlexDirection(.Column),
+        .Gap(gap),
+        .Padding(16.0),
+        .CornerRadius(12.0),
+        .Background(colorRgb8(r: 24, g: 30, b: 42)),
+        .Border(width: 1.0, color: colorRgba8(r: 255, g: 255, b: 255, a: 24)),
+    ]
+    for style in styles {
+        &combined.append(element: style)
+    }
+    return Element(
+        key: key,
+        kind: .Box,
+        styles: combined,
+        onClick: nil,
+        children: children)
+}
+
+// Flexible spacer consuming remaining space along its parent stack's main axis.
+public func Spacer<A: Copyable>(): Element<A> {
+    return Element(
+        key: nil,
+        kind: .Box,
+        styles: [.FlexGrow(1.0)],
+        onClick: nil,
+        children: [])
+}
+
+// Thin horizontal rule divider.
+public func Divider<A: Copyable>(
+    color: Color = colorRgba8(r: 255, g: 255, b: 255, a: 22),
+    height: Float = 1.0): Element<A> {
+    return Element(
+        key: nil,
+        kind: .Box,
+        styles: [.Width(.Percent(100.0)), .Height(.Px(height)), .Background(color)],
+        onClick: nil,
+        children: [])
+}
+
+// Compact pill badge for status labels and counters.
+public func Badge<A: Copyable>(
+    label: String,
+    background: Color = colorRgba8(r: 56, g: 189, b: 248, a: 36),
+    color: Color = colorRgb8(r: 125, g: 211, b: 252)): Element<A> {
+    return View(styles: [
+        .PaddingXY(horizontal: 10.0, vertical: 4.0),
+        .CornerRadius(999.0),
+        .Background(background),
+        .AlignSelf(.Center),
+    ]) {
+        Text(value: label, styles: [.FontSize(12.0), .FontWeight(.SemiBold), .Color(color)])
+    }
+}
+
+// Recursively transforms actions carried by an Element<A> subtree into Element<B> for TEA composition.
+public func mapAction<A: Copyable, B: Copyable>(
+    element: Element<A>,
+    transform: (A): B): Element<B> {
+    let mappedKind: ElementKind<B> = match element.kind {
+        .Box => .Box,
+        .Text(content: c) => .Text(content: c),
+        .Button(label: l, onClick: opt) => .Button(
+            label: l,
+            onClick: match opt {
+                .Some(a) => .Some(transform(a)),
+                .None => nil,
+            }),
+        .Checkbox(label: l, checked: chk, onToggle: opt) => .Checkbox(
+            label: l,
+            checked: chk,
+            onToggle: match opt {
+                .Some(a) => .Some(transform(a)),
+                .None => nil,
+            }),
+        .ScrollView => .ScrollView,
+    }
+    let mappedClick: B? = match element.onClick {
+        .Some(a) => .Some(transform(a)),
+        .None => nil,
+    }
+    var mappedChildren: [Element<B>] = []
+    for child in element.children {
+        &mappedChildren.append(element: mapAction(element: child, transform: transform))
+    }
+    return Element(
+        key: element.key,
+        kind: mappedKind,
+        styles: element.styles,
+        onClick: mappedClick,
+        children: mappedChildren)
+}

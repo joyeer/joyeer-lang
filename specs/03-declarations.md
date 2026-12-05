@@ -176,8 +176,13 @@ which initializes `self` field-by-field, §3.7).
 
 #### 3.2.5 Default parameter values
 
-A parameter may declare a default value with `= expression` (§3.2 grammar).
-When the caller omits that argument, the default expression is used.
+([Decision 0045](../docs/decisions/0045-function-parameter-default-values.md).)
+A `borrowing` or `consuming` parameter of a function, method, or `init` may
+declare a default expression with `= expression` (§3.2 grammar). Defaults are
+not permitted on `inout` or `initializing` parameters, `subscript` parameters,
+`@c_extern` or `@c_export` declarations (§19.2), `protocol` requirements
+(§20.2), or the root `main` entry point (§3.2.6). A `borrowing` parameter of
+linear type (§4.1.1) may not declare a default.
 
 ```joyeer
 func connect(host: String, port: Int = 8080, timeout: Int = 30): Connection { ... }
@@ -187,17 +192,25 @@ connect(host: "localhost", port: 443)         // timeout = 30
 connect(host: "localhost", timeout: 5)        // port = 8080
 ```
 
-- Labels remain **mandatory** for any argument that is supplied (§3.2.1);
-  defaults only let a caller *omit* an argument, never drop its label.
-- A defaulted parameter may be omitted regardless of its position; because
-  every supplied argument is labeled, the compiler matches by label, not by
-  position. Order among supplied arguments still follows declaration order.
-- The default expression is evaluated **at the call site**, once per call in
-  which the argument is omitted, in the caller's context.
-- A default expression may not reference other parameters of the same
-  function.
-- Defaults are part of the function's interface: changing a default value is
-  an interface change visible to all callers.
+- **Scope and checking.** A default expression is resolved in the enclosing
+  file or type-member scope (with enclosing generic type parameters and `Self`
+  in scope, but without `self` or any parameter of the same callable). It is
+  type-checked and semantically analyzed once at the declaration site with the
+  parameter's declared type as its expected type (without a `consume` marker).
+  It may not use `return`, `break`, `continue`, or postfix `?`. Every symbol it
+  references must be at least as accessible as the callable's effective
+  visibility (§12.2); a `public` default may not directly call `@c_extern`
+  bindings or layout intrinsics (§19.1, §20.12.5). Direct or indirect cycles of
+  omitted default expressions are compile-time errors.
+- **Call-site matching and evaluation.** Callers may omit any subset of
+  defaulted parameters regardless of position; supplied arguments remain
+  labeled and in declaration order (§3.2.1). On each call, receiver (if any),
+  supplied arguments, and omitted defaults are evaluated freshly in declaration
+  order, left to right, with the same temporary lifetime, divergence, and
+  linear-commit rules (§4.7, §4.7.1) as explicit arguments.
+- **Interface boundaries.** Defaults are part of the function's interface.
+  Function values (§5.6.1) and protocol witness calls (§20.3) do not carry
+  defaults and require every argument.
 
 #### 3.2.6 Executable entry point
 
@@ -234,6 +247,35 @@ rules, including body presence, scalar types, labels, symbol identity,
 visibility, diagnostics, and linking responsibilities, are specified in
 [§19](19-c-interop.md). They do not create ordinary bodyless prototypes,
 new parameter syntax, or a general user FFI.
+
+#### 3.2.8 Trailing collection parameters (`@collect`)
+
+The **final** parameter of a top-level `func` (concrete or generic) or a
+`method` (`borrowing`, `mutating`, or `consuming` on a concrete or generic
+`struct`, `enum`, or `extension`) may carry the unparenthesized `@collect`
+annotation before its label ([decision 0042](../docs/decisions/0042-trailing-collection-blocks.md))
+when:
+
+- its declared type is the role-bound array type `[T]` (`Array<T>`, §20.12.5);
+- its access effect is `borrowing` (default) or `consuming` (never `inout` or
+  `initializing`);
+- `T` is neither a linear type (§4.1.1) nor concrete `Void` (nor `Never`, §2.9).
+
+`@collect` takes no parenthesized arguments (`@collect(...)`, repeated `@collect`,
+or any other `@name` on a parameter is `parser.unsupported-syntax`). It is not
+permitted on non-final parameters, `subscript` parameters, `@c_extern`/`@c_export`
+declarations (§19.2), root `main` (§3.2.6), `protocol` requirements (§20.2,
+`type-checking.invalid-protocol-member`), struct stored fields, enum payloads,
+or function types (§2.3.1). A protocol conformance witness (§20.3) may declare
+`@collect` on its final `[T]` parameter; the annotation is ignored when called
+through a protocol constraint. `@platform` variants (§11.5) must agree on
+`@collect` (`platform.signature-mismatch`).
+
+A `@collect` parameter may also declare a default value (§3.2.5), e.g.
+`@collect children: [Element<A>] = []`. `@collect` does not change the
+function's runtime ABI or its function-value type (§5.6.1): callers may still
+pass the argument explicitly by label (using `consume` when `consuming`, §4.3),
+or omit both label and block if a default is declared.
 
 ### 3.3 Struct declarations
 

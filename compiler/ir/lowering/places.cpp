@@ -274,9 +274,18 @@ bool Builder::isAddressable(const syntax::ExprPtr& expression) const {
         case syntax::Kind::parenthesizedExpr:
             return isAddressable(
                     std::static_pointer_cast<syntax::ParenthesizedExprSyntax>(expression)->expression);
-        case syntax::Kind::memberExpr:
-            return isAddressable(
-                    std::static_pointer_cast<syntax::MemberExprSyntax>(expression)->base);
+        case syntax::Kind::memberExpr: {
+            const auto member = std::static_pointer_cast<syntax::MemberExprSyntax>(expression);
+            const auto symbol = model->referencedSymbol(member);
+            const auto* semanticSymbol = symbol.has_value()
+                    ? model->semanticModel()->symbol(*symbol)
+                    : nullptr;
+            if (semanticSymbol == nullptr ||
+                semanticSymbol->kind != semantic::SymbolKind::structureField) {
+                return false;
+            }
+            return isAddressable(member->base);
+        }
         case syntax::Kind::subscriptExpr:
             return isAddressable(
                     std::static_pointer_cast<syntax::SubscriptExprSyntax>(expression)->base);

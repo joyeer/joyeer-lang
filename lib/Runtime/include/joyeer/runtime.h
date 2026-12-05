@@ -92,6 +92,11 @@ void joyeer_string_clone_abi(
     const uint8_t* data,
     int64_t count);
 void joyeer_string_destroy_abi(JoyeerString* value);
+void joyeer_int_to_string_abi(JoyeerString* result, int64_t value);
+void joyeer_uint_to_string_abi(JoyeerString* result, uint64_t value);
+void joyeer_float_to_string_abi(JoyeerString* result, float value);
+void joyeer_double_to_string_abi(JoyeerString* result, double value);
+void joyeer_bool_to_string_abi(JoyeerString* result, bool value);
 
 void joyeer_array_create_owned_abi(
     JoyeerArray* result,
@@ -107,6 +112,15 @@ void joyeer_array_clone_abi(
 void joyeer_array_append_owned_abi(
     JoyeerArray* array,
     const void* element);
+// Moves every element from `source` onto the end of `destination` in order and leaves `source` empty.
+void joyeer_array_drain_append_abi(
+    JoyeerArray* destination,
+    JoyeerArray* source);
+// Clones every element from a borrowed array buffer onto the end of `destination` in order.
+void joyeer_array_copy_append_abi(
+    JoyeerArray* destination,
+    const void* sourceData,
+    int64_t sourceCount);
 // Moves the last element into `element` and returns 1, or returns 0 when the array is empty.
 int64_t joyeer_array_remove_last_abi(
     JoyeerArray* array,

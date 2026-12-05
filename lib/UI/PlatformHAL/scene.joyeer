@@ -1,5 +1,16 @@
 // Authorized C ABI wrapper for GPU scene primitive packing and frame submission.
 
+@c_extern(symbol: "joyeer_ui_atlas_create")
+private func nativeAtlasCreate(
+    window: Int, atlasId: UInt32,
+    width: UInt32, height: UInt32, format: UInt32): Int32
+
+@c_extern(symbol: "joyeer_ui_atlas_upload", pointer: "pixels")
+private func nativeAtlasUpload(
+    window: Int, atlasId: UInt32,
+    x: UInt32, y: UInt32, width: UInt32, height: UInt32,
+    pixels: [UInt8], pixelsLen: Int): Int32
+
 @c_extern(symbol: "joyeer_ui_frame_submit",
     pointer: "quads", pointer: "shadows",
     pointer: "monoSprites", pointer: "polySprites")
@@ -11,8 +22,15 @@ private func nativeFrameSubmit(
     monoSprites: [UInt8], monoCount: Int,
     polySprites: [UInt8], polyCount: Int): Int32
 
+public let atlasFormatR8: UInt32 = 1
+public let atlasFormatBgra8: UInt32 = 2
+public let monoAtlasId: UInt32 = 1
+public let polyAtlasId: UInt32 = 2
+
 public let quadWireBytes: Int = 96
 public let shadowWireBytes: Int = 64
+public let monoSpriteWireBytes: Int = 64
+public let polySpriteWireBytes: Int = 64
 
 // Appends one 96-byte little-endian Quad record matching Decision 0043 §5.
 public func packQuadBytes(
@@ -85,23 +103,93 @@ public func packShadowBytes(
     appendF32LE(buffer: &buffer, value: offsetY)
 }
 
+// Appends one 64-byte little-endian MonochromeSprite or PolychromeSprite record (Decision 0043 §5).
+public func packSpriteBytes(
+    buffer: inout [UInt8],
+    x: Float, y: Float, width: Float, height: Float,
+    clipX: Float, clipY: Float, clipWidth: Float, clipHeight: Float,
+    u0: Float, v0: Float, u1: Float, v1: Float,
+    r: Float, g: Float, b: Float, a: Float): Void {
+    appendF32LE(buffer: &buffer, value: x)
+    appendF32LE(buffer: &buffer, value: y)
+    appendF32LE(buffer: &buffer, value: width)
+    appendF32LE(buffer: &buffer, value: height)
+
+    appendF32LE(buffer: &buffer, value: clipX)
+    appendF32LE(buffer: &buffer, value: clipY)
+    appendF32LE(buffer: &buffer, value: clipWidth)
+    appendF32LE(buffer: &buffer, value: clipHeight)
+
+    appendF32LE(buffer: &buffer, value: u0)
+    appendF32LE(buffer: &buffer, value: v0)
+    appendF32LE(buffer: &buffer, value: u1)
+    appendF32LE(buffer: &buffer, value: v1)
+
+    appendF32LE(buffer: &buffer, value: r)
+    appendF32LE(buffer: &buffer, value: g)
+    appendF32LE(buffer: &buffer, value: b)
+    appendF32LE(buffer: &buffer, value: a)
+}
+
+public func createHalAtlas(
+    window: borrowing NativeWindow,
+    atlasId: UInt32,
+    width: UInt32,
+    height: UInt32,
+    format: UInt32): Result<Void, HalError> {
+    if !window.isOpen() { return .Err(.InvalidHandle) }
+    let status = nativeAtlasCreate(
+        window: window.rawHandle(),
+        atlasId: atlasId,
+        width: width,
+        height: height,
+        format: format)
+    if status != 0 {
+        return .Err(halErrorFromStatus(status: status))
+    }
+    return .Ok(())
+}
+
+public func uploadHalAtlas(
+    window: borrowing NativeWindow,
+    atlasId: UInt32,
+    x: UInt32, y: UInt32,
+    width: UInt32, height: UInt32,
+    pixels: [UInt8]): Result<Void, HalError> {
+    if !window.isOpen() { return .Err(.InvalidHandle) }
+    let status = nativeAtlasUpload(
+        window: window.rawHandle(),
+        atlasId: atlasId,
+        x: x, y: y, width: width, height: height,
+        pixels: pixels, pixelsLen: pixels.count)
+    if status != 0 {
+        return .Err(halErrorFromStatus(status: status))
+    }
+    return .Ok(())
+}
+
 public func submitHalFrame(
     window: borrowing NativeWindow,
     clearR: Float, clearG: Float, clearB: Float, clearA: Float,
     quads: [UInt8], quadCount: Int,
-    shadows: [UInt8], shadowCount: Int): Result<Void, HalError> {
+    shadows: [UInt8], shadowCount: Int,
+    monoSprites: [UInt8] = [], monoCount: Int = 0,
+    polySprites: [UInt8] = [], polyCount: Int = 0): Result<Void, HalError> {
     if !window.isOpen() { return .Err(.InvalidHandle) }
-    if quadCount < 0 || shadowCount < 0 { return .Err(.InvalidArgument) }
+    if quadCount < 0 || shadowCount < 0 || monoCount < 0 || polyCount < 0 {
+        return .Err(.InvalidArgument)
+    }
     if quads.count < quadCount * quadWireBytes { return .Err(.InvalidArgument) }
     if shadows.count < shadowCount * shadowWireBytes { return .Err(.InvalidArgument) }
-    let empty: [UInt8] = []
+    if monoSprites.count < monoCount * monoSpriteWireBytes { return .Err(.InvalidArgument) }
+    if polySprites.count < polyCount * polySpriteWireBytes { return .Err(.InvalidArgument) }
     let status = nativeFrameSubmit(
         window: window.rawHandle(),
         clearR: clearR, clearG: clearG, clearB: clearB, clearA: clearA,
         quads: quads, quadCount: quadCount,
         shadows: shadows, shadowCount: shadowCount,
-        monoSprites: empty, monoCount: 0,
-        polySprites: empty, polyCount: 0)
+        monoSprites: monoSprites, monoCount: monoCount,
+        polySprites: polySprites, polyCount: polyCount)
     if status != 0 {
         return .Err(halErrorFromStatus(status: status))
     }

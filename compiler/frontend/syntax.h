@@ -50,6 +50,7 @@ enum class Kind {
     errorExpr,
     nameExpr,
     literalExpr,
+    stringInterpolationExpr,
     unitExpr,
     parenthesizedExpr,
     prefixExpr,
@@ -299,6 +300,10 @@ struct ParameterDeclSyntax final : Node {
     Token::Ptr name;
     Token::Ptr accessKeyword;
     TypePtr type;
+    ExprPtr defaultValue;
+    // True when annotated with `@collect` (spec 3.2.8, decision 0042).
+    Token::Ptr collectToken;
+    bool isCollect = false;
     // True only for the implicit `self` parameter the parser inserts first in
     // every method. Its access effect is the method's receiver effect.
     bool isReceiver = false;
@@ -307,12 +312,14 @@ struct ParameterDeclSyntax final : Node {
                         Token::Ptr label,
                         Token::Ptr name,
                         Token::Ptr accessKeyword,
-                        TypePtr type):
+                        TypePtr type,
+                        ExprPtr defaultValue = nullptr):
             Node(Kind::parameterDecl, span),
             label(std::move(label)),
             name(std::move(name)),
             accessKeyword(std::move(accessKeyword)),
-            type(std::move(type)) {}
+            type(std::move(type)),
+            defaultValue(std::move(defaultValue)) {}
 
     [[nodiscard]] AccessEffect accessEffect() const {
         if (accessKeyword == nullptr) return AccessEffect::borrowing;
@@ -511,6 +518,23 @@ struct LiteralExprSyntax final : ExprSyntax {
             ExprSyntax(Kind::literalExpr, span), literal(std::move(literal)) {}
 };
 
+// `"prefix \(e0) middle \(e1) suffix"` (spec 1.7, 5.13, decision 0046).
+// `segments.size() == expressions.size() + 1` on well-formed input.
+struct StringInterpolationExprSyntax final : ExprSyntax {
+    using Ptr = std::shared_ptr<StringInterpolationExprSyntax>;
+
+    std::vector<std::string> segments;
+    std::vector<ExprPtr> expressions;
+
+    StringInterpolationExprSyntax(
+            SourceSpan span,
+            std::vector<std::string> segments,
+            std::vector<ExprPtr> expressions):
+            ExprSyntax(Kind::stringInterpolationExpr, span),
+            segments(std::move(segments)),
+            expressions(std::move(expressions)) {}
+};
+
 struct ParenthesizedExprSyntax final : ExprSyntax {
     using Ptr = std::shared_ptr<ParenthesizedExprSyntax>;
 
@@ -620,13 +644,17 @@ struct CallExprSyntax final : ExprSyntax {
     std::vector<CallArgumentSyntax::Ptr> arguments;
     // `name<T>(...)` of a layout intrinsic (spec 20.12.5); empty for every other call.
     std::vector<TypePtr> typeArguments;
+    // Trailing `{ ... }` collection block (spec 5.6.2, decision 0042); null when absent.
+    std::shared_ptr<struct BlockExprSyntax> trailingBlock;
 
     CallExprSyntax(SourceSpan span,
                    ExprPtr callee,
-                   std::vector<CallArgumentSyntax::Ptr> arguments):
+                   std::vector<CallArgumentSyntax::Ptr> arguments,
+                   std::shared_ptr<struct BlockExprSyntax> trailingBlock = nullptr):
             ExprSyntax(Kind::callExpr, span),
             callee(std::move(callee)),
-            arguments(std::move(arguments)) {}
+            arguments(std::move(arguments)),
+            trailingBlock(std::move(trailingBlock)) {}
 };
 
 struct SubscriptExprSyntax final : ExprSyntax {

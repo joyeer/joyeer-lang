@@ -67,17 +67,23 @@ std::optional<ir::FunctionId> Builder::demandFunction(semantic::SymbolId symbol)
     if (const auto found = functions.find(symbol); found != functions.end()) return found->second;
     const auto declaration = deferredPreludeFunctions.find(symbol);
     if (declaration == deferredPreludeFunctions.end()) return std::nullopt;
-    // A non-generic function: collected outside the instance being lowered, if any.
+    // A non-generic function: collected outside the instance and default-eval context being lowered.
     const auto* instance = currentInstance;
     const auto instanceIndex = currentInstanceIndex;
+    const auto* prevActiveSub = activeSubstitution;
+    const auto prevDefaultSpan = defaultEvalSpan;
     currentInstance = nullptr;
     currentInstanceIndex.reset();
+    activeSubstitution = nullptr;
+    defaultEvalSpan.reset();
     const auto before = module->functions.size();
     // Callers up the stack hold references into the functions: the room reserved after collection must remain.
     assert(module->functions.size() < module->functions.capacity());
     collectFunction(declaration->second);
     currentInstance = instance;
     currentInstanceIndex = instanceIndex;
+    activeSubstitution = prevActiveSub;
+    defaultEvalSpan = prevDefaultSpan;
     if (module->functions.size() == before) return std::nullopt;
     const auto id = static_cast<ir::FunctionId>(before);
     if (!module->functions[id].isExternal) pendingPreludeBodies.emplace_back(declaration->second, id);
@@ -157,12 +163,13 @@ void Builder::linkDeinitializers(const syntax::SourceFileSyntax& root) {
                         module->functions[instanceFunctions[*elementIndex]].elementAddressor = true;
                     }
                 }
+                const auto typeArguments = record->arguments;
                 if (!ir::isInertZero(instance.role) || !model->isCopyable(instance.type)) continue;
                 // A copyable library array or dictionary is copied by its `array_copy` or `dict_copy` method.
                 const auto copySymbol = model->collectionRoleMethod(instance.type,
                         isDict ? semantic::LibraryRole::dictCopy : semantic::LibraryRole::arrayCopy);
                 const auto copyIndex = copySymbol.has_value()
-                        ? model->instanceIndex(*copySymbol, record->arguments) : std::nullopt;
+                        ? model->instanceIndex(*copySymbol, typeArguments) : std::nullopt;
                 if (!copyIndex.has_value() || *copyIndex >= instanceFunctions.size() ||
                     instanceFunctions[*copyIndex] == ir::invalidFunctionId) {
                     report(DiagnosticId::missingSymbol, declaration->deinitializer->span,
@@ -303,6 +310,7 @@ void Builder::collectFunction(const syntax::FunctionDeclSyntax::Ptr& declaration
     // The closed role wrappers (0026 A4, extended to the dictionary by role in 0027); `dict_set` is an owned
     // argument context below, and an addressor is always inlined by the backend.
     function.alwaysInline = function.literalFactory || role == semantic::LibraryRole::arrayCopy ||
+            role == semantic::LibraryRole::arraySpliceMove || role == semantic::LibraryRole::arraySpliceCopy ||
             role == semantic::LibraryRole::dictCopy || role == semantic::LibraryRole::dictGet ||
             role == semantic::LibraryRole::stringUtf8 || model->stringRoleFunction(role) == *symbol;
     const auto* owner = semanticSymbol->containingSymbol.has_value()

@@ -1,0 +1,453 @@
+// React-style typed styles for declarative UI elements (docs/impl/ui.md §6.2).
+
+public enum FontWeight {
+    Regular,
+    Medium,
+    SemiBold,
+    Bold,
+}
+
+extension FontWeight: Equatable {}
+
+public func fontWeightValue(weight: FontWeight): UInt32 {
+    return match weight {
+        .Regular => fontWeightRegular,
+        .Medium => fontWeightMedium,
+        .SemiBold => fontWeightSemiBold,
+        .Bold => fontWeightBold,
+    }
+}
+
+public enum Style {
+    Width(Length),
+    Height(Length),
+    MinWidth(Length),
+    MinHeight(Length),
+    MaxWidth(Length),
+    MaxHeight(Length),
+    Padding(Float),
+    PaddingXY(horizontal: Float, vertical: Float),
+    PaddingEdges(Edges),
+    Margin(Float),
+    MarginEdges(Edges),
+    Gap(Float),
+    FlexDirection(FlexDirection),
+    FlexGrow(Float),
+    FlexShrink(Float),
+    FlexBasis(Length),
+    Position(PositionType),
+    Inset(Inset),
+    Justify(JustifyContent),
+    Align(AlignItems),
+    AlignSelf(AlignSelf),
+    Background(Color),
+    Color(Color),
+    FontSize(Float),
+    FontWeight(FontWeight),
+    CornerRadius(Float),
+    CornerRadii(Corners),
+    Border(width: Float, color: Color),
+    Shadow(blur: Float, offsetY: Float, color: Color),
+    Hover([Style]),
+    Transition(ms: Int),
+    Group([Style]),
+}
+
+public struct HoverStyleOverride {
+    public var background: Color? = nil
+    public var textColor: Color? = nil
+    public var borderWidth: Float? = nil
+    public var borderColor: Color? = nil
+    public var cornerRadii: Corners? = nil
+    public var shadowBlur: Float? = nil
+    public var shadowOffsetY: Float? = nil
+    public var shadowColor: Color? = nil
+    public var hasAny: Bool = false
+}
+
+public struct ResolvedStyle {
+    public var flex: FlexStyle = FlexStyle()
+    public var background: Color = colorTransparent()
+    public var hasBackground: Bool = false
+    public var textColor: Color = colorRgb8(r: 235, g: 242, b: 255)
+    public var fontSize: Float = 14.0
+    public var fontWeight: FontWeight = .Regular
+    public var cornerRadii: Corners = zeroCorners()
+    public var borderWidth: Float = 0.0
+    public var borderColor: Color = colorTransparent()
+    public var hasShadow: Bool = false
+    public var shadowBlur: Float = 0.0
+    public var shadowOffsetY: Float = 0.0
+    public var shadowColor: Color = colorTransparent()
+    public var transitionMs: Int = 0
+    public var hover: HoverStyleOverride = HoverStyleOverride()
+}
+
+public func defaultResolvedStyle(): ResolvedStyle {
+    return ResolvedStyle()
+}
+
+func applyHoverStyleList(styles: [Style], out: inout HoverStyleOverride): Void {
+    var i = 0
+    while i < styles.count {
+        match styles[i] {
+            .Background(c) => {
+                &out.background = c
+                &out.hasAny = true
+            },
+            .Color(c) => {
+                &out.textColor = c
+                &out.hasAny = true
+            },
+            .CornerRadius(r) => {
+                &out.cornerRadii = uniformCorners(radius: r)
+                &out.hasAny = true
+            },
+            .CornerRadii(c) => {
+                &out.cornerRadii = c
+                &out.hasAny = true
+            },
+            .Border(width: w, color: c) => {
+                &out.borderWidth = w
+                &out.borderColor = c
+                &out.hasAny = true
+            },
+            .Shadow(blur: b, offsetY: oy, color: c) => {
+                &out.shadowBlur = b
+                &out.shadowOffsetY = oy
+                &out.shadowColor = c
+                &out.hasAny = true
+            },
+            .Group(nested) => {
+                applyHoverStyleList(styles: nested, out: &out)
+            },
+            _ => {},
+        }
+        i += 1
+    }
+}
+
+func applyStyleList(styles: [Style], out: inout ResolvedStyle): Void {
+    var i = 0
+    while i < styles.count {
+        match styles[i] {
+            .Width(v) => { &out.flex = FlexStyle(
+                direction: out.flex.direction, position: out.flex.position,
+                width: v, height: out.flex.height,
+                minWidth: out.flex.minWidth, minHeight: out.flex.minHeight,
+                maxWidth: out.flex.maxWidth, maxHeight: out.flex.maxHeight,
+                flexGrow: out.flex.flexGrow, flexShrink: out.flex.flexShrink,
+                flexBasis: out.flex.flexBasis, gap: out.flex.gap,
+                padding: out.flex.padding, margin: out.flex.margin, inset: out.flex.inset,
+                justify: out.flex.justify, alignItems: out.flex.alignItems, alignSelf: out.flex.alignSelf) },
+            .Height(v) => { &out.flex = FlexStyle(
+                direction: out.flex.direction, position: out.flex.position,
+                width: out.flex.width, height: v,
+                minWidth: out.flex.minWidth, minHeight: out.flex.minHeight,
+                maxWidth: out.flex.maxWidth, maxHeight: out.flex.maxHeight,
+                flexGrow: out.flex.flexGrow, flexShrink: out.flex.flexShrink,
+                flexBasis: out.flex.flexBasis, gap: out.flex.gap,
+                padding: out.flex.padding, margin: out.flex.margin, inset: out.flex.inset,
+                justify: out.flex.justify, alignItems: out.flex.alignItems, alignSelf: out.flex.alignSelf) },
+            .MinWidth(v) => { &out.flex = FlexStyle(
+                direction: out.flex.direction, position: out.flex.position,
+                width: out.flex.width, height: out.flex.height,
+                minWidth: v, minHeight: out.flex.minHeight,
+                maxWidth: out.flex.maxWidth, maxHeight: out.flex.maxHeight,
+                flexGrow: out.flex.flexGrow, flexShrink: out.flex.flexShrink,
+                flexBasis: out.flex.flexBasis, gap: out.flex.gap,
+                padding: out.flex.padding, margin: out.flex.margin, inset: out.flex.inset,
+                justify: out.flex.justify, alignItems: out.flex.alignItems, alignSelf: out.flex.alignSelf) },
+            .MinHeight(v) => { &out.flex = FlexStyle(
+                direction: out.flex.direction, position: out.flex.position,
+                width: out.flex.width, height: out.flex.height,
+                minWidth: out.flex.minWidth, minHeight: v,
+                maxWidth: out.flex.maxWidth, maxHeight: out.flex.maxHeight,
+                flexGrow: out.flex.flexGrow, flexShrink: out.flex.flexShrink,
+                flexBasis: out.flex.flexBasis, gap: out.flex.gap,
+                padding: out.flex.padding, margin: out.flex.margin, inset: out.flex.inset,
+                justify: out.flex.justify, alignItems: out.flex.alignItems, alignSelf: out.flex.alignSelf) },
+            .MaxWidth(v) => { &out.flex = FlexStyle(
+                direction: out.flex.direction, position: out.flex.position,
+                width: out.flex.width, height: out.flex.height,
+                minWidth: out.flex.minWidth, minHeight: out.flex.minHeight,
+                maxWidth: v, maxHeight: out.flex.maxHeight,
+                flexGrow: out.flex.flexGrow, flexShrink: out.flex.flexShrink,
+                flexBasis: out.flex.flexBasis, gap: out.flex.gap,
+                padding: out.flex.padding, margin: out.flex.margin, inset: out.flex.inset,
+                justify: out.flex.justify, alignItems: out.flex.alignItems, alignSelf: out.flex.alignSelf) },
+            .MaxHeight(v) => { &out.flex = FlexStyle(
+                direction: out.flex.direction, position: out.flex.position,
+                width: out.flex.width, height: out.flex.height,
+                minWidth: out.flex.minWidth, minHeight: out.flex.minHeight,
+                maxWidth: out.flex.maxWidth, maxHeight: v,
+                flexGrow: out.flex.flexGrow, flexShrink: out.flex.flexShrink,
+                flexBasis: out.flex.flexBasis, gap: out.flex.gap,
+                padding: out.flex.padding, margin: out.flex.margin, inset: out.flex.inset,
+                justify: out.flex.justify, alignItems: out.flex.alignItems, alignSelf: out.flex.alignSelf) },
+            .Padding(p) => { &out.flex = FlexStyle(
+                direction: out.flex.direction, position: out.flex.position,
+                width: out.flex.width, height: out.flex.height,
+                minWidth: out.flex.minWidth, minHeight: out.flex.minHeight,
+                maxWidth: out.flex.maxWidth, maxHeight: out.flex.maxHeight,
+                flexGrow: out.flex.flexGrow, flexShrink: out.flex.flexShrink,
+                flexBasis: out.flex.flexBasis, gap: out.flex.gap,
+                padding: uniformEdges(width: p), margin: out.flex.margin, inset: out.flex.inset,
+                justify: out.flex.justify, alignItems: out.flex.alignItems, alignSelf: out.flex.alignSelf) },
+            .PaddingXY(horizontal: h, vertical: v) => { &out.flex = FlexStyle(
+                direction: out.flex.direction, position: out.flex.position,
+                width: out.flex.width, height: out.flex.height,
+                minWidth: out.flex.minWidth, minHeight: out.flex.minHeight,
+                maxWidth: out.flex.maxWidth, maxHeight: out.flex.maxHeight,
+                flexGrow: out.flex.flexGrow, flexShrink: out.flex.flexShrink,
+                flexBasis: out.flex.flexBasis, gap: out.flex.gap,
+                padding: Edges(top: v, right: h, bottom: v, left: h), margin: out.flex.margin, inset: out.flex.inset,
+                justify: out.flex.justify, alignItems: out.flex.alignItems, alignSelf: out.flex.alignSelf) },
+            .PaddingEdges(e) => { &out.flex = FlexStyle(
+                direction: out.flex.direction, position: out.flex.position,
+                width: out.flex.width, height: out.flex.height,
+                minWidth: out.flex.minWidth, minHeight: out.flex.minHeight,
+                maxWidth: out.flex.maxWidth, maxHeight: out.flex.maxHeight,
+                flexGrow: out.flex.flexGrow, flexShrink: out.flex.flexShrink,
+                flexBasis: out.flex.flexBasis, gap: out.flex.gap,
+                padding: e, margin: out.flex.margin, inset: out.flex.inset,
+                justify: out.flex.justify, alignItems: out.flex.alignItems, alignSelf: out.flex.alignSelf) },
+            .Margin(m) => { &out.flex = FlexStyle(
+                direction: out.flex.direction, position: out.flex.position,
+                width: out.flex.width, height: out.flex.height,
+                minWidth: out.flex.minWidth, minHeight: out.flex.minHeight,
+                maxWidth: out.flex.maxWidth, maxHeight: out.flex.maxHeight,
+                flexGrow: out.flex.flexGrow, flexShrink: out.flex.flexShrink,
+                flexBasis: out.flex.flexBasis, gap: out.flex.gap,
+                padding: out.flex.padding, margin: uniformEdges(width: m), inset: out.flex.inset,
+                justify: out.flex.justify, alignItems: out.flex.alignItems, alignSelf: out.flex.alignSelf) },
+            .MarginEdges(e) => { &out.flex = FlexStyle(
+                direction: out.flex.direction, position: out.flex.position,
+                width: out.flex.width, height: out.flex.height,
+                minWidth: out.flex.minWidth, minHeight: out.flex.minHeight,
+                maxWidth: out.flex.maxWidth, maxHeight: out.flex.maxHeight,
+                flexGrow: out.flex.flexGrow, flexShrink: out.flex.flexShrink,
+                flexBasis: out.flex.flexBasis, gap: out.flex.gap,
+                padding: out.flex.padding, margin: e, inset: out.flex.inset,
+                justify: out.flex.justify, alignItems: out.flex.alignItems, alignSelf: out.flex.alignSelf) },
+            .Gap(g) => { &out.flex = FlexStyle(
+                direction: out.flex.direction, position: out.flex.position,
+                width: out.flex.width, height: out.flex.height,
+                minWidth: out.flex.minWidth, minHeight: out.flex.minHeight,
+                maxWidth: out.flex.maxWidth, maxHeight: out.flex.maxHeight,
+                flexGrow: out.flex.flexGrow, flexShrink: out.flex.flexShrink,
+                flexBasis: out.flex.flexBasis, gap: g,
+                padding: out.flex.padding, margin: out.flex.margin, inset: out.flex.inset,
+                justify: out.flex.justify, alignItems: out.flex.alignItems, alignSelf: out.flex.alignSelf) },
+            .FlexDirection(d) => { &out.flex = FlexStyle(
+                direction: d, position: out.flex.position,
+                width: out.flex.width, height: out.flex.height,
+                minWidth: out.flex.minWidth, minHeight: out.flex.minHeight,
+                maxWidth: out.flex.maxWidth, maxHeight: out.flex.maxHeight,
+                flexGrow: out.flex.flexGrow, flexShrink: out.flex.flexShrink,
+                flexBasis: out.flex.flexBasis, gap: out.flex.gap,
+                padding: out.flex.padding, margin: out.flex.margin, inset: out.flex.inset,
+                justify: out.flex.justify, alignItems: out.flex.alignItems, alignSelf: out.flex.alignSelf) },
+            .FlexGrow(g) => { &out.flex = FlexStyle(
+                direction: out.flex.direction, position: out.flex.position,
+                width: out.flex.width, height: out.flex.height,
+                minWidth: out.flex.minWidth, minHeight: out.flex.minHeight,
+                maxWidth: out.flex.maxWidth, maxHeight: out.flex.maxHeight,
+                flexGrow: g, flexShrink: out.flex.flexShrink,
+                flexBasis: out.flex.flexBasis, gap: out.flex.gap,
+                padding: out.flex.padding, margin: out.flex.margin, inset: out.flex.inset,
+                justify: out.flex.justify, alignItems: out.flex.alignItems, alignSelf: out.flex.alignSelf) },
+            .FlexShrink(s) => { &out.flex = FlexStyle(
+                direction: out.flex.direction, position: out.flex.position,
+                width: out.flex.width, height: out.flex.height,
+                minWidth: out.flex.minWidth, minHeight: out.flex.minHeight,
+                maxWidth: out.flex.maxWidth, maxHeight: out.flex.maxHeight,
+                flexGrow: out.flex.flexGrow, flexShrink: s,
+                flexBasis: out.flex.flexBasis, gap: out.flex.gap,
+                padding: out.flex.padding, margin: out.flex.margin, inset: out.flex.inset,
+                justify: out.flex.justify, alignItems: out.flex.alignItems, alignSelf: out.flex.alignSelf) },
+            .FlexBasis(b) => { &out.flex = FlexStyle(
+                direction: out.flex.direction, position: out.flex.position,
+                width: out.flex.width, height: out.flex.height,
+                minWidth: out.flex.minWidth, minHeight: out.flex.minHeight,
+                maxWidth: out.flex.maxWidth, maxHeight: out.flex.maxHeight,
+                flexGrow: out.flex.flexGrow, flexShrink: out.flex.flexShrink,
+                flexBasis: b, gap: out.flex.gap,
+                padding: out.flex.padding, margin: out.flex.margin, inset: out.flex.inset,
+                justify: out.flex.justify, alignItems: out.flex.alignItems, alignSelf: out.flex.alignSelf) },
+            .Position(p) => { &out.flex = FlexStyle(
+                direction: out.flex.direction, position: p,
+                width: out.flex.width, height: out.flex.height,
+                minWidth: out.flex.minWidth, minHeight: out.flex.minHeight,
+                maxWidth: out.flex.maxWidth, maxHeight: out.flex.maxHeight,
+                flexGrow: out.flex.flexGrow, flexShrink: out.flex.flexShrink,
+                flexBasis: out.flex.flexBasis, gap: out.flex.gap,
+                padding: out.flex.padding, margin: out.flex.margin, inset: out.flex.inset,
+                justify: out.flex.justify, alignItems: out.flex.alignItems, alignSelf: out.flex.alignSelf) },
+            .Inset(ins) => { &out.flex = FlexStyle(
+                direction: out.flex.direction, position: out.flex.position,
+                width: out.flex.width, height: out.flex.height,
+                minWidth: out.flex.minWidth, minHeight: out.flex.minHeight,
+                maxWidth: out.flex.maxWidth, maxHeight: out.flex.maxHeight,
+                flexGrow: out.flex.flexGrow, flexShrink: out.flex.flexShrink,
+                flexBasis: out.flex.flexBasis, gap: out.flex.gap,
+                padding: out.flex.padding, margin: out.flex.margin, inset: ins,
+                justify: out.flex.justify, alignItems: out.flex.alignItems, alignSelf: out.flex.alignSelf) },
+            .Justify(j) => { &out.flex = FlexStyle(
+                direction: out.flex.direction, position: out.flex.position,
+                width: out.flex.width, height: out.flex.height,
+                minWidth: out.flex.minWidth, minHeight: out.flex.minHeight,
+                maxWidth: out.flex.maxWidth, maxHeight: out.flex.maxHeight,
+                flexGrow: out.flex.flexGrow, flexShrink: out.flex.flexShrink,
+                flexBasis: out.flex.flexBasis, gap: out.flex.gap,
+                padding: out.flex.padding, margin: out.flex.margin, inset: out.flex.inset,
+                justify: j, alignItems: out.flex.alignItems, alignSelf: out.flex.alignSelf) },
+            .Align(a) => { &out.flex = FlexStyle(
+                direction: out.flex.direction, position: out.flex.position,
+                width: out.flex.width, height: out.flex.height,
+                minWidth: out.flex.minWidth, minHeight: out.flex.minHeight,
+                maxWidth: out.flex.maxWidth, maxHeight: out.flex.maxHeight,
+                flexGrow: out.flex.flexGrow, flexShrink: out.flex.flexShrink,
+                flexBasis: out.flex.flexBasis, gap: out.flex.gap,
+                padding: out.flex.padding, margin: out.flex.margin, inset: out.flex.inset,
+                justify: out.flex.justify, alignItems: a, alignSelf: out.flex.alignSelf) },
+            .AlignSelf(a) => { &out.flex = FlexStyle(
+                direction: out.flex.direction, position: out.flex.position,
+                width: out.flex.width, height: out.flex.height,
+                minWidth: out.flex.minWidth, minHeight: out.flex.minHeight,
+                maxWidth: out.flex.maxWidth, maxHeight: out.flex.maxHeight,
+                flexGrow: out.flex.flexGrow, flexShrink: out.flex.flexShrink,
+                flexBasis: out.flex.flexBasis, gap: out.flex.gap,
+                padding: out.flex.padding, margin: out.flex.margin, inset: out.flex.inset,
+                justify: out.flex.justify, alignItems: out.flex.alignItems, alignSelf: a) },
+            .Background(c) => {
+                &out.background = c
+                &out.hasBackground = true
+            },
+            .Color(c) => {
+                &out.textColor = c
+            },
+            .FontSize(s) => {
+                &out.fontSize = s
+            },
+            .FontWeight(w) => {
+                &out.fontWeight = w
+            },
+            .CornerRadius(r) => {
+                &out.cornerRadii = uniformCorners(radius: r)
+            },
+            .CornerRadii(c) => {
+                &out.cornerRadii = c
+            },
+            .Border(width: w, color: c) => {
+                &out.borderWidth = w
+                &out.borderColor = c
+            },
+            .Shadow(blur: b, offsetY: oy, color: c) => {
+                &out.hasShadow = true
+                &out.shadowBlur = b
+                &out.shadowOffsetY = oy
+                &out.shadowColor = c
+            },
+            .Hover(hoverStyles) => {
+                applyHoverStyleList(styles: hoverStyles, out: &out.hover)
+            },
+            .Transition(ms: ms) => {
+                &out.transitionMs = ms
+            },
+            .Group(nested) => {
+                applyStyleList(styles: nested, out: &out)
+            },
+        }
+        i += 1
+    }
+}
+
+public func resolveStyles(styles: [Style], base: ResolvedStyle = defaultResolvedStyle()): ResolvedStyle {
+    var resolved = base
+    applyStyleList(styles: styles, out: &resolved)
+    return resolved
+}
+
+func lerpFloat(a: Float, b: Float, t: Float): Float {
+    return a + (b - a) * t
+}
+
+func lerpColor(a: Color, b: Color, t: Float): Color {
+    return Color(
+        r: lerpFloat(a: a.r, b: b.r, t: t),
+        g: lerpFloat(a: a.g, b: b.g, t: t),
+        b: lerpFloat(a: a.b, b: b.b, t: t),
+        a: lerpFloat(a: a.a, b: b.a, t: t))
+}
+
+func lerpCorners(a: Corners, b: Corners, t: Float): Corners {
+    return Corners(
+        topLeft: lerpFloat(a: a.topLeft, b: b.topLeft, t: t),
+        topRight: lerpFloat(a: a.topRight, b: b.topRight, t: t),
+        bottomRight: lerpFloat(a: a.bottomRight, b: b.bottomRight, t: t),
+        bottomLeft: lerpFloat(a: a.bottomLeft, b: b.bottomLeft, t: t))
+}
+
+// Smoothly interpolates hover overrides at `t` in [0.0, 1.0].
+public func evaluateHoverStyle(style: ResolvedStyle, t: Float): ResolvedStyle {
+    if !style.hover.hasAny || t <= 0.0001 {
+        return style
+    }
+    var k = t
+    if k > 1.0 { k = 1.0 }
+    var out = style
+    match style.hover.background {
+        .Some(target) => {
+            out.background = lerpColor(a: style.background, b: target, t: k)
+            out.hasBackground = true
+        },
+        .None => {},
+    }
+    match style.hover.textColor {
+        .Some(target) => {
+            out.textColor = lerpColor(a: style.textColor, b: target, t: k)
+        },
+        .None => {},
+    }
+    match style.hover.borderWidth {
+        .Some(target) => {
+            out.borderWidth = lerpFloat(a: style.borderWidth, b: target, t: k)
+        },
+        .None => {},
+    }
+    match style.hover.borderColor {
+        .Some(target) => {
+            out.borderColor = lerpColor(a: style.borderColor, b: target, t: k)
+        },
+        .None => {},
+    }
+    match style.hover.cornerRadii {
+        .Some(target) => {
+            out.cornerRadii = lerpCorners(a: style.cornerRadii, b: target, t: k)
+        },
+        .None => {},
+    }
+    match style.hover.shadowBlur {
+        .Some(target) => {
+            out.hasShadow = true
+            out.shadowBlur = lerpFloat(a: style.shadowBlur, b: target, t: k)
+        },
+        .None => {},
+    }
+    match style.hover.shadowOffsetY {
+        .Some(target) => {
+            out.hasShadow = true
+            out.shadowOffsetY = lerpFloat(a: style.shadowOffsetY, b: target, t: k)
+        },
+        .None => {},
+    }
+    match style.hover.shadowColor {
+        .Some(target) => {
+            out.hasShadow = true
+            out.shadowColor = lerpColor(a: style.shadowColor, b: target, t: k)
+        },
+        .None => {},
+    }
+    return out
+}

@@ -21,6 +21,9 @@ enum TokenKind {
   floatLiteral,
   decimalLiteral,
     stringLiteral,
+    stringInterpolationStart,
+    stringInterpolationMiddle,
+    stringInterpolationEnd,
     byteLiteral,
 
     endOfFile,
@@ -82,6 +85,7 @@ enum TokenKind {
     andAnd,
     orOr,
     question,
+    questionQuestion,
     bang,
     plus,
     minus,

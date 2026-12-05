@@ -44,6 +44,7 @@ TypeCheckingResult TypeCheckingBuilder::build(const semantic::SemanticModel::Ptr
         for (const auto& [type, span] : enumPayloadChecks) requireNoLinearDictionary(type, span);
         validateNativeSymbols();
         for (const auto& item : root->items) checkTopLevelBody(item);
+        checkDefaultParameterCycles(root);
         checkPendingTypeArguments();
     }
     validateDeferredReferences();
@@ -232,6 +233,22 @@ const char* diagnosticName(TypeCheckingDiagnosticId id) {
             return "type-checking.invalid-conformance";
         case TypeCheckingDiagnosticId::nonEquatableMember:
             return "type-checking.non-equatable-member";
+        case TypeCheckingDiagnosticId::invalidDefaultParameter:
+            return "type-checking.invalid-default-parameter";
+        case TypeCheckingDiagnosticId::inaccessibleDefaultExpression:
+            return "type-checking.inaccessible-default-expression";
+        case TypeCheckingDiagnosticId::cyclicDefaultParameter:
+            return "type-checking.cyclic-default-parameter";
+        case TypeCheckingDiagnosticId::invalidCollectParameter:
+            return "type-checking.invalid-collect-parameter";
+        case TypeCheckingDiagnosticId::unexpectedTrailingBlock:
+            return "type-checking.unexpected-trailing-block";
+        case TypeCheckingDiagnosticId::duplicateCollectArgument:
+            return "type-checking.duplicate-collect-argument";
+        case TypeCheckingDiagnosticId::invalidCollectElement:
+            return "type-checking.invalid-collect-element";
+        case TypeCheckingDiagnosticId::invalidInterpolationOperand:
+            return "type-checking.invalid-interpolation-operand";
         case TypeCheckingDiagnosticId::missingWitness:
             return "type-checking.missing-witness";
         case TypeCheckingDiagnosticId::witnessMismatch:

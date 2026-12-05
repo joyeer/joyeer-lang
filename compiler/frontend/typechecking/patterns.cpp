@@ -207,6 +207,43 @@ TypeId TypeCheckingBuilder::checkMatch(
     return result.value_or(model->typeContext.voidType());
 }
 
+void TypeCheckingBuilder::checkCollectMatch(
+        const syntax::MatchExprSyntax::Ptr& expression,
+        TypeId elementType,
+        TypeId arrayType) {
+    permitMove(expression->scrutinee);
+    const auto scrutinee = checkExpression(expression->scrutinee).value_or(
+            model->typeContext.errorType());
+    if (const auto* scrutineeType = model->typeContext.type(scrutinee);
+        scrutineeType != nullptr && scrutineeType->kind == TypeKind::typeParameter) {
+        report(TypeCheckingDiagnosticId::typeMismatch, expression->scrutinee->span,
+               "cannot match on a value of type parameter '" + model->typeContext.displayName(scrutinee) + "'",
+               "a type parameter is opaque; call a requirement of its constraint instead (spec 20.5)");
+    }
+    std::vector<PatternCoverage> coverage;
+    coverage.reserve(expression->arms.size());
+    bool validPatterns = true;
+    for (const auto& arm : expression->arms) {
+        const auto previousDiagnostics = diagnostics.size();
+        coverage.push_back(checkPattern(arm->pattern, scrutinee));
+        validPatterns &= diagnostics.size() == previousDiagnostics;
+        if (arm->body != nullptr) {
+            if (arm->body->kind == syntax::Kind::blockExpr) {
+                checkCollectBlock(
+                        std::static_pointer_cast<syntax::BlockExprSyntax>(arm->body),
+                        elementType, arrayType);
+                recordNodeType(arm->body, model->typeContext.voidType());
+            } else {
+                checkCollectItem(arm->body, elementType, arrayType);
+            }
+        }
+        recordNodeType(arm, model->typeContext.voidType());
+    }
+    if (validPatterns) checkMatchExhaustiveness(expression, scrutinee, coverage);
+    requireOwnedScrutineeForMovedBindings(expression);
+    recordNodeType(expression, model->typeContext.voidType());
+}
+
 bool TypeCheckingBuilder::patternBindsNoncopyable(const syntax::PatternPtr& pattern) const {
     if (pattern == nullptr) return false;
     if (pattern->kind == syntax::Kind::bindingPattern) {

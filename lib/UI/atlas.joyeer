@@ -1,0 +1,259 @@
+import UI.PlatformHAL
+
+// Pure-Joyeer 2D Shelf (Skyline) GPU Glyph Atlas (docs/impl/ui.md §4).
+
+public struct AtlasTile {
+    public let x: UInt32
+    public let y: UInt32
+    public let width: UInt32
+    public let height: UInt32
+    public let bearingX: Int32
+    public let bearingY: Int32
+    public let uv: UvRect
+    public let empty: Bool
+}
+
+struct AtlasShelf {
+    var y: UInt32
+    var height: UInt32
+    var cursorX: UInt32
+}
+
+// Quantizes physical glyph size (`fontSizePx * dpiScale`) into 0.25px steps.
+public func quantizeQuarterPx(fontSizePx: Float, dpiScale: Float): UInt32 {
+    let scaled = fontSizePx * dpiScale * 4.0 + 0.5
+    if scaled <= 1.0 { return 1 }
+    if scaled >= 65535.0 { return 65535 }
+    return scaled as UInt32
+}
+
+// Packs `(fontFaceId, glyphId, sizeQuarterPx)` into one deterministic 64-bit cache key.
+public func glyphCacheKey(fontFaceId: UInt32, glyphId: UInt32, sizeQuarterPx: UInt32): Int {
+    let f = (fontFaceId as Int) & 0xFFFFFF
+    let g = (glyphId as Int) & 0xFFFF
+    let s = (sizeQuarterPx as Int) & 0xFFFF
+    return (f << 32) | (g << 16) | s
+}
+
+public struct GlyphAtlas {
+    public let width: UInt32
+    public let height: UInt32
+    public let gutter: UInt32
+    var gpuReady: Bool
+    var nextShelfY: UInt32
+    var shelves: [AtlasShelf]
+    var tiles: [AtlasTile]
+    var lookup: [Int: Int]
+    var evictionCount: Int
+
+    public func tileCount(): Int {
+        return self.tiles.count
+    }
+
+    public func evictions(): Int {
+        return self.evictionCount
+    }
+
+    public func lookupTile(key: Int): AtlasTile? {
+        let indexOpt = self.lookup.get(key: key)
+        return match indexOpt {
+            .Some(idx) => self.tiles[idx],
+            .None => nil,
+        }
+    }
+
+    // Resets CPU shelf state and clears cache entries.
+    public mutating func resetCpu(): Void {
+        &self.shelves = []
+        &self.tiles = []
+        &self.lookup = [:]
+        &self.nextShelfY = self.gutter
+        &self.evictionCount += 1
+    }
+
+    // Internal shelf search returning packed `(x << 32) | y`, or `nil` if atlas is full.
+    mutating func allocateSlot(tileW: UInt32, tileH: UInt32): Int? {
+        let paddedW = tileW + self.gutter
+        let paddedH = tileH + self.gutter
+        if tileW + self.gutter * 2 > self.width || tileH + self.gutter * 2 > self.height {
+            return nil
+        }
+
+        // First-fit / best-height-fit shelf scan.
+        var bestIdx: Int = -1
+        var bestWaste: UInt32 = 0xFFFFFFFF
+        var i = 0
+        while i < self.shelves.count {
+            let shelf = self.shelves[i]
+            if shelf.height >= tileH && shelf.cursorX + paddedW <= self.width {
+                let waste = shelf.height - tileH
+                // Avoid wasting huge vertical space on a tall shelf for a tiny glyph.
+                if waste <= tileH && waste < bestWaste {
+                    bestWaste = waste
+                    bestIdx = i
+                }
+            }
+            i += 1
+        }
+
+        if bestIdx >= 0 {
+            let sx = self.shelves[bestIdx].cursorX
+            let sy = self.shelves[bestIdx].y
+            &self.shelves[bestIdx].cursorX = sx + paddedW
+            return ((sx as Int) << 32) | (sy as Int)
+        }
+
+        // Open a new shelf.
+        if self.nextShelfY + paddedH > self.height {
+            return nil
+        }
+        let ny = self.nextShelfY
+        let nx = self.gutter
+        &self.shelves.append(element: AtlasShelf(
+            y: ny,
+            height: tileH,
+            cursorX: nx + paddedW))
+        &self.nextShelfY = ny + paddedH
+        return ((nx as Int) << 32) | (ny as Int)
+    }
+
+    // Pure CPU insertion (used by headless atlas packing/eviction unit tests and GPU path).
+    public mutating func insertCpuTile(
+        key: Int,
+        tileW: UInt32,
+        tileH: UInt32,
+        bearingX: Int32,
+        bearingY: Int32): AtlasTile? {
+        let existing = self.lookupTile(key: key)
+        if existing != nil {
+            return existing
+        }
+        if tileW == 0 || tileH == 0 {
+            let emptyTile = AtlasTile(
+                x: 0, y: 0, width: 0, height: 0,
+                bearingX: bearingX, bearingY: bearingY,
+                uv: UvRect(u0: 0.0, v0: 0.0, u1: 0.0, v1: 0.0),
+                empty: true)
+            let idx = self.tiles.count
+            &self.tiles.append(element: emptyTile)
+            &self.lookup[key] = idx
+            return emptyTile
+        }
+
+        let pos = (&self.allocateSlot(tileW: tileW, tileH: tileH)) ?? -1
+        if pos < 0 {
+            return nil
+        }
+        let tx = ((pos >> 32) & 0xFFFFFFFF) as UInt32
+        let ty = (pos & 0xFFFFFFFF) as UInt32
+        let invW = 1.0 / (self.width as Float)
+        let invH = 1.0 / (self.height as Float)
+        let tile = AtlasTile(
+            x: tx,
+            y: ty,
+            width: tileW,
+            height: tileH,
+            bearingX: bearingX,
+            bearingY: bearingY,
+            uv: UvRect(
+                u0: (tx as Float) * invW,
+                v0: (ty as Float) * invH,
+                u1: ((tx + tileW) as Float) * invW,
+                v1: ((ty + tileH) as Float) * invH),
+            empty: false)
+        let idx = self.tiles.count
+        &self.tiles.append(element: tile)
+        &self.lookup[key] = idx
+        return tile
+    }
+
+    public mutating func ensureGpuTexture(window: borrowing Window): Result<Void, WindowError> {
+        if self.gpuReady {
+            return .Ok(())
+        }
+        match UI.PlatformHAL.createHalAtlas(
+            window: window.native,
+            atlasId: UI.PlatformHAL.monoAtlasId,
+            width: self.width,
+            height: self.height,
+            format: UI.PlatformHAL.atlasFormatR8) {
+            .Ok(()) => {
+                &self.gpuReady = true
+                return .Ok(())
+            },
+            .Err(err) => { return .Err(mapHalError(error: err)) },
+        }
+    }
+
+    // Uploads a rasterized grayscale glyph into the GPU atlas, evicting & resetting if full.
+    public mutating func uploadGlyph(
+        window: borrowing Window,
+        key: Int,
+        tileW: UInt32,
+        tileH: UInt32,
+        bearingX: Int32,
+        bearingY: Int32,
+        pixels: [UInt8]): Result<AtlasTile, WindowError> {
+        (&self.ensureGpuTexture(window: window))?
+
+        let cached = self.lookupTile(key: key)
+        match cached {
+            .Some(t) => { return .Ok(t) },
+            .None => {},
+        }
+
+        if tileW == 0 || tileH == 0 {
+            let t = (&self.insertCpuTile(
+                key: key, tileW: 0, tileH: 0,
+                bearingX: bearingX, bearingY: bearingY)) ??
+                AtlasTile(
+                    x: 0, y: 0, width: 0, height: 0,
+                    bearingX: 0, bearingY: 0,
+                    uv: UvRect(u0: 0.0, v0: 0.0, u1: 0.0, v1: 0.0),
+                    empty: true)
+            return .Ok(t)
+        }
+
+        var allocated = &self.insertCpuTile(
+            key: key, tileW: tileW, tileH: tileH,
+            bearingX: bearingX, bearingY: bearingY)
+        if allocated == nil {
+            // Atlas full: clear GPU texture + CPU shelves and repack cleanly (docs/impl/ui.md §4).
+            &self.resetCpu()
+            &self.gpuReady = false
+            (&self.ensureGpuTexture(window: window))?
+            allocated = &self.insertCpuTile(
+                key: key, tileW: tileW, tileH: tileH,
+                bearingX: bearingX, bearingY: bearingY)
+        }
+
+        let tile = match allocated {
+            .Some(t) => t,
+            .None => { return .Err(.InvalidArgument) },
+        }
+        match UI.PlatformHAL.uploadHalAtlas(
+            window: window.native,
+            atlasId: UI.PlatformHAL.monoAtlasId,
+            x: tile.x,
+            y: tile.y,
+            width: tile.width,
+            height: tile.height,
+            pixels: pixels) {
+            .Ok(()) => { return .Ok(tile) },
+            .Err(err) => { return .Err(mapHalError(error: err)) },
+        }
+    }
+}
+
+public func newGlyphAtlas(width: UInt32 = 2048, height: UInt32 = 2048, gutter: UInt32 = 1): GlyphAtlas {
+    return GlyphAtlas(
+        width: width,
+        height: height,
+        gutter: gutter,
+        gpuReady: false,
+        nextShelfY: gutter,
+        shelves: [],
+        tiles: [],
+        lookup: [:],
+        evictionCount: 0)
+}

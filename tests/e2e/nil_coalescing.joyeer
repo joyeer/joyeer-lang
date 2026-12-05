@@ -1,0 +1,101 @@
+// Nil-coalescing `??` (spec 5.12 & 8.5).
+
+struct Tracked {
+    var tag: String
+    var value: Int
+
+    deinit() {
+        print(value: "drop:" + self.tag)
+    }
+}
+
+enum ErrA { FailA }
+enum ErrB { FailB }
+
+func sideEffect(name: String, val: Int): Int {
+    print(value: "eval:" + name)
+    return val
+}
+
+func unwrapOrReturn(opt: Int?): Result<Int, ErrA> {
+    let v = opt ?? return .Err(.FailA)
+    return .Ok(v + 1)
+}
+
+func makeSome(): Tracked? {
+    return Tracked(tag: "some", value: 11)
+}
+
+func makeNone(): Tracked? {
+    return nil
+}
+
+func makeFallback(tag: String, val: Int): Tracked {
+    print(value: "mk:" + tag)
+    return Tracked(tag: tag, value: val)
+}
+
+func makeErrTracked(): Result<Int, Tracked> {
+    return .Err(Tracked(tag: "err", value: 0))
+}
+
+func genericFallback<E>(a: Result<String, E>, b: consuming Result<String, E>): Result<String, E> {
+    return a ?? consume b
+}
+
+func main() {
+    // 1. Optional short-circuit and right-associativity.
+    let present: Int? = 5
+    let absent: Int? = nil
+    let r1 = present ?? sideEffect(name: "skipped", val: 99)
+    print(value: r1)
+    let r2 = absent ?? sideEffect(name: "taken", val: 42)
+    print(value: r2)
+    let r3 = absent ?? present ?? sideEffect(name: "chain-skip", val: 77)
+    print(value: r3)
+
+    // 2. Result coalescing and Result<T, E1> ?? Result<T, E2>.
+    let okRes: Result<Int, ErrA> = .Ok(10)
+    let errRes: Result<Int, ErrA> = .Err(.FailA)
+    let backupOk: Result<Int, ErrB> = .Ok(88)
+    let backupErr: Result<Int, ErrB> = .Err(.FailB)
+    assert(condition: (okRes ?? 0) == 10, message: "okRes ?? 0")
+    assert(condition: (errRes ?? 25) == 25, message: "errRes ?? 25")
+    let chained1: Result<Int, ErrB> = okRes ?? backupErr
+    assert(condition: (chained1 ?? -1) == 10, message: "chained1")
+    let chained2: Result<Int, ErrB> = errRes ?? backupOk
+    assert(condition: (chained2 ?? -1) == 88, message: "chained2")
+
+    // 3. `as?` + `??` and `?? return`.
+    let clamped: UInt8 = 300 as? UInt8 ?? 255
+    assert(condition: clamped == 255, message: "as? ??")
+    assert(condition: (unwrapOrReturn(opt: 9) ?? -1) == 10, message: "return ok")
+    assert(condition: (unwrapOrReturn(opt: nil) ?? -1) == -1, message: "return err")
+
+    // 4. Owned noncopyable Optional & conditional consume of fallback.
+    if true {
+        var fb = makeFallback(tag: "fb1", val: 22)
+        let got = makeSome() ?? consume fb
+        print(value: got.value)
+        // `got` ("some") and unconsumed `fb` ("fb1") both drop at scope end.
+    }
+    if true {
+        var fb = makeFallback(tag: "fb2", val: 33)
+        let got = makeNone() ?? consume fb
+        print(value: got.value)
+        // `fb` was moved into `got`, so "fb2" drops exactly once.
+    }
+
+    // 5. Owned Result<Int, NonCopyErr> destroys error payload before RHS runs.
+    let afterErr = makeErrTracked() ?? sideEffect(name: "after-err", val: 64)
+    print(value: afterErr)
+
+    // 6. Borrowed Result<Int, NonCopyErr> works without copying NonCopyErr,
+    //    and generic Result<String, E> ?? consume b works without false ownership violation.
+    let borrowedRes: Result<Int, Tracked> = .Ok(7)
+    assert(condition: (borrowedRes ?? 0) == 7, message: "borrowed ok")
+    let gA: Result<String, Int> = .Ok("hello")
+    let gB: Result<String, Int> = .Ok("world")
+    let gOut = genericFallback(a: gA, b: consume gB)
+    assert(condition: (gOut ?? "") == "hello", message: "genericFallback")
+}

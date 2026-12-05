@@ -19,6 +19,19 @@ private func nativeWindowPollEvent(window: Int, outEvent: inout [UInt8]): Int32
 @c_extern(symbol: "joyeer_ui_window_wake_up")
 private func nativeWindowWakeUp(window: Int): Int32
 
+@c_extern(symbol: "joyeer_ui_window_complete_task")
+private func nativeWindowCompleteTask(window: Int, taskId: Int): Int32
+
+@c_extern(symbol: "joyeer_ui_window_poll_completed_task")
+private func nativeWindowPollCompletedTask(window: Int): Int
+
+@c_extern(symbol: "joyeer_ui_monotonic_ns")
+private func nativeMonotonicNs(): UInt64
+
+public func monotonicNanoseconds(): UInt64 {
+    return nativeMonotonicNs()
+}
+
 public let windowFlagResizable: UInt32 = 1
 public let windowFlagHidden: UInt32 = 2
 public let windowFlagSoftwareAdapter: UInt32 = 4
@@ -70,6 +83,14 @@ public struct HalWakeHandle {
 
     public func wakeUp(): Result<Void, HalError> {
         let status = nativeWindowWakeUp(window: self.handle)
+        if status != 0 {
+            return .Err(halErrorFromStatus(status: status))
+        }
+        return .Ok(())
+    }
+
+    public func completeTask(taskId: Int): Result<Void, HalError> {
+        let status = nativeWindowCompleteTask(window: self.handle, taskId: taskId)
         if status != 0 {
             return .Err(halErrorFromStatus(status: status))
         }
@@ -157,6 +178,18 @@ public struct NativeWindow {
         }
         let decoded = decodeEventBuffer(bytes: buf)?
         return .Ok(decoded)
+    }
+
+    public func pollCompletedTask(): Result<Int?, HalError> {
+        if self.handle == 0 { return .Err(.InvalidHandle) }
+        let id = nativeWindowPollCompletedTask(window: self.handle)
+        if id < 0 {
+            return .Err(halErrorFromStatus(status: id as Int32))
+        }
+        if id == 0 {
+            return .Ok(nil)
+        }
+        return .Ok(id)
     }
 
     public consuming func close(): Void {

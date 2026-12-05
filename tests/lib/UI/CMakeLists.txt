@@ -19,10 +19,18 @@ set(ui_module_args
     "--module-source;UI.PlatformHAL=${JOYEER_SOURCE_DIR}/lib/UI/PlatformHAL/wire.joyeer;"
     "--module-source;UI.PlatformHAL=${JOYEER_SOURCE_DIR}/lib/UI/PlatformHAL/window.joyeer;"
     "--module-source;UI.PlatformHAL=${JOYEER_SOURCE_DIR}/lib/UI/PlatformHAL/scene.joyeer;"
+    "--module-source;UI.PlatformHAL=${JOYEER_SOURCE_DIR}/lib/UI/PlatformHAL/text.joyeer;"
     "--runtime-module;UI.PlatformHAL;"
     "--module-source;UI=${JOYEER_SOURCE_DIR}/lib/UI/primitives.joyeer;"
     "--module-source;UI=${JOYEER_SOURCE_DIR}/lib/UI/window.joyeer;"
     "--module-source;UI=${JOYEER_SOURCE_DIR}/lib/UI/scene.joyeer;"
+    "--module-source;UI=${JOYEER_SOURCE_DIR}/lib/UI/atlas.joyeer;"
+    "--module-source;UI=${JOYEER_SOURCE_DIR}/lib/UI/text.joyeer;"
+    "--module-source;UI=${JOYEER_SOURCE_DIR}/lib/UI/layout.joyeer;"
+    "--module-source;UI=${JOYEER_SOURCE_DIR}/lib/UI/style.joyeer;"
+    "--module-source;UI=${JOYEER_SOURCE_DIR}/lib/UI/element.joyeer;"
+    "--module-source;UI=${JOYEER_SOURCE_DIR}/lib/UI/retained.joyeer;"
+    "--module-source;UI=${JOYEER_SOURCE_DIR}/lib/UI/app.joyeer;"
     "--link-library;$<TARGET_FILE:JoyeerUI>;")
 
 foreach(profile IN ITEMS Debug Optimized)
@@ -37,7 +45,7 @@ foreach(profile IN ITEMS Debug Optimized)
             "-DINPUT_FILE=${CMAKE_CURRENT_SOURCE_DIR}/main.joyeer"
             "-DOUTPUT_FILE=${CMAKE_CURRENT_BINARY_DIR}/ui-tests-${profile}${CMAKE_EXECUTABLE_SUFFIX}"
             "-DCOMPILER_ARGS=--no-stdlib;--module-name;UITests;${ui_module_args}${flags}"
-            "-DEXPECTED_OUTPUT=UI M0 tests passed\n"
+            "-DEXPECTED_OUTPUT=UI M3 tests passed\n"
             -P "${JOYEER_SOURCE_DIR}/scripts/cmake/verifyNativeExecutable.cmake")
     set_tests_properties("UI.Tests${profile}" PROPERTIES LABELS "ui;native" TIMEOUT 90)
 endforeach()

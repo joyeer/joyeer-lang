@@ -1894,11 +1894,13 @@ TEST_F(CollectionRoleTest, OwnedElementArgumentClassificationPrecedesSubstitutio
     }
 }
 )");
-    load("func use(items: inout Buffer<Int>) { &items.put(value: 1, number: 2) }\n", library);
+    load("func use(items: inout Buffer<Int>) {\n    let x = 1\n    let y = 2\n    &items.put(value: x, number: y)\n}\n", library);
     ASSERT_TRUE(resolution.succeeded()) << diagnostics();
     EXPECT_EQ(std::count_if(checking.diagnostics.begin(), checking.diagnostics.end(), [](const auto& diagnostic) {
         return diagnostic.id == joyeer::typing::TypeCheckingDiagnosticId::invalidConsumeArgument;
     }), 1);
+    load("func use(items: inout Buffer<Int>) { &items.put(value: 1, number: 2) }\n", library);
+    EXPECT_TRUE(checks()) << diagnostics();
     load("func use(items: inout Buffer<Int>) { &items.put(value: 1, number: consume 2) }\n", library);
     EXPECT_TRUE(checks()) << diagnostics();
 }

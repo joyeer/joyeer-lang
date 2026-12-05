@@ -15,6 +15,9 @@ std::optional<ir::Value> Builder::lowerExpression(const syntax::ExprPtr& express
             return emitUnit(expression->span);
         case syntax::Kind::literalExpr:
             return lowerLiteral(std::static_pointer_cast<syntax::LiteralExprSyntax>(expression));
+        case syntax::Kind::stringInterpolationExpr:
+            return lowerStringInterpolation(
+                    std::static_pointer_cast<syntax::StringInterpolationExprSyntax>(expression));
         case syntax::Kind::nameExpr:
             return lowerName(expression);
         case syntax::Kind::parenthesizedExpr:
@@ -126,6 +129,133 @@ std::optional<ir::Value> Builder::lowerLiteral(
             ? ValueOwnership::borrowed
             : ValueOwnership::trivial);
     return result;
+}
+
+std::optional<ir::Value> Builder::lowerStringInterpolation(
+        const syntax::StringInterpolationExprSyntax::Ptr& expression) {
+    const auto stringType = model->types().stringType();
+    const auto emitLiteralSegment = [&](const std::string& text, SourceSpan span) {
+        auto inst = makeInstruction(ir::Opcode::stringConstant, span);
+        inst.result = makeValue(stringType, ir::ValueCategory::value);
+        inst.text = text;
+        const auto val = *inst.result;
+        emit(std::move(inst));
+        recordValue(val, ValueOwnership::borrowed);
+        return val;
+    };
+    const auto destroyIfOwned = [&](const ir::Value& value, SourceSpan span) {
+        if (liveOwnedTemporaries.erase(value.id) > 0) {
+            emitDestroyTemporary(value, span);
+        }
+    };
+
+    std::optional<ir::Value> acc;
+    bool accIsOwnedTemp = false;
+    const auto appendPiece = [&](ir::Value piece, bool pieceIsOwnedTemp, SourceSpan span) -> bool {
+        if (!acc.has_value()) {
+            acc = piece;
+            accIsOwnedTemp = pieceIsOwnedTemp;
+            return true;
+        }
+        const auto combined = emitStringRole(
+                semantic::LibraryRole::stringConcat, { *acc, piece }, stringType, span);
+        if (!combined.has_value()) return false;
+        // Destroy superseded intermediate buffers immediately rather than holding k-1 buffers until scope end.
+        if (accIsOwnedTemp) destroyIfOwned(*acc, span);
+        if (pieceIsOwnedTemp) destroyIfOwned(piece, span);
+        acc = *combined;
+        accIsOwnedTemp = true;
+        return true;
+    };
+
+    const auto intType = model->types().intType();
+    const auto uint64Type = *model->types().typeForSymbol(*model->types().builtinSymbol("UInt64"));
+
+    for (size_t index = 0; index < expression->expressions.size(); ++index) {
+        if (index < expression->segments.size() && !expression->segments[index].empty()) {
+            const auto seg = emitLiteralSegment(expression->segments[index], expression->span);
+            if (!appendPiece(seg, false, expression->span)) return std::nullopt;
+        }
+
+        const auto& part = expression->expressions[index];
+        const auto lowered = lowerExpression(part);
+        if (currentBlockTerminated()) return std::nullopt;
+        if (!lowered.has_value()) return std::nullopt;
+
+        const auto* rec = model->types().type(lowered->type);
+        if (rec == nullptr) {
+            report(DiagnosticId::missingType, part->span, "interpolated expression has no type");
+            return std::nullopt;
+        }
+
+        std::optional<ir::Value> formatted;
+        bool formattedOwned = false;
+        if (rec->kind == typing::TypeKind::string) {
+            formatted = *lowered;
+            formattedOwned = ownershipOf(*lowered) == ValueOwnership::owned &&
+                    liveOwnedTemporaries.contains(lowered->id);
+        } else if (typing::isSignedInteger(rec->kind)) {
+            ir::Value widened = *lowered;
+            if (widened.type != intType) {
+                widened = emitValue(ir::ConversionMode::wrapping, intType, ir::ValueCategory::value,
+                                    { widened.id }, part->span);
+            }
+            formatted = emitStringRole(semantic::LibraryRole::stringFormatInt, { widened }, stringType, part->span);
+            formattedOwned = true;
+        } else if (typing::isUnsignedInteger(rec->kind)) {
+            ir::Value widened = *lowered;
+            if (widened.type != uint64Type) {
+                widened = emitValue(ir::ConversionMode::wrapping, uint64Type, ir::ValueCategory::value,
+                                    { widened.id }, part->span);
+            }
+            formatted = emitStringRole(semantic::LibraryRole::stringFormatUint, { widened }, stringType, part->span);
+            formattedOwned = true;
+        } else if (rec->kind == typing::TypeKind::float32) {
+            formatted = emitStringRole(semantic::LibraryRole::stringFormatFloat, { *lowered }, stringType, part->span);
+            formattedOwned = true;
+        } else if (rec->kind == typing::TypeKind::float64) {
+            formatted = emitStringRole(semantic::LibraryRole::stringFormatDouble, { *lowered }, stringType, part->span);
+            formattedOwned = true;
+        } else if (rec->kind == typing::TypeKind::boolean) {
+            formatted = emitStringRole(semantic::LibraryRole::stringFormatBool, { *lowered }, stringType, part->span);
+            formattedOwned = true;
+        } else {
+            report(DiagnosticId::unsupportedSyntax, part->span, "unsupported interpolated operand type");
+            return std::nullopt;
+        }
+
+        if (!formatted.has_value()) return std::nullopt;
+        if (!appendPiece(*formatted, formattedOwned, part->span)) return std::nullopt;
+
+        // If `acc` is still a borrowed String place and another interpolated expression follows,
+        // materialize an owned copy now so a later expression mutating that place cannot invalidate it (Decision 0046 R1).
+        const bool moreExpressionsFollow = index + 1 < expression->expressions.size();
+        if (moreExpressionsFollow && !accIsOwnedTemp &&
+            ownershipOf(*acc) == ValueOwnership::borrowed) {
+            const auto owned = prepareOwned(*acc, part->span);
+            if (!owned.has_value()) return std::nullopt;
+            acc = *owned;
+            accIsOwnedTemp = true;
+        }
+    }
+
+    if (expression->segments.size() > expression->expressions.size()) {
+        const auto& tail = expression->segments[expression->expressions.size()];
+        if (!tail.empty()) {
+            const auto seg = emitLiteralSegment(tail, expression->span);
+            if (!appendPiece(seg, false, expression->span)) return std::nullopt;
+        }
+    }
+
+    if (!acc.has_value()) {
+        const auto empty = emitLiteralSegment("", expression->span);
+        return prepareOwned(empty, expression->span);
+    }
+    // Single-piece `"\(s)"` must always produce an independent owned String (Decision 0046 R1).
+    if (!accIsOwnedTemp) {
+        return prepareOwned(*acc, expression->span);
+    }
+    return acc;
 }
 
 // A function named where it is not called (spec 5.6.1).
@@ -273,6 +403,9 @@ std::optional<ir::Value> Builder::lowerBinary(const syntax::BinaryExprSyntax::Pt
     if (expression->op != nullptr &&
         (expression->op->kind == andAnd || expression->op->kind == orOr)) {
         return lowerLogical(expression);
+    }
+    if (expression->op != nullptr && expression->op->kind == questionQuestion) {
+        return lowerCoalesce(expression);
     }
     const auto type = typeOf(expression);
     if (expression->op == nullptr || !type.has_value()) return std::nullopt;

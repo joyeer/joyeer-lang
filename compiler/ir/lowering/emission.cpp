@@ -145,12 +145,13 @@ ir::Instruction Builder::makeInstruction(
         Operation operation,
         SourceSpan span,
         bool implicitCode) const {
+    const auto effectiveSpan = defaultEvalSpan.value_or(span);
     auto instruction = ir::Instruction { operation.opcode };
     instruction.modifier = operation.modifier;
-    instruction.span = span;
+    instruction.span = effectiveSpan;
     if (module->sourceFile(0) != nullptr) {
         instruction.debugLocation = ir::DebugLocation {
-            span,
+            effectiveSpan,
             implicitCode,
             currentDebugScope,
         };

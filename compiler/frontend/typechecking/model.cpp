@@ -400,8 +400,9 @@ std::optional<std::string> TypeCheckedModel::noncopyableReason(
         }
         case TypeKind::enumeration: {
             if (typeContext.isOptional(type) || typeContext.isResult(type)) {
-                // Role-bound enums keep their wording: the instance holds the noncopyable argument.
-                for (const auto argument : type->arguments) {
+                // Copy arguments first: recursive calls can intern types and invalidate `type`.
+                const auto arguments = type->arguments;
+                for (const auto argument : arguments) {
                     if (noncopyableReason(argument, visiting, clean).has_value()) {
                         reason = name + " holds the noncopyable type '" +
                                 typeContext.displayName(argument) + "'";
@@ -472,6 +473,21 @@ std::optional<semantic::SymbolId> TypeCheckedModel::callTarget(
         if (resolved != resolvedCallTargets.end()) return resolved->second;
     }
     return semanticModelValue->callTarget(node);
+}
+
+const CollectBlockInfo* TypeCheckedModel::collectBlockInfo(const syntax::NodePtr& call) const {
+    const auto id = semanticModelValue->nodeId(call);
+    if (!id.has_value()) return nullptr;
+    const auto found = collectBlocks.find(*id);
+    return found == collectBlocks.end() ? nullptr : &found->second;
+}
+
+std::optional<CollectItemKind> TypeCheckedModel::collectItemKind(const syntax::NodePtr& expr) const {
+    const auto id = semanticModelValue->nodeId(expr);
+    if (!id.has_value()) return std::nullopt;
+    const auto found = collectItems.find(*id);
+    if (found == collectItems.end()) return std::nullopt;
+    return found->second;
 }
 
 const std::vector<semantic::SymbolId>* TypeCheckedModel::genericParameters(semantic::SymbolId function) const {

@@ -202,8 +202,14 @@ for one session, split it in this list before starting it.
   type that conforms to it, then implement it.
 - [ ] Write a decision record for escaping closures that take ownership of
   their captures, then implement them.
-- [ ] Implement `??` as specified in
-  [§5.12](../../specs/05-expressions.md#512-nil-coalescing-).
+- [x] Implement `??` as specified in
+  [§5.12](../../specs/05-expressions.md#512-nil-coalescing-) and
+  [§8.5](../../specs/08-error-handling.md#85--coalescing).
+  Evidence: `LexerTest.ScansNilCoalescingOperator`,
+  `TypeCheckingTest.NilCoalescingHandlesOptionalResultNeverAndOwnership`,
+  `SemanticAnalysisTest.NilCoalescingConditionalConsumeAndNeverDefaultControlFlow`,
+  and `E2ENilCoalescingO0..O3` pass on Windows ARM64 Debug; reviewed by
+  `language-designer`, `type-system-reviewer`, and `ir-backend-reviewer`.
 - [ ] Write a decision record for force unwrap `!` and optional chaining `?.`,
   then implement both.
 - [ ] Write a decision record for error conversion in `?`, so that wrapping
@@ -212,12 +218,24 @@ for one session, split it in this list before starting it.
 - [ ] Replace the 24 hand-written `UInt8` byte constants in the web-server
   example with the byte literals that [§1](../../specs/01-lexical.md) already
   defines, such as `b'\n'`.
-- [ ] Write a decision record for string interpolation, then implement it.
+- [x] Write a decision record for string interpolation, then implement it.
+  Evidence: [decision 0046](../decisions/0046-string-interpolation.md) accepted
+  after `language-designer` review; specs §1.5, §1.7, §5.13, §20.10, Appendix A/C
+  amended; verified by `LexerTest.ScansStringInterpolationEscapesAndNesting`,
+  `ParserTest.ParsesStringInterpolationAndRejectsMalformedOrPatternForms`,
+  `TypeCheckingTest.StringInterpolationTypesRestrictionsAndOwnership`,
+  `SemanticAnalysisTest.StringInterpolationControlFlowAndEarlyExit`,
+  `RuntimeCoreObjectSymbols`, and `E2EStringInterpolationO0..O3` on Windows ARM64
+  Debug; reviewed by `type-system-reviewer` and `ir-backend-reviewer`.
 - [ ] Write a decision record that settles the `&` rule: one rule for argument
   markers and assignment. Compare the options on the evaluation suite.
-- [ ] Write a decision record that requires `consume` only when moving out of
-  a named place, not on literals or other temporaries. Compare the options on
-  the evaluation suite.
+- [x] Write a decision record that requires `consume` only when moving out of
+  a named place, not on literals or other temporaries.
+  Evidence: [decision 0047](../decisions/0047-rvalue-consume-elision.md) accepted
+  after `language-designer` review; specs §4.2, §4.3, §5.6.1, §20.12.5, §21.2/7/9.6
+  amended; verified by `TypeCheckingTest.RvalueConsumeElisionForArgumentsAndReceivers`
+  and `CollectionRoleTest.OwnedElementArgumentClassificationPrecedesSubstitution`
+  on Windows ARM64 Debug; reviewed by `type-system-reviewer`.
 
 ### Phase 4: Systems reach
 

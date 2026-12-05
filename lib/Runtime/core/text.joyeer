@@ -123,3 +123,83 @@ private func copyTwoRanges(leftData: Int, leftCount: Int, rightData: Int, rightC
             count: (right - both) as Int)
     }
 }
+
+private func writeDecimalUnsigned(output: Int, value: UInt64, negative: Bool): Void {
+    var digits: UInt64 = 1
+    var divisor: UInt64 = 1
+    while value / divisor >= 10 {
+        divisor = divisor * 10
+        digits = digits + 1
+    }
+    let count = (digits as Int) + (if negative { 1 } else { 0 })
+    let data = allocate(size: count)
+    var cursor = data
+    if negative {
+        store8(address: cursor, value: 45)
+        cursor = cursor + 1
+    }
+    var remaining = value
+    while divisor != 0 {
+        let digit = remaining / divisor
+        store8(address: cursor, value: (48 + digit) as UInt8)
+        cursor = cursor + 1
+        remaining = remaining - digit * divisor
+        divisor = divisor / 10
+    }
+    assign(output: output, data: data, count: count)
+}
+
+@c_export(symbol: "joyeer_int_to_string_abi")
+public func intToString(output: Int, value: Int): Void {
+    if output == 0 { panic(message: literalAddress(text: "string result is null")) }
+    if value < 0 {
+        writeDecimalUnsigned(output: output, value: ((0 - (value + 1)) as UInt64) + 1, negative: true)
+    } else {
+        writeDecimalUnsigned(output: output, value: value as UInt64, negative: false)
+    }
+}
+
+@c_export(symbol: "joyeer_uint_to_string_abi")
+public func uintToString(output: Int, value: UInt64): Void {
+    if output == 0 { panic(message: literalAddress(text: "string result is null")) }
+    writeDecimalUnsigned(output: output, value: value, negative: false)
+}
+
+@c_export(symbol: "joyeer_bool_to_string_abi")
+public func boolToString(output: Int, value: Bool): Void {
+    if output == 0 { panic(message: literalAddress(text: "string result is null")) }
+    if value {
+        let data = allocate(size: 4)
+        copyBytes(destination: data, source: literalAddress(text: "true"), count: 4)
+        assign(output: output, data: data, count: 4)
+    } else {
+        let data = allocate(size: 5)
+        copyBytes(destination: data, source: literalAddress(text: "false"), count: 5)
+        assign(output: output, data: data, count: 5)
+    }
+}
+
+private func finishFormattedString(output: Int, scratch: Int, count: Int): Void {
+    let data = allocate(size: stringBlockSize(count: count))
+    if count != 0 {
+        copyBytes(destination: data, source: scratch + formatTextOffset, count: count)
+    }
+    release(address: scratch, size: formatScratchBytes)
+    assign(output: output, data: data, count: count)
+}
+
+@c_export(symbol: "joyeer_float_to_string_abi")
+public func floatToString(output: Int, value: Float): Void {
+    if output == 0 { panic(message: literalAddress(text: "string result is null")) }
+    let scratch = allocate(size: formatScratchBytes)
+    finishFormattedString(output: output, scratch: scratch,
+        count: formatFloat(scratch: scratch, precision: 9, value: value))
+}
+
+@c_export(symbol: "joyeer_double_to_string_abi")
+public func doubleToString(output: Int, value: Double): Void {
+    if output == 0 { panic(message: literalAddress(text: "string result is null")) }
+    let scratch = allocate(size: formatScratchBytes)
+    finishFormattedString(output: output, scratch: scratch,
+        count: formatDouble(scratch: scratch, precision: 17, value: value))
+}

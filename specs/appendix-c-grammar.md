@@ -34,7 +34,7 @@ constraint        ::= protocol_ref ( '&' protocol_ref )*
 protocol_ref      ::= nominal_type
 
 method_effect     ::= 'borrowing' | 'mutating' | 'consuming'
-param             ::= label [ identifier ] ':' [ access_effect ] type [ '=' expression ]
+param             ::= [ '@collect' ] label [ identifier ] ':' [ access_effect ] type [ '=' expression ]
 label             ::= identifier
 access_effect     ::= 'borrowing' | 'inout' | 'consuming' | 'initializing'
 
@@ -125,7 +125,8 @@ break_stmt        ::= 'break'
 continue_stmt     ::= 'continue'
 
 expression        ::= return_expr
-                   |  cast_expr ( binary_op cast_expr )*
+                   |  coalesce_expr ( assign_op expression )?
+coalesce_expr     ::= cast_expr ( binary_op cast_expr )* [ '??' ( coalesce_expr | return_expr ) ]
 cast_expr         ::= prefix_expr ( ( 'as' | 'as?' | '&as' ) identifier )*
 return_expr       ::= 'return' [ expression ]             // diverging expr, type Never (§2.9)
 prefix_expr       ::= ( '!' | '-' | '~' ) prefix_expr
@@ -134,10 +135,12 @@ prefix_expr       ::= ( '!' | '-' | '~' ) prefix_expr
                    |  postfix_expr
 postfix_expr      ::= primary_expr ( '.' identifier
                                     | '?.' identifier
-                                    | '(' [ call_arg , ... ] ')'
+                                    | '(' [ call_arg , ... ] ')' [ trailing_block ]
+                                    | trailing_block      // same line after identifier or '.' identifier
                                     | '[' expression , ... ']'
                                     | '?'
                                     | '!' )*
+trailing_block    ::= '{' statement* '}'                  // disallowed at top level of if/while/for/match headers (§5.6.2)
 intrinsic_call    ::= INTRINSIC_ID '<' type , ... '>' '(' [ call_arg , ... ] ')'
                                  // toolchain-authorized units only (§20.12.5); a `>>` token
                                  //   inside the type arguments is split
@@ -146,6 +149,7 @@ call_arg          ::= [ label ':' ] [ '&' | 'consume' ] expression
                                  //   or for an enum payload (§5.6, §5.6.1, §5.8)
 
 primary_expr      ::= literal
+                   |  string_interpolation
                    |  '(' ')'                                  // unit value, type Void
                    |  identifier
                    |  intrinsic_call                          // authorized runtime units only
@@ -176,10 +180,9 @@ enum_pattern_arg  ::= [ label ':' ] pattern
 
 binary_op         ::= '+' | '-' | '*' | '/' | '%'
                    |  '==' | '!=' | '<' | '<=' | '>' | '>='
-                   |  '&&' | '||' | '??'
+                   |  '&&' | '||'
                    |  '&' | '|' | '^' | '<<' | '>>'
                    |  '..<' | '...'
-                   |  assign_op
 assign_op         ::= '=' | '+=' | '-=' | '*=' | '/=' | '%='
                    |  '&=' | '|=' | '^=' | '<<=' | '>>='
 
@@ -212,7 +215,7 @@ the same production as [§3.2](03-declarations.md#32-function-declarations).
 
 > **Nesting limit.** An implementation bounds how deeply the syntax may
 > nest, because later stages recurse over the syntax tree. Parentheses,
-> types, blocks, patterns, prefix operators, and each operand added to a
+> types, blocks, patterns, string interpolations, prefix operators, and each operand added to a
 > chain (`a + b + c`, `a.b.c`, `f(x)(y)`, `x as T as U`) count one level
 > each. The reference compiler's limit is 100 levels; a deeper program is
 > rejected with the single diagnostic `parser.nesting-too-deep`.

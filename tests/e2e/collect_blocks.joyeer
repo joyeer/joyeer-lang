@@ -1,0 +1,136 @@
+enum Kind {
+    Title,
+    Item,
+}
+
+struct Node<A: Copyable> {
+    let text: String
+    let action: A?
+    let children: [Node<A>]
+}
+
+func leaf<A: Copyable>(text: String): Node<A> {
+    return Node(text: text, action: nil, children: [])
+}
+
+func actionLeaf<A: Copyable>(text: String, action: A): Node<A> {
+    return Node(text: text, action: action, children: [])
+}
+
+func group<A: Copyable>(title: String = "root", @collect children: [Node<A>] = []): Node<A> {
+    return Node(text: title, action: nil, children: children)
+}
+
+func extraNodes<A: Copyable>(): [Node<A>] {
+    return [leaf(text: "extra1"), leaf(text: "extra2")]
+}
+
+func buildTree(showMiddle: Bool, mode: Int): Node<Kind> {
+    let fixed: [Node<Kind>] = [leaf(text: "splice1"), leaf(text: "splice2")]
+    return group(title: "panel") {
+        let header = "top"
+        actionLeaf(text: header, action: .Title)
+        if showMiddle {
+            actionLeaf(text: "mid", action: .Item)
+        }
+        match mode {
+            1 => leaf(text: "m1"),
+            2 => {
+                leaf(text: "m2a")
+                leaf(text: "m2b")
+            },
+            _ => (),
+        }
+        for i in 0..<2 {
+            if i == 0 {
+                leaf(text: "f0")
+            } else {
+                leaf(text: "f1")
+            }
+        }
+        fixed
+        extraNodes()
+        [leaf(text: "lit1")]
+    }
+}
+
+struct Ticket {
+    let id: Int
+    deinit() {
+        print(value: self.id)
+    }
+}
+
+func takeTickets(@collect items: consuming [Ticket]): Int {
+    return items.count
+}
+
+func testEarlyExit(stopEarly: Bool): Int {
+    let count = takeTickets {
+        Ticket(id: 101)
+        if stopEarly {
+            return -1
+        }
+        Ticket(id: 102)
+    }
+    return count
+}
+
+func testNoncopyableSplice(): Int {
+    var owned: [Ticket] = [Ticket(id: 201), Ticket(id: 202)]
+    var single = Ticket(id: 203)
+    return takeTickets {
+        consume owned
+        consume single
+        [Ticket(id: 204)]
+    }
+}
+
+func sumInts(@collect xs: [Int] = []): Int {
+    var total = 0
+    for x in xs {
+        total += x
+    }
+    return total
+}
+
+func makeList<E>(@collect items: consuming [E]): [E] {
+    return items
+}
+
+struct DefaultBox<T> {
+    let seed: T
+    let items: [T?] = makeList {
+        nil
+    }
+}
+
+func takeDiverging<T>(x: T, y: T, @collect items: [Int]): Int {
+    return items.count
+}
+
+func testDivergingEarlyArg(): Int {
+    return takeDiverging(x: return 77, y: 1) {
+        2
+    }
+}
+
+func main(): Void {
+    let tree = buildTree(showMiddle: true, mode: 2)
+    print(value: tree.children.count)
+    for child in tree.children {
+        print(value: child.text)
+    }
+    print(value: sumInts())
+    print(value: sumInts {})
+    print(value: sumInts {
+        10
+        20
+        30
+    })
+    print(value: testEarlyExit(stopEarly: true))
+    print(value: testNoncopyableSplice())
+    let box = DefaultBox(seed: 42)
+    print(value: box.items.count)
+    print(value: testDivergingEarlyArg())
+}

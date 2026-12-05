@@ -26,6 +26,31 @@ std::optional<TypeId> TypeCheckingBuilder::checkExpression(
                     std::static_pointer_cast<syntax::LiteralExprSyntax>(expression),
                     expected);
             break;
+        case syntax::Kind::stringInterpolationExpr: {
+            const auto interp = std::static_pointer_cast<syntax::StringInterpolationExprSyntax>(expression);
+            for (const auto& part : interp->expressions) {
+                const auto partType = checkExpression(part);
+                if (!partType.has_value() || *partType == model->typeContext.errorType()) continue;
+                const auto* rec = model->typeContext.type(*partType);
+                if (rec == nullptr) continue;
+                const bool supported = rec->kind == TypeKind::string ||
+                        isInteger(rec->kind) || isFloating(rec->kind) ||
+                        rec->kind == TypeKind::boolean || rec->kind == TypeKind::never;
+                if (!supported) {
+                    std::string help = "string interpolation supports String, signed/unsigned integers, Float, Double, and Bool";
+                    if (model->typeContext.isOptional(rec)) {
+                        help += "; unwrap an Optional with '??' or 'match'";
+                    }
+                    report(TypeCheckingDiagnosticId::invalidInterpolationOperand,
+                           part->span,
+                           "cannot interpolate a value of type '" +
+                                   model->typeContext.displayName(*partType) + "' (spec 5.13)",
+                           std::move(help));
+                }
+            }
+            result = model->typeContext.stringType();
+            break;
+        }
         case syntax::Kind::nameExpr:
             result = checkName(std::static_pointer_cast<syntax::NameExprSyntax>(expression));
             break;
@@ -149,7 +174,8 @@ std::optional<TypeId> TypeCheckingBuilder::checkExpression(
                 conditional->condition->span);
             // An `if` without `else` is `Void`, so its branch value is always discarded.
             const auto discarded = model->isValueDiscarded(expression);
-            const auto thenType = checkBlock(conditional->thenBranch, expected,
+            const auto thenType = checkBlock(conditional->thenBranch,
+                    conditional->elseBranch == nullptr ? std::nullopt : expected,
                     discarded || conditional->elseBranch == nullptr);
             if (conditional->elseBranch == nullptr) {
                 result = model->typeContext.voidType();
@@ -167,6 +193,15 @@ std::optional<TypeId> TypeCheckingBuilder::checkExpression(
         }
         case syntax::Kind::returnExpr: {
             const auto returned = std::static_pointer_cast<syntax::ReturnExprSyntax>(expression);
+            if (inDefaultExpression) {
+                report(TypeCheckingDiagnosticId::invalidDefaultParameter,
+                       returned->span,
+                       "'return' cannot appear in a default parameter expression",
+                       "move control flow into a helper function");
+                if (returned->value != nullptr) (void) checkExpression(returned->value);
+                result = model->typeContext.neverType();
+                break;
+            }
             const auto required = currentReturnType.value_or(model->typeContext.voidType());
             const auto actual = returned->value == nullptr
                 ? model->typeContext.voidType()
@@ -287,6 +322,9 @@ TypeId TypeCheckingBuilder::checkLiteral(
                     return *expected;
                 }
             }
+            if (expected.has_value() && *expected == model->typeContext.errorType()) {
+                return model->typeContext.errorType();
+            }
             report(
                     TypeCheckingDiagnosticId::missingContextualType,
                     expression->span,
@@ -344,10 +382,14 @@ TypeId TypeCheckingBuilder::checkPropagation(
         report(
                 TypeCheckingDiagnosticId::invalidPropagationContext,
                 expression->span,
-                resultOperand
-                        ? "postfix '?' on Result requires a Result-returning function"
-                        : "postfix '?' on Optional requires an Optional-returning function",
-                roleShadowHelp(currentReturnType));
+                inDefaultExpression
+                        ? std::string("postfix '?' cannot appear in a default parameter expression")
+                        : (resultOperand
+                                ? "postfix '?' on Result requires a Result-returning function"
+                                : "postfix '?' on Optional requires an Optional-returning function"),
+                inDefaultExpression
+                        ? std::optional<std::string>("move error propagation into a helper function or the caller")
+                        : roleShadowHelp(currentReturnType));
         result = model->typeContext.errorType();
     } else if (resultOperand &&
                operandType->arguments[1] != returnType->arguments[1]) {
@@ -537,8 +579,143 @@ std::optional<TypeId> TypeCheckingBuilder::binaryResult(TokenKind op, TypeId lef
     return std::nullopt;
 }
 
+TypeId TypeCheckingBuilder::checkCoalesce(
+        const syntax::BinaryExprSyntax::Ptr& expression,
+        std::optional<TypeId> expected) {
+    (void) expected;
+    const auto isComparisonOrLogical = [](const syntax::ExprPtr& expr) {
+        if (expr == nullptr || expr->kind != syntax::Kind::binaryExpr) return false;
+        const auto bin = std::static_pointer_cast<syntax::BinaryExprSyntax>(expr);
+        if (bin->op == nullptr) return false;
+        switch (bin->op->kind) {
+            case equalEqual:
+            case notEqual:
+            case less:
+            case lessEqual:
+            case greater:
+            case greaterEqual:
+            case andAnd:
+            case orOr:
+                return true;
+            default:
+                return false;
+        }
+    };
+    const auto isBareNil = [](syntax::ExprPtr expr) {
+        while (expr != nullptr && expr->kind == syntax::Kind::parenthesizedExpr) {
+            expr = std::static_pointer_cast<syntax::ParenthesizedExprSyntax>(expr)->expression;
+        }
+        if (expr == nullptr || expr->kind != syntax::Kind::literalExpr) return false;
+        const auto lit = std::static_pointer_cast<syntax::LiteralExprSyntax>(expr)->literal;
+        return lit != nullptr && lit->kind == nilLiteral;
+    };
+
+    permitMove(expression->left);
+    permitMove(expression->right);
+
+    const auto left = checkExpression(expression->left).value_or(model->typeContext.errorType());
+    if (left == model->typeContext.errorType()) {
+        (void) checkExpression(expression->right);
+        return model->typeContext.errorType();
+    }
+    const auto* leftRecord = model->typeContext.type(left);
+    const bool isOptional = model->typeContext.isOptional(leftRecord);
+    const bool isResult = model->typeContext.isResult(leftRecord);
+    if ((!isOptional && !isResult) || leftRecord->arguments.empty()) {
+        (void) checkExpression(expression->right);
+        std::optional<std::string> help = roleShadowHelp(left);
+        if (!help.has_value() && isComparisonOrLogical(expression->left)) {
+            help = "'??' binds looser than comparisons and logical operators; add parentheses, e.g. '(a ?? b) == c'";
+        }
+        report(TypeCheckingDiagnosticId::invalidOperatorOperands,
+               expression->left->span,
+               "left operand of '??' must be an Optional or Result, found '" +
+                       model->typeContext.displayName(left) + "'",
+               help);
+        return model->typeContext.errorType();
+    }
+
+    // Spec 4.7.1 & 5.12: `??` is rejected on any linear left operand.
+    if (model->isLinear(left)) {
+        (void) checkExpression(expression->right);
+        report(TypeCheckingDiagnosticId::invalidOperatorOperands,
+               expression->span,
+               "'??' cannot be used on linear type '" + model->typeContext.displayName(left) + "'",
+               "use 'match' to handle every case of a linear Optional or Result (spec 4.7.1)");
+        return model->typeContext.errorType();
+    }
+
+    const TypeId unwrapped = leftRecord->arguments[0];
+    // Spec 5.12: noncopyable unwrapped `T` requires an owned or explicitly consumed LHS;
+    // copyable `T` (even in `Result<T, NonCopyErr>`) may borrow LHS without `consume`.
+    if (!model->isCopyable(unwrapped)) {
+        requireNoImplicitCopy(expression->left, left);
+    }
+
+    TypeId rightExpected = unwrapped;
+    const bool bareNilRight = isBareNil(expression->right);
+    if (isOptional && bareNilRight && !model->typeContext.isOptional(unwrapped)) {
+        rightExpected = left;
+    }
+
+    const auto right = checkExpression(expression->right, rightExpected)
+            .value_or(model->typeContext.errorType());
+    if (right == model->typeContext.errorType()) {
+        return model->typeContext.errorType();
+    }
+
+    TypeId result = model->typeContext.errorType();
+    if (right == model->typeContext.neverType()) {
+        result = unwrapped;
+    } else if (isOptional && bareNilRight && !model->typeContext.isOptional(unwrapped)) {
+        result = left;
+    } else if (model->typeContext.isAssignable(right, unwrapped)) {
+        result = unwrapped;
+    } else if (isOptional && right == left) {
+        result = left;
+    } else if (isResult && model->typeContext.isResult(right)) {
+        const auto* rightRecord = model->typeContext.type(right);
+        if (rightRecord != nullptr && !rightRecord->arguments.empty() &&
+            rightRecord->arguments[0] == unwrapped) {
+            result = right;
+        }
+    }
+
+    if (result == model->typeContext.errorType()) {
+        std::optional<std::string> help;
+        if (isComparisonOrLogical(expression->right)) {
+            help = "'??' binds looser than comparisons and logical operators; add parentheses, e.g. '(a ?? b) == c'";
+        } else if (isResult && model->typeContext.isOptional(right)) {
+            help = "cannot mix Result and Optional directly with '??'; unwrap or match first (spec 8.3)";
+        } else if (isOptional && model->typeContext.isResult(right)) {
+            help = "cannot mix Optional and Result directly with '??'; unwrap or match first (spec 8.3)";
+        } else {
+            help = isResult
+                    ? "the fallback must have type '" + model->typeContext.displayName(unwrapped) +
+                            "', 'Result<" + model->typeContext.displayName(unwrapped) + ", E>', or 'Never'"
+                    : "the fallback must have type '" + model->typeContext.displayName(unwrapped) +
+                            "', '" + model->typeContext.displayName(left) + "', or 'Never'";
+        }
+        report(TypeCheckingDiagnosticId::invalidOperatorOperands,
+               expression->right->span,
+               "right operand of '??' has incompatible type '" +
+                       model->typeContext.displayName(right) + "' for left operand '" +
+                       model->typeContext.displayName(left) + "'",
+               help);
+        return model->typeContext.errorType();
+    }
+
+    if (right != model->typeContext.neverType()) {
+        requireNoImplicitCopy(expression->right, right);
+    }
+    return result;
+}
+
 TypeId TypeCheckingBuilder::checkBinary(const syntax::BinaryExprSyntax::Ptr& expression,
         std::optional<TypeId> expected) {
+    if (expression->op != nullptr && expression->op->kind == questionQuestion) {
+        return checkCoalesce(expression, expected);
+    }
     TypeId left;
     TypeId right;
     const auto isShift = expression->op != nullptr &&
@@ -663,6 +840,33 @@ int TypeCheckingBuilder::operandTypeStrength(const syntax::ExprPtr& expression) 
         return operandTypeStrength(
                 std::static_pointer_cast<syntax::ParenthesizedExprSyntax>(expression)->expression);
     }
+    if (expression->kind == syntax::Kind::accessExpr) {
+        return operandTypeStrength(
+                std::static_pointer_cast<syntax::AccessExprSyntax>(expression)->operand);
+    }
+    if (expression->kind == syntax::Kind::propagateExpr) {
+        return operandTypeStrength(
+                std::static_pointer_cast<syntax::PropagateExprSyntax>(expression)->operand);
+    }
+    if (expression->kind == syntax::Kind::blockExpr) {
+        const auto block = std::static_pointer_cast<syntax::BlockExprSyntax>(expression);
+        if (block->items.empty()) return 3;
+        const auto tail = std::dynamic_pointer_cast<syntax::ExprSyntax>(block->items.back());
+        return tail != nullptr ? operandTypeStrength(tail) : 3;
+    }
+    if (expression->kind == syntax::Kind::ifExpr) {
+        const auto ifExpr = std::static_pointer_cast<syntax::IfExprSyntax>(expression);
+        if (ifExpr->elseBranch == nullptr) return 3;
+        return std::min(operandTypeStrength(ifExpr->thenBranch), operandTypeStrength(ifExpr->elseBranch));
+    }
+    if (expression->kind == syntax::Kind::matchExpr) {
+        const auto matchExpr = std::static_pointer_cast<syntax::MatchExprSyntax>(expression);
+        int strength = 3;
+        for (const auto& arm : matchExpr->arms) {
+            if (arm != nullptr) strength = std::min(strength, operandTypeStrength(arm->body));
+        }
+        return strength;
+    }
     if (expression->kind == syntax::Kind::prefixExpr &&
         std::static_pointer_cast<syntax::PrefixExprSyntax>(expression)->castTarget != nullptr) {
         return 3;
@@ -675,17 +879,7 @@ int TypeCheckingBuilder::operandTypeStrength(const syntax::ExprPtr& expression) 
     }
     if (expression->kind == syntax::Kind::callExpr) {
         const auto call = std::static_pointer_cast<syntax::CallExprSyntax>(expression);
-        const auto referenced = model->referencedSymbol(call->callee);
-        const auto* symbol = referenced.has_value() ? model->semanticModelValue->symbol(*referenced) : nullptr;
-        // A case or initializer of a generic type: its arguments may leave a type parameter open.
-        const bool genericCase = symbol != nullptr && symbol->kind == semantic::SymbolKind::enumCase &&
-                symbol->containingSymbol.has_value() &&
-                model->genericParameters(*symbol->containingSymbol) != nullptr;
-        const bool genericInitializer = symbol != nullptr &&
-                ((symbol->kind == semantic::SymbolKind::structure && model->genericParameters(symbol->id) != nullptr) ||
-                 (symbol->kind == semantic::SymbolKind::synthesizedInitializer && symbol->containingSymbol.has_value() &&
-                  model->genericParameters(*symbol->containingSymbol) != nullptr));
-        return genericCase || genericInitializer ? 0 : 3;
+        return genericCallTypeStrength(call);
     }
     if (expression->kind == syntax::Kind::arrayExpr) {
         int strength = 0;

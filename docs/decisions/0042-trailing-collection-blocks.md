@@ -1,9 +1,12 @@
 # 0042: Trailing collection blocks (`@collect`) and expected-type generic inference
 
-- Status: proposed (2026-12-03)
-- Spec: amends [§20.4.1](../../specs/20-protocols.md#2041-inference-of-type-arguments),
-  [§5.6](../../specs/05-expressions.md), and
-  [Appendix A](../../specs/appendix-a-reserved.md) once accepted
+- Status: accepted (2026-12-04), after `language-designer` review whose findings (B1–B8, R1–R3, Q1–Q2) are folded in below
+- Spec: amends [§3.2.8](../../specs/03-declarations.md#328-trailing-collection-parameters-collect),
+  [§5.6.2](../../specs/05-expressions.md#562-trailing-collection-block-calls),
+  [§11](../../specs/11-annotations.md),
+  [§20.2 / §20.3 / §20.4.1](../../specs/20-protocols.md),
+  [Appendix A](../../specs/appendix-a-reserved.md), and
+  [Appendix C](../../specs/appendix-c-grammar.md) (Part A superseded by [decision 0044](0044-expected-return-type-generic-inference.md))
 
 ## Context
 
@@ -81,108 +84,91 @@ Part B in M3 of [plan 0017](../plan/0017-desktop-ui-framework.md)).
 
 ### Part A: Expected-return-type generic inference (§20.4.1 amendment)
 
-When type-checking a call to a generic function `f<T1, ...>(...): R`:
-
-1. Unify non-literal arguments against parameter types as today (§20.4.1).
-2. If any type parameter remains undetermined **and** the call has an enclosing
-   expected type `E` (from a `let`/`var` annotation, `return` type, enclosing
-   call parameter, array element type, or `@collect` element type), structurally
-   unify `R` against `E` to determine remaining type parameters.
-3. If unification of arguments and `E` disagrees on any type parameter, report
-   `type-checking.conflicting-type-argument`.
-4. Then check literal and contextual-member arguments (such as `.Increment`)
-   against the substituted parameter types, exactly as today.
-
-This aligns generic function calls with generic struct/enum construction
-(§20.12.1) without adding bidirectional constraint-solver backtracking.
+> **Superseded by [decision 0044](0044-expected-return-type-generic-inference.md)** (accepted in M1). See decision 0044 for the normative unified inference rules (including order-independent Pass 1 checking, `ArgumentInformation::none` extension, one-layer `Optional` look-through, and `type-mismatch` for concrete argument precedence).
 
 ### Part B: Trailing `@collect` blocks
 
-#### 1. Declaration form
+#### 1. Declaration form (`specs/03-declarations.md` §3.2.8)
 
-A function's **final** parameter may be annotated `@collect` when its type is
-`[T]` (for any concrete or generic element type `T`) and its access effect is
-`borrowing` or `consuming`:
+The **final** parameter of a top-level `func` (concrete or generic) or a
+`method` (`borrowing`, `mutating`, or `consuming` on a concrete or generic
+`struct`, `enum`, or `extension`) may be annotated `@collect` before its label
+when:
+- its declared type is the role-bound array type `[T]` (`Array<T>`, §20.12.5);
+- its access effect is `borrowing` (default) or `consuming` (never `inout` or
+  `initializing`);
+- `T` is neither a linear type (§4.1.1) nor concrete `Void` (nor `Never`, §2.9).
 
 ```joyeer
-public func View<A>(
+public func View<A: Copyable>(
     styles: [Style] = [],
-    @collect children: [Element<A>]
+    @collect children: [Element<A>] = []
 ): Element<A>
 ```
 
-Rules on declarations:
-- `@collect` is permitted only on the last parameter of a function or method.
-- The parameter's type must be the role-bound array type `[T]`.
-- `@collect` does not change the runtime ABI or signature of `View`: callers may
-  still pass the parameter explicitly by label (`View(styles: [...], children: [...])`).
+Declaration boundaries:
+- `@collect` is an unparenthesized parameter annotation (`param ::= [ '@collect' ] label [ identifier ] ':' [ access_effect ] type [ '=' expression ]`); `@collect(...)`, repeated `@collect`, or any other `@name` on a parameter is `parser.unsupported-syntax`.
+- Disallowed on non-final parameters, non-`[T]` types, `inout`/`initializing` effects, linear `T`, concrete `Void` element types, `subscript` parameters, `@c_extern`/`@c_export` (§19.2), and root `main` (§3.2.6) (`type-checking.invalid-collect-parameter`).
+- Disallowed on `protocol` requirements (`type-checking.invalid-protocol-member`, matching §20.2 and Decision 0045). A conforming witness may declare `@collect` on its final `[T]` parameter and still satisfies the requirement; `@collect` is ignored when called through a protocol constraint (§20.3).
+- Disallowed on struct stored fields, enum associated values, and function types (§2.3.1). Explicit `init` (§3.7) support is deferred until explicit `init` itself is implemented.
+- `@platform` variants (§11.5) must agree on `@collect` (`platform.signature-mismatch`).
+- Compatible with Decision 0045 defaults: `@collect children: [Element<A>] = []` lets callers omit both `children:` and `{ ... }`, pass `children: xs`, or pass `{ ... }`.
+- `@collect` does not change runtime ABI or function-value types (§5.6.1): callers may still pass the parameter explicitly by label (using `consume` when `consuming`), and calling a function value with a trailing block is `type-checking.unexpected-trailing-block`.
 
-#### 2. Call-site trailing block syntax
+#### 2. Call-site trailing block syntax (`specs/appendix-c-grammar.md`, `specs/05-expressions.md` §5.6.2)
 
+```ebnf
+postfix_expr    ::= primary_expr postfix_op*
+postfix_op      ::= '.' identifier
+                 |  '?.' identifier
+                 |  '(' [ call_arg , ... ] ')' [ trailing_block ]
+                 |  trailing_block                  // only immediately after identifier or '.' identifier
+                 |  '[' expression , ... ']'
+                 |  '?'
+                 |  '!'
+trailing_block  ::= '{' statement* '}'              // same physical line as preceding ')' or identifier
 ```
-call_expr       ::= postfix_expr '(' [ call_arg , ... ] ')' [ trailing_block ]
-                 |  postfix_expr trailing_block
-trailing_block  ::= '{' statement* '}'
-```
 
-- A trailing block is valid only when the callee's final parameter is marked
-  `@collect` (or, once Phase 3 closures land, when the final parameter is a
-  non-escaping closure; both forms cannot be ambiguous because `@collect`
-  applies only to `[T]`, never a function type).
-- The caller must not supply both a labeled `children:` argument and a trailing
-  block (`type-checking.duplicate-argument`).
-- A trailing block is parsed only on the same line as the closing `)` or
-  callee identifier (or after an explicit call), preventing ambiguity with
-  `if cond { ... }` and `match scrutinee { ... }` where the condition/scrutinee
-  already precedes a block.
+- **Same-line attachment:** `{` must appear on the same physical line as the preceding `)` or `identifier` (matching `Parser::parsePostfixExpr()`'s `!startsLine` rule). Postfix chaining after `}` on the same line (e.g. `VStack { ... }.mapAction(...)`, `VStack { ... }?`, `VStack { ... }[0]`) works naturally; `f { ... } { ... }` never chains a second trailing block.
+- **Control-flow header disambiguation:** Both bare `callee { ... }` and parenthesized `callee(...) { ... }` trailing blocks are disallowed at the top level of `if` conditions, `while` conditions, `for ... in` sources (including both range bounds `a..<b` / `a...b`), and `match` scrutinees (`allowTrailingBlock = false`). Nested delimiters (`(...)`, `[...]`, `{...}`) re-enable `allowTrailingBlock = true`, so `if check(view: View { a }) { ... }` and `for x in (buildList { a }) { ... }` work unambiguously.
+- A trailing block is valid only when the callee's final parameter is marked `@collect` (other callees — including function values, enum cases, and protocol-constrained method calls — report `type-checking.unexpected-trailing-block`).
+- Supplying both the labeled final argument and a trailing block is `type-checking.duplicate-collect-argument`.
+- A trailing block takes no `consume` marker even when the `@collect` parameter is `consuming`.
 
-#### 3. Exact desugaring rules
+#### 3. Exact type-checking, ownership, and desugaring rules
 
-Inside a `@collect` block targeting `[T]`, the compiler introduces a hidden
-mutable local `var $items: [T] = []` in the caller's scope (zero heap
-allocation for closures, zero ARC; outer locals are accessed under ordinary
-Joyeer borrowing and exclusivity rules) and transforms statements recursively:
+**Generic inference (§20.4.1):** A trailing `@collect` block carries no type of its own (`ArgumentInformation::none`, strength `0` in `==`/`!=` §20.13.2). Callee type parameters appearing in `[T]` must be determined by earlier arguments or the enclosing expected return type (Decision 0044) before checking the block; otherwise `type-checking.cannot-infer-type-parameter` is reported. If the substituted element type `T` at a trailing-block call site is concrete `Void`, the call is rejected (`type-checking.invalid-collect-parameter`).
+
+**Evaluation order and exclusivity:** Receiver, earlier arguments, omitted defaults (Decision 0045), and the trailing block evaluate left to right in declaration order. If an earlier argument or default diverges/exits, the block does not execute. Exclusivity (§4.4) and `consume` commit (§4.7.1) treat the block identically to an explicit final argument.
+
+**Desugaring:** Inside a `@collect` block targeting `[T]`, the compiler introduces a hidden local `var $items: [T] = []` in the caller's stack frame and checks statements recursively:
 
 | Statement inside `@collect` block | Desugared semantics |
 |---|---|
-| Local `let` / `var` binding or assignment (`let x = ...`) | Executed normally; contributes no elements. |
-| Expression of type `T` | `&$items.append(element: expr)` (with expected type `T` propagated into `expr`, enabling Part A inference and `.Case` syntax). |
-| Expression of type `[T]` (splice, e.g. forwarding a `content: [Element<A>]` parameter) | Appends every element of the array in order into `$items`. |
-| Expression of type `Void` (e.g. `assert(...)`, `print(...)`) | Executed normally; contributes no elements. |
-| `if cond { ... } [else if ...] [else { ... }]` | Each branch is recursively checked as a `@collect` block appending to `$items`; `else` is optional. |
-| `match scrutinee { pat => ... }` | Each arm body is recursively checked as a `@collect` block (or single `T` / `[T]` expression) appending to `$items`. |
-| `for x in seq { ... }` / `while cond { ... }` | Loop body is recursively checked as a `@collect` block appending to `$items`. |
-| Any other expression type `U` (`U != T`, `U != [T]`, `U != Void`) | Compile-time error `type-checking.invalid-collect-element` naming expected `T` (or `[T]`) and actual `U`. |
+| Local `let` / `var` binding (`let x = ...`) | Executed normally; initializer is an ordinary value expression; contributes no elements. |
+| Bare `if cond { ... } [else if ...] [else { ... }]` | Each branch is recursively checked as a `@collect` block appending to `$items`; `else` is optional and branches need not share a type. |
+| Bare `match scrutinee { pat => ... }` | Checked for exhaustiveness as in §5.9; each arm body (block or single expression) is recursively checked as a `@collect` construct appending to `$items`. |
+| `for x in seq { ... }` / `while cond { ... }` / nested `{ ... }` | Body is recursively checked as a `@collect` block appending to `$items`. |
+| Any other expression statement `e` | Checked once with expected type: none for assignments; `[T]` for array literals when `T` is not `[U]`, and for generic calls (through `(...)`/`consume`/`?`) whose return type fails structural match against `T` but matches `[T]`; and `T` otherwise. Classified by resulting type `U`: (1) `Never` diverges; (2) assignable to `T` (incl. `Optional` wrap) appends one `T`; (3) exact `[T]` splices elements in order; (4) `Void` executes for side effects; (5) otherwise `type-checking.invalid-collect-element`. |
 
-Control-flow exits (`return`, `break`, `continue`, postfix `?`) inside a
-`@collect` block behave identically to ordinary statements in the enclosing
-function (because the block runs inline in the caller, not in an escaping
-closure), with `$items` deterministically destroyed on early exit.
+An `if` or `match` nested inside another expression (`let x = if ...`, `(if ...)`, call arguments) keeps ordinary value-expression semantics.
 
-At the end of the block, `$items` is passed as the `@collect` argument to the
-callee (moved if `consuming`, borrowed if `borrowing`).
+**Ownership of appended `T` and spliced `[T]` (§4.1.1, §4.3):**
+- An owned temporary (`Widget(...)`, `makeWidgets()`, `[a, b]`) or explicit `consume place` moves (for `T`) or drains elements in order (for `[T]`) into `$items` — valid for both copyable and noncopyable `T` with zero element copies.
+- An unmarked readable place (`w`, `content`) copies into `$items` when `T` is copyable, and reports `type-checking.copy-of-noncopyable` when `T` is noncopyable.
+
+**Control-flow exits:** `return`, `?`, `break`, and `continue` target the enclosing function or nearest enclosing loop (§6.4, §6.5), deterministically destroying `$items` and earlier pending temporary arguments in reverse order. (Note for Phase 3 closures: unlike `@collect`, future non-escaping closures will bind `return` to the closure itself.)
+
+At normal completion of the block, `$items` is passed as the `@collect` argument (borrowed if `borrowing` then destroyed after the call; moved if `consuming`).
 
 ## Consequences
 
-- **Predictability & AI reliability**: one 8-row table specifies the entire
-  feature. There are no hidden builder protocols, no overload resolution
-  cascades, and no closure capture lifetimes to debug.
-- **Zero ARC / zero extra overhead**: the block runs inline in the caller's
-  stack frame and builds a single `[T]` directly.
-- **Composable custom components**: a pure-function component such as
-  `func Card<A>(title: String, @collect content: [Element<A>]): Element<A>`
-  forwards `content` by simply writing `content` on a line inside its own
-  `View { ... }` block (spliced as `[Element<A>]`).
-- **Diagnostics required**:
-  - `type-checking.invalid-collect-parameter` (non-final parameter or non-`[T]`
-    type).
-  - `type-checking.unexpected-trailing-block` (callee's final parameter does
-    not accept a trailing block).
-  - `type-checking.invalid-collect-element` (expression in block has type
-    other than `T`, `[T]`, or `Void`).
-- **Interaction with future non-escaping closures**: when Plan 0014 Phase 3 adds
-  non-escaping closures, trailing `{ x in ... }` syntax extends naturally to
-  final closure parameters without conflicting with `@collect [T]`.
+- **Predictability & AI reliability**: one fixed desugaring table specifies the entire feature with zero hidden builder protocols, zero backtracking, and zero closure capture lifetimes.
+- **Zero ARC / zero extra overhead**: the block runs inline in the caller's stack frame and builds a single `[T]` directly (empty `{}` produces inert-zero `[]` with zero allocations).
+- **Composable custom components**: `func Card<A: Copyable>(title: String, @collect content: [Element<A>]): Element<A>` forwards `content` directly inside `View { ... }` (or `consuming [Element<A>]` with `consume content` for noncopyable `A`).
+- **Diagnostics**:
+  - New: `type-checking.invalid-collect-parameter`, `type-checking.unexpected-trailing-block`, `type-checking.duplicate-collect-argument`, `type-checking.invalid-collect-element`.
+  - Reused: `parser.unsupported-syntax`, `platform.signature-mismatch`, `type-checking.invalid-protocol-member`, `type-checking.cannot-infer-type-parameter`, `type-checking.copy-of-noncopyable`, `semantic-analysis.overlapping-access`, `semantic-analysis.use-after-consume`, `semantic-analysis.linear-not-consumed`.
 
 ## Evidence
 

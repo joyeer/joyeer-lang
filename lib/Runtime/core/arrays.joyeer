@@ -209,6 +209,110 @@ public func arrayAppendOwned(array: Int, element: Int): Void {
     write(address: array + 8, value: count + 1)
 }
 
+private func ensureCapacity(array: Int, needed: Int, elementSize: Int): Int {
+    var data = read(address: array)
+    let capacity = read(address: array + 16)
+    if needed <= capacity { return data }
+    var grown = 4
+    if capacity >= 4 { grown = capacity }
+    while grown < needed {
+        if grown > intMax / 2 {
+            grown = needed
+            break
+        }
+        grown = grown * 2
+    }
+    let header = reallocate(address: data - headerSize,
+        oldSize: storageBytes(capacity: capacity, elementSize: elementSize),
+        newSize: storageBytes(capacity: grown, elementSize: elementSize))
+    data = header + headerSize
+    write(address: array, value: data)
+    write(address: array + 16, value: grown)
+    return data
+}
+
+// Moves every element from `source` onto the end of `destination` in order and leaves `source`
+// empty (`count = 0`) so its destructor frees only its buffer (zero copies, zero double-destroy).
+@c_export(symbol: "joyeer_array_drain_append_abi")
+public func arrayDrainAppend(destination: Int, source: Int): Void {
+    if destination == 0 || source == 0 || destination == source {
+        panic(message: literalAddress(text: "invalid array append"))
+    }
+    let destData0 = read(address: destination)
+    let destCount = read(address: destination + 8)
+    let destCap = read(address: destination + 16)
+    let srcData = read(address: source)
+    let srcCount = read(address: source + 8)
+    let srcCap = read(address: source + 16)
+    if destData0 == 0 || destCount < 0 || destCap < destCount ||
+        srcData == 0 || srcCount < 0 || srcCap < srcCount || destData0 == srcData {
+        panic(message: literalAddress(text: "invalid array append"))
+    }
+    let destHeader = destData0 - headerSize
+    let srcHeader = srcData - headerSize
+    let elementSize = read(address: destHeader)
+    if elementSize < 0 || read(address: srcHeader) != elementSize ||
+        read(address: srcHeader + 8) != read(address: destHeader + 8) ||
+        read(address: srcHeader + 16) != read(address: destHeader + 16) {
+        panic(message: literalAddress(text: "invalid array append"))
+    }
+    if srcCount == 0 { return }
+    if destCount > intMax - srcCount {
+        panic(message: literalAddress(text: "invalid array append"))
+    }
+    let total = destCount + srcCount
+    let destData = ensureCapacity(array: destination, needed: total, elementSize: elementSize)
+    if elementSize != 0 {
+        let destOffset = collectionByteCount(count: destCount, stride: elementSize)
+        let bytes = collectionByteCount(count: srcCount, stride: elementSize)
+        copyBytes(destination: destData + destOffset, source: srcData, count: bytes)
+    }
+    write(address: destination + 8, value: total)
+    write(address: source + 8, value: 0)
+}
+
+// Clones every element from a borrowed array buffer onto the end of `destination` in order.
+@c_export(symbol: "joyeer_array_copy_append_abi")
+public func arrayCopyAppend(destination: Int, sourceData: Int, sourceCount: Int): Void {
+    if destination == 0 || sourceCount < 0 {
+        panic(message: literalAddress(text: "invalid array append"))
+    }
+    let destData0 = read(address: destination)
+    let destCount = read(address: destination + 8)
+    let destCap = read(address: destination + 16)
+    if destData0 == 0 || destCount < 0 || destCap < destCount {
+        panic(message: literalAddress(text: "invalid array append"))
+    }
+    let header = destData0 - headerSize
+    let elementSize = read(address: header)
+    let cloneElement = read(address: header + 8)
+    if elementSize < 0 { panic(message: literalAddress(text: "invalid array append")) }
+    if sourceCount == 0 { return }
+    if sourceData == 0 || destCount > intMax - sourceCount {
+        panic(message: literalAddress(text: "invalid array append"))
+    }
+    let destCapBytes = collectionByteCount(count: destCap, stride: elementSize)
+    let srcU = sourceData &as UInt64
+    let destStartU = destData0 &as UInt64
+    let destEndU = (destData0 + destCapBytes) &as UInt64
+    if destCapBytes > 0 && srcU >= destStartU && srcU < destEndU {
+        panic(message: literalAddress(text: "invalid array append"))
+    }
+    let total = destCount + sourceCount
+    let destData = ensureCapacity(array: destination, needed: total, elementSize: elementSize)
+    if elementSize != 0 {
+        let destOffset = collectionByteCount(count: destCount, stride: elementSize)
+        let bytes = collectionByteCount(count: sourceCount, stride: elementSize)
+        if cloneElement != 0 {
+            cloneElements(data: destData + destOffset, values: sourceData, bytes: bytes,
+                size: elementSize, callback: cloneElement)
+        } else {
+            copyBytes(destination: destData + destOffset, source: sourceData, count: bytes)
+        }
+    }
+    write(address: destination + 8, value: total)
+}
+
 // Removes the last element into `element`, which receives its bytes and takes ownership of
 // it: the element is not destroyed. Returns 0 and writes nothing when the array is empty.
 @c_export(symbol: "joyeer_array_remove_last_abi")

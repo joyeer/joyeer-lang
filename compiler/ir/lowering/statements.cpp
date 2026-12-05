@@ -228,7 +228,9 @@ void Builder::lowerLoopControl(const syntax::NodePtr& statement) {
     emitBranch(isBreak ? loop.exit : loop.header, statement->span);
 }
 
-void Builder::lowerWhile(const syntax::WhileStmtSyntax::Ptr& statement) {
+void Builder::lowerWhile(
+        const syntax::WhileStmtSyntax::Ptr& statement,
+        const CollectLowerTarget* collectTarget) {
     const auto headerBlock = createBlock("while.header");
     const auto bodyBlock = createBlock("while.body");
     const auto exitBlock = createBlock("while.exit");
@@ -267,7 +269,11 @@ void Builder::lowerWhile(const syntax::WhileStmtSyntax::Ptr& statement) {
 
     switchToBlock(bodyBlock);
     pushScope();
-    lowerBlock(statement->body);
+    if (collectTarget != nullptr) {
+        lowerCollectBlockItems(statement->body, *collectTarget);
+    } else {
+        lowerBlock(statement->body);
+    }
     if (!currentBlockTerminated()) {
         cleanupAndPopScope(statement->body->span);
         emitBranch(headerBlock, statement->body->span);
@@ -330,6 +336,7 @@ bool Builder::isExpressionKind(syntax::Kind kind) const {
         case syntax::Kind::errorExpr:
         case syntax::Kind::nameExpr:
         case syntax::Kind::literalExpr:
+        case syntax::Kind::stringInterpolationExpr:
         case syntax::Kind::unitExpr:
         case syntax::Kind::parenthesizedExpr:
         case syntax::Kind::prefixExpr:
