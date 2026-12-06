@@ -329,7 +329,7 @@ register and stack arguments, and signature/target rejection.
 
 #### x86-64 scalar and buffer coverage
 
-The [native x86-64 runs at `5d75dad`](https://github.com/joyeer/joyeer-lang/commit/3588002e8fe844232f872c546df262295e68d1b2)
+The [native x86-64 runs at `5d75dad`](https://github.com/joyeer-lang/joyeer/commit/3588002e8fe844232f872c546df262295e68d1b2)
 used unfiltered `scripts/validate.py`: Windows passed 2200/2200 CTests and
 Linux passed 2175/2175, plus 7/7 `fern test` targets in each configuration.
 The report lists no skipped CTests; the Windows reruns it lists are outside
@@ -339,7 +339,7 @@ count of the complete `c-interop` label.
 
 | Cases in each configuration | Coverage |
 |---|---|
-| `JoyeerCInterop.StaticDebug`, `StaticOptimized`, `SharedDebug`, `SharedOptimized` | [Both provider types](https://github.com/joyeer/joyeer-lang/blob/5d75dadece5e904aec2b2338117d59156487d3b4/tests/c-interop/CMakeLists.txt) link C callers and callees at `-O0 -gfull` and `-O2 -g0`. The [scalar assertions](https://github.com/joyeer/joyeer-lang/blob/5d75dadece5e904aec2b2338117d59156487d3b4/tests/c-interop/scalar-caller.c) cover every integer width, `Int`/`UInt`, `_Bool`, fixed-prototype floats, signed zero, extrema, infinities, NaNs, and mixed register and stack arguments. The C prototypes exercise Windows LLP64 and `BOOL` versus `_Bool`, Linux LP64, and each target's plain `char`, `size_t`, and `ptrdiff_t`. |
+| `JoyeerCInterop.StaticDebug`, `StaticOptimized`, `SharedDebug`, `SharedOptimized` | [Both provider types](https://github.com/joyeer-lang/joyeer/blob/5d75dadece5e904aec2b2338117d59156487d3b4/tests/c-interop/CMakeLists.txt) link C callers and callees at `-O0 -gfull` and `-O2 -g0`. The [scalar assertions](https://github.com/joyeer-lang/joyeer/blob/5d75dadece5e904aec2b2338117d59156487d3b4/tests/c-interop/scalar-caller.c) cover every integer width, `Int`/`UInt`, `_Bool`, fixed-prototype floats, signed zero, extrema, infinities, NaNs, and mixed register and stack arguments. The C prototypes exercise Windows LLP64 and `BOOL` versus `_Bool`, Linux LP64, and each target's plain `char`, `size_t`, and `ptrdiff_t`. |
 | `JoyeerCInterop.BuffersDebug`, `BuffersOptimized`, `PointersDebug`, `PointersOptimized` | Borrowed and initializing buffers, writable and empty bare byte buffers, and allocation balance. |
 | `JoyeerCInterop.TargetArchitectureDebug`, `TargetArchitectureOptimized` | Assert the compiler's target architecture is x86-64 in both optimization profiles. |
 | `CInteropTest.EmitsEveryScalarWithTargetCArgumentAndResultConventions`, `RejectsUnsupportedNativeTypesAndAccessEffects`, `VerifierRejectsUnsupportedNativeSignatures` | Target-specific narrow argument/result extension and explicit rejection of unsupported signatures in the type checker and IR verifier. |

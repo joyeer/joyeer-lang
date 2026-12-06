@@ -20,8 +20,8 @@ ENV SITE_ROOT=/srv/specs
 ENV BIND_ADDRESS=0.0.0.0
 ENV PORT=8080
 ENV WORKERS=8
-ENV PARENT_BASE_URL=https://github.com/joyeer/joyeer-lang/blob/main
-ENV REPO_URL=https://github.com/joyeer/joyeer-lang
+ENV PARENT_BASE_URL=https://github.com/joyeer-lang/joyeer/blob/main
+ENV REPO_URL=https://github.com/joyeer-lang/joyeer
 
 EXPOSE 8080
 USER joyeer

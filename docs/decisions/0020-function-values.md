@@ -1,7 +1,7 @@
 # 0020: Function values
 
 - Status: accepted (2026-11-12), after `language-designer` and `ir-backend-reviewer` reviews whose findings are folded in
-  below. Implemented in [#22](https://github.com/joyeer/joyeer-lang/pull/22).
+  below. Implemented in [#22](https://github.com/joyeer-lang/joyeer/pull/22).
 - Spec: [§2.3](../../specs/02-types.md#23-composite-types) (function types, made normative). The spec
   change also amends §2.9, §3.1.1, §3.2.1, §4.1.1, §4.4, §5.4, §5.6, §5.8, §5.11, §12.2, §19.4.5,
   §19.4.7, §19.5, §21.2.1 and Appendix C (see "Spec changes").

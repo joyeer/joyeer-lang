@@ -8,7 +8,7 @@
   [§3.1.1](../../specs/03-declarations.md#311-top-level-constants), [§4.3](../../specs/04-memory.md),
   [§19](../../specs/19-c-interop.md), [§20.12.5](../../specs/20-protocols.md) and
   [§21.2.2](../../specs/21-concurrency.md).
-- Implementation: [library collection switch](https://github.com/joyeer/joyeer-lang/pull/31).
+- Implementation: [library collection switch](https://github.com/joyeer-lang/joyeer/pull/31).
   Builds on [0025](0025-library-collection-capabilities.md).
 
 ## Context

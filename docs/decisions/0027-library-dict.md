@@ -9,7 +9,7 @@
 - Spec: [§2.6](../../specs/02-types.md#26-generics) and §2.6.1 (lookup), §4.1.1 (copyability),
   [§20.5](../../specs/20-protocols.md) (key constraints), §20.12.5 (layout intrinsics and roles) and
   [§21.2.2](../../specs/21-concurrency.md) (task transfer) change with this record once it is accepted.
-- Implementation: [library collection switch](https://github.com/joyeer/joyeer-lang/pull/31).
+- Implementation: [library collection switch](https://github.com/joyeer-lang/joyeer/pull/31).
   Builds on [0025](0025-library-collection-capabilities.md)
   and [0026](0026-library-array.md) and **amends 0025's dictionary paragraph** (Decision 3); relates to
   [0031 (`Equatable`)](0031-equatable.md).

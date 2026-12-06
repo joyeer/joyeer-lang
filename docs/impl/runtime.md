@@ -295,7 +295,7 @@ key detection.
 
 ### Collection validation
 
-The [library collection switch](https://github.com/joyeer/joyeer-lang/pull/31)
+The [library collection switch](https://github.com/joyeer-lang/joyeer/pull/31)
 removed the dedicated `Array` and `Dict` type kinds and executable opcodes.
 Full [platform validation](../building.md#full-platform-validation) passed
 with LLVM 22.1.8:

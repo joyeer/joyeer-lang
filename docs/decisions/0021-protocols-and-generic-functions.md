@@ -1,7 +1,7 @@
 # 0021: Protocols and bounded generic functions
 
 - Status: accepted (2026-11-12), after a `language-designer` review whose findings are folded in below
-  ("Review"). Implemented in [#23](https://github.com/joyeer/joyeer-lang/pull/23).
+  ("Review"). Implemented in [#23](https://github.com/joyeer-lang/joyeer/pull/23).
 - Spec: [§20](../../specs/20-protocols.md) (normative for v1). The spec change also amends
   §1.4, §2.6, §2.9, §3.2.3, §4.1.1, §5.4, §12.2, §12.4, Appendix A and Appendix C (see "Spec
   changes").
