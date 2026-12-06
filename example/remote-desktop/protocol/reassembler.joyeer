@@ -1,0 +1,336 @@
+// Video frame fragmentation (1,200-byte MTU) and out-of-order reassembly
+// with automatic REQUEST_IDR recovery and keyframe gating.
+
+public struct AssembledFrame {
+    public let frameId: UInt32
+    public let keyframe: Bool
+    public let captureTimestampNs: UInt64
+    public let bytes: [UInt8]
+}
+
+extension AssembledFrame: Equatable {}
+
+public enum ReassemblyOutcome {
+    Pending,
+    IgnoredStale,
+    Frame(AssembledFrame),
+    NeedIdr(RequestIdrPayload),
+}
+
+extension ReassemblyOutcome: Equatable {}
+
+// Splits an encoded video frame into <= 1,200-byte JRDP VideoSlice UDP packets.
+public func fragmentVideoFrame(sessionId: UInt32, frameId: UInt32, keyframe: Bool,
+    captureTimestampNs: UInt64, encodedBytes: [UInt8]): Result<[[UInt8]], ProtocolError> {
+    if encodedBytes.count == 0 { return .Err(.EmptyFrame) }
+    let sliceCount = (encodedBytes.count + maxVideoSlicePayloadBytes - 1) / maxVideoSlicePayloadBytes
+    if sliceCount > maxSlicesPerFrame { return .Err(.FrameTooLarge) }
+
+    var packets: [[UInt8]] = []
+    var index = 0
+    while index < sliceCount {
+        let start = index * maxVideoSlicePayloadBytes
+        var count = encodedBytes.count - start
+        if count > maxVideoSlicePayloadBytes { count = maxVideoSlicePayloadBytes }
+        let slice = VideoSlicePayload(
+            frameId: frameId,
+            sliceIndex: index as UInt16,
+            sliceCount: sliceCount as UInt16,
+            keyframe: keyframe,
+            captureTimestampNs: captureTimestampNs,
+            bytes: sliceBytes(bytes: encodedBytes, start: start, count: count))
+        let encoded = encodePacket(packet: Packet(sessionId: sessionId, body: .VideoSlice(slice)))?
+        &packets.append(element: encoded)
+        index = index + 1
+    }
+    return .Ok(packets)
+}
+
+private struct FrameSlot {
+    var active: Bool
+    var frameId: UInt32
+    var keyframe: Bool
+    var captureTimestampNs: UInt64
+    var firstReceivedNs: Int
+    var sliceCount: Int
+    var receivedCount: Int
+    var receivedFlags: [Bool]
+    var slices: [[UInt8]]
+}
+
+private func emptyFrameSlot(): FrameSlot {
+    return FrameSlot(
+        active: false,
+        frameId: 0,
+        keyframe: false,
+        captureTimestampNs: 0,
+        firstReceivedNs: 0,
+        sliceCount: 0,
+        receivedCount: 0,
+        receivedFlags: [],
+        slices: [])
+}
+
+private func newFrameSlot(slice: VideoSlicePayload, nowNs: Int): FrameSlot {
+    let count = slice.sliceCount as Int
+    var flags: [Bool] = []
+    var slices: [[UInt8]] = []
+    var index = 0
+    while index < count {
+        &flags.append(element: false)
+        &slices.append(element: [])
+        index = index + 1
+    }
+    let pos = slice.sliceIndex as Int
+    &flags[pos] = true
+    &slices[pos] = slice.bytes
+    return FrameSlot(
+        active: true,
+        frameId: slice.frameId,
+        keyframe: slice.keyframe,
+        captureTimestampNs: slice.captureTimestampNs,
+        firstReceivedNs: nowNs,
+        sliceCount: count,
+        receivedCount: 1,
+        receivedFlags: flags,
+        slices: slices)
+}
+
+public struct VideoReassembler {
+    private var slots: [FrameSlot]
+    private var lastDeliveredFrameId: UInt32
+    private var awaitingKeyframe: Bool
+    private var maxFrameAgeNs: Int
+    private var idrCooldownNs: Int
+    private var lastIdrSentNs: Int
+    private var hasSentIdr: Bool
+    public var completedFrames: Int
+    public var droppedFrames: Int
+    public var duplicateSlices: Int
+    public var idrRequests: Int
+
+    public borrowing func isAwaitingKeyframe(): Bool {
+        return self.awaitingKeyframe
+    }
+
+    public borrowing func lastFrameId(): UInt32 {
+        return self.lastDeliveredFrameId
+    }
+
+    public mutating func reset() {
+        var index = 0
+        while index < self.slots.count {
+            &self.slots[index] = emptyFrameSlot()
+            index = index + 1
+        }
+        &self.lastDeliveredFrameId = 0
+        &self.awaitingKeyframe = true
+        &self.hasSentIdr = false
+        &self.lastIdrSentNs = 0
+    }
+
+    private mutating func clearNonKeyframeSlots() {
+        var index = 0
+        while index < self.slots.count {
+            if self.slots[index].active && !self.slots[index].keyframe {
+                &self.slots[index] = emptyFrameSlot()
+                &self.droppedFrames = self.droppedFrames + 1
+            }
+            index = index + 1
+        }
+    }
+
+    private mutating func maybeRequestIdr(failedFrameId: UInt32, reason: UInt8,
+        nowNs: Int): Optional<RequestIdrPayload> {
+        &self.awaitingKeyframe = true
+        &self.clearNonKeyframeSlots()
+        if self.hasSentIdr && nowNs - self.lastIdrSentNs < self.idrCooldownNs {
+            return .None
+        }
+        &self.hasSentIdr = true
+        &self.lastIdrSentNs = nowNs
+        &self.idrRequests = self.idrRequests + 1
+        return .Some(RequestIdrPayload(
+            lastCompleteFrameId: self.lastDeliveredFrameId,
+            failedFrameId: failedFrameId,
+            reason: reason))
+    }
+
+    private mutating func dropOlderSlots(beforeFrameId: UInt32): UInt32 {
+        var lostFrame: UInt32 = 0
+        var index = 0
+        while index < self.slots.count {
+            if self.slots[index].active && self.slots[index].frameId < beforeFrameId {
+                if self.slots[index].frameId > lostFrame {
+                    lostFrame = self.slots[index].frameId
+                }
+                &self.slots[index] = emptyFrameSlot()
+                &self.droppedFrames = self.droppedFrames + 1
+            }
+            index = index + 1
+        }
+        return lostFrame
+    }
+
+    private borrowing func findSlot(frameId: UInt32): Int {
+        var index = 0
+        while index < self.slots.count {
+            if self.slots[index].active && self.slots[index].frameId == frameId {
+                return index
+            }
+            index = index + 1
+        }
+        return -1
+    }
+
+    private borrowing func findFreeOrOldestSlot(): Int {
+        var oldestIndex = 0
+        var oldestFrame: UInt32 = 0xFFFFFFFF
+        var index = 0
+        while index < self.slots.count {
+            if !self.slots[index].active { return index }
+            if self.slots[index].frameId < oldestFrame {
+                oldestFrame = self.slots[index].frameId
+                oldestIndex = index
+            }
+            index = index + 1
+        }
+        return oldestIndex
+    }
+
+    private mutating func assembleSlot(slotIndex: Int): AssembledFrame {
+        let frameId = self.slots[slotIndex].frameId
+        let keyframe = self.slots[slotIndex].keyframe
+        let captureTs = self.slots[slotIndex].captureTimestampNs
+        let count = self.slots[slotIndex].sliceCount
+        var payload: [UInt8] = []
+        var index = 0
+        while index < count {
+            appendBytes(out: &payload, bytes: self.slots[slotIndex].slices[index])
+            index = index + 1
+        }
+        &self.slots[slotIndex] = emptyFrameSlot()
+        return AssembledFrame(
+            frameId: frameId,
+            keyframe: keyframe,
+            captureTimestampNs: captureTs,
+            bytes: payload)
+    }
+
+    // Checks whether any buffered incomplete frame has aged past maxFrameAgeNs.
+    public mutating func expireStale(nowNs: Int): Optional<RequestIdrPayload> {
+        var expiredFrame: UInt32 = 0
+        var index = 0
+        while index < self.slots.count {
+            if self.slots[index].active && nowNs - self.slots[index].firstReceivedNs >= self.maxFrameAgeNs {
+                if self.slots[index].frameId > expiredFrame {
+                    expiredFrame = self.slots[index].frameId
+                }
+                &self.slots[index] = emptyFrameSlot()
+                &self.droppedFrames = self.droppedFrames + 1
+            }
+            index = index + 1
+        }
+        if expiredFrame == 0 { return .None }
+        return &self.maybeRequestIdr(failedFrameId: expiredFrame, reason: idrReasonFrameExpired, nowNs: nowNs)
+    }
+
+    // Feeds one decoded VideoSlice into the reassembler.
+    public mutating func pushSlice(slice: VideoSlicePayload, nowNs: Int): ReassemblyOutcome {
+        if slice.frameId == 0 || slice.frameId <= self.lastDeliveredFrameId {
+            return .IgnoredStale
+        }
+        // While recovering from packet loss, ignore non-keyframes until a keyframe arrives.
+        if self.awaitingKeyframe && !slice.keyframe {
+            match &self.maybeRequestIdr(failedFrameId: slice.frameId, reason: idrReasonPacketLoss, nowNs: nowNs) {
+                .Some(req) => { return .NeedIdr(req) },
+                .None => { return .IgnoredStale },
+            }
+        }
+
+        var slotIndex = self.findSlot(frameId: slice.frameId)
+        var evictedFrame: UInt32 = 0
+        if slotIndex < 0 {
+            slotIndex = self.findFreeOrOldestSlot()
+            if self.slots[slotIndex].active {
+                if self.slots[slotIndex].frameId > slice.frameId {
+                    return .IgnoredStale
+                }
+                evictedFrame = self.slots[slotIndex].frameId
+                &self.droppedFrames = self.droppedFrames + 1
+            }
+            &self.slots[slotIndex] = newFrameSlot(slice: slice, nowNs: nowNs)
+        } else {
+            let count = slice.sliceCount as Int
+            let pos = slice.sliceIndex as Int
+            if count != self.slots[slotIndex].sliceCount || slice.keyframe != self.slots[slotIndex].keyframe {
+                return .IgnoredStale
+            }
+            if self.slots[slotIndex].receivedFlags[pos] {
+                &self.duplicateSlices = self.duplicateSlices + 1
+                return .Pending
+            }
+            &self.slots[slotIndex].receivedFlags[pos] = true
+            &self.slots[slotIndex].slices[pos] = slice.bytes
+            &self.slots[slotIndex].receivedCount = self.slots[slotIndex].receivedCount + 1
+        }
+
+        if self.slots[slotIndex].receivedCount == self.slots[slotIndex].sliceCount {
+            let frame = &self.assembleSlot(slotIndex: slotIndex)
+            let lostBefore = &self.dropOlderSlots(beforeFrameId: frame.frameId)
+            let gap = self.lastDeliveredFrameId > 0 && frame.frameId > self.lastDeliveredFrameId + 1
+            if !frame.keyframe && (gap || lostBefore > 0 || evictedFrame > 0) {
+                // A P-frame arrived after an earlier frame was lost; discard it and request an IDR.
+                let failed = if lostBefore > 0 {
+                    lostBefore
+                } else if evictedFrame > 0 {
+                    evictedFrame
+                } else {
+                    self.lastDeliveredFrameId + 1
+                }
+                &self.droppedFrames = self.droppedFrames + 1
+                match &self.maybeRequestIdr(failedFrameId: failed, reason: idrReasonPacketLoss, nowNs: nowNs) {
+                    .Some(req) => { return .NeedIdr(req) },
+                    .None => { return .IgnoredStale },
+                }
+            }
+            &self.lastDeliveredFrameId = frame.frameId
+            if frame.keyframe {
+                &self.awaitingKeyframe = false
+                &self.hasSentIdr = false
+            }
+            &self.completedFrames = self.completedFrames + 1
+            return .Frame(frame)
+        }
+
+        if evictedFrame > 0 && !slice.keyframe {
+            match &self.maybeRequestIdr(failedFrameId: evictedFrame, reason: idrReasonPacketLoss, nowNs: nowNs) {
+                .Some(req) => { return .NeedIdr(req) },
+                .None => { return .Pending },
+            }
+        }
+        return .Pending
+    }
+}
+
+public func createVideoReassembler(maxFrameAgeNs: Int = 50000000,
+    idrCooldownNs: Int = 100000000): VideoReassembler {
+    var slots: [FrameSlot] = []
+    var index = 0
+    while index < 4 {
+        &slots.append(element: emptyFrameSlot())
+        index = index + 1
+    }
+    return VideoReassembler(
+        slots: slots,
+        lastDeliveredFrameId: 0,
+        awaitingKeyframe: true,
+        maxFrameAgeNs: maxFrameAgeNs,
+        idrCooldownNs: idrCooldownNs,
+        lastIdrSentNs: 0,
+        hasSentIdr: false,
+        completedFrames: 0,
+        droppedFrames: 0,
+        duplicateSlices: 0,
+        idrRequests: 0)
+}

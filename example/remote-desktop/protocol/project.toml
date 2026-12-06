@@ -1,0 +1,7 @@
+schema-version = 1
+
+[module]
+name = "remote_desktop.transport"
+kind = "source"
+sources = ["wire.joyeer", "reassembler.joyeer", "control.joyeer", "session.joyeer"]
+dependencies = ["System", "Foundation"]

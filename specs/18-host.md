@@ -1,8 +1,8 @@
 ## §18 Portable host operations
 
 This chapter defines filesystem, process, standard-stream, host-query,
-clock, and owned-resource contracts, and the provisional TCP
-networking contract (§18.6). See [the implemented surface](../docs/impl/supported-features.md) for
+clock, and owned-resource contracts, and the provisional TCP (§18.6) and UDP
+(§18.10) networking contracts. See [the implemented surface](../docs/impl/supported-features.md) for
 implementation status. These operations are functions of the `System` standard
 module (`import System`, §12.5); they are not compiler-known and do not introduce
 source-language FFI or user-defined generic functions.
@@ -437,6 +437,7 @@ enum NetworkError {
     PermissionDenied(Int),
     ConnectionRefused(Int),
     ConnectionReset(Int),
+    MessageTooLong(Int),
     TimedOut(Int),
     Other(Int),
 }
@@ -675,6 +676,7 @@ the platform's invalid-argument code. Classification:
 | `PermissionDenied` | `EACCES`, `EPERM` | `WSAEACCES` |
 | `ConnectionRefused` | `ECONNREFUSED` | `WSAECONNREFUSED` |
 | `ConnectionReset` | `ECONNRESET`, `EPIPE`, `ECONNABORTED` | `WSAECONNRESET`, `WSAECONNABORTED`, `WSAESHUTDOWN`; `ERROR_NETNAME_DELETED`, `ERROR_CONNECTION_ABORTED` for read-probe completions |
+| `MessageTooLong` | `EMSGSIZE` | `WSAEMSGSIZE` |
 | `TimedOut` | `ETIMEDOUT` | `WSAETIMEDOUT` |
 | `Other` | everything else, including a failed Winsock startup | everything else |
 
@@ -702,8 +704,8 @@ These calls are synchronous on the calling thread. A slow client can still
 stall unbounded `tcpSend`. There is no exposed socket mode, general cancellation,
 or dynamic readiness set. There is no one-directional
 `shutdown`, no peer or local address query beyond `tcpLocalPort`, no socket
-options, no host-name resolution, no IPv6, no UDP, no Unix-domain sockets, and
-no TLS. Binding `"0.0.0.0"` exposes the program to the network; these
+options, no host-name resolution, no IPv6, no Unix-domain sockets, and
+no TLS. For IPv4 UDP datagrams, see §18.10. Binding `"0.0.0.0"` exposes the program to the network; these
 operations are not a sandbox and add no authentication or rate limiting.
 
 ### 18.7 Process environment and current directory
@@ -817,3 +819,123 @@ unspecified order. `.Ok(nil)` means end, stays at end, and is distinct from
 invalid encoding or other errors. Errors are sticky until close. An empty
 iterator may own no native token. Neither iteration nor any file open is
 a confinement check. This interface does not provide seeking or asynchronous I/O.
+
+### 18.10 UDP networking
+
+> **Status: provisional.** See [decision 0050](../docs/decisions/0050-udp-networking.md).
+
+```joyeer
+public struct UdpSocket { /* representation unspecified */ }
+
+public struct UdpDatagram {
+    public let bytes: [UInt8]
+    public let address: String
+    public let port: Int
+}
+extension UdpDatagram: Equatable {}
+
+public func udpBind(address: String, port: Int): Result<UdpSocket, NetworkError>
+public func udpLocalPort(socket: UdpSocket): Result<Int, NetworkError>
+public func udpSendTo(socket: UdpSocket, bytes: [UInt8], address: String, port: Int): Result<Void, NetworkError>
+public func udpReceiveFrom(socket: UdpSocket, maximumBytes: Int, timeoutMillis: Int): Result<UdpDatagram, NetworkError>
+public func udpPoll(sockets: [UdpSocket], timeoutMillis: Int): Result<[Int], NetworkError>
+public func udpSetReceiveBufferSize(socket: inout UdpSocket, sizeBytes: Int): Result<Void, NetworkError>
+public func udpSetSendBufferSize(socket: inout UdpSocket, sizeBytes: Int): Result<Void, NetworkError>
+public func udpClose(socket: consuming UdpSocket): Result<Void, NetworkError>
+```
+
+These are public functions of `System`. Arguments are borrowed unless the
+signature says otherwise, and evaluated once in declaration order. `UdpSocket`
+owns a native datagram socket and declares a `deinit` (§3.7), so it is
+noncopyable (§4.1.1) with no public storage or constructor. `UdpDatagram` is
+copyable, conforms to `Equatable`, and carries an independently owned payload
+byte array (`bytes`), the sender's canonical dotted-quad IPv4 address string
+(four decimal fields `0` to `255` with no leading zeros except `"0"`, always
+accepted by `udpSendTo`), and the sender's port (`0` to `65535`).
+
+#### Addresses, ports, and limits
+
+- `address` follows §18.6's dotted-quad IPv4 literal rules. Anything else,
+  including host names and IPv6 text, returns `.Err(.InvalidInput(code))`
+  before any system call.
+- `port` is `0` to `65535` for `udpBind` (`0` requests an unused ephemeral
+  port, queryable with `udpLocalPort`) and `1` to `65535` for `udpSendTo`.
+- `bytes.count` for `udpSendTo` is `0` to `65507` (the maximum IPv4 UDP
+  payload). Empty (zero-byte) datagrams are valid and transmitted as a
+  zero-length packet. Larger inputs return `.InvalidInput` before any system
+  call.
+- `maximumBytes` for `udpReceiveFrom` is `1` to `65507`. Values outside this
+  range return `.InvalidInput` before any system call.
+- `timeoutMillis` for `udpReceiveFrom` and `udpPoll` follows §18.6 (`-1`, `0`,
+  or `1` to `2147483647`). Values outside this range return `.InvalidInput`
+  before any system call.
+- `sizeBytes` for `udpSetReceiveBufferSize` and `udpSetSendBufferSize` is `1`
+  to `67108864` (64 MiB). Values outside this range return `.InvalidInput`
+  before any system call.
+
+#### Binding, sending, and receiving
+
+- `udpBind` creates a non-inheritable IPv4 datagram socket and binds it to
+  `address` and `port` without setting `SO_REUSEADDR`. A port already bound
+  returns `.AddressInUse`. On Windows, `udpBind` disables `SIO_UDP_CONNRESET`
+  so an ICMP port-unreachable response from one peer does not cause subsequent
+  `udpReceiveFrom` or `udpPoll` calls on the unconnected socket to fail with
+  `.ConnectionReset`. Failure after socket creation closes the socket before
+  returning.
+- `udpLocalPort` returns the local port the socket is bound to.
+- `udpSendTo` sends `bytes` atomically as a single datagram to `address` and
+  `port` without splitting across packets; an interrupted native send is
+  retried internally, and an unexpected partial byte count from the OS returns
+  `.Err(.Other(code))`. Success means the local OS accepted the datagram for
+  transmission; UDP does not guarantee delivery, ordering, or deduplication.
+  The call is synchronous on the calling thread with no timeout. An OS
+  rejection because the datagram exceeds a path or kernel limit (such as
+  macOS's `net.inet.udp.maxdgram`) returns `.Err(.MessageTooLong(code))`.
+- `udpReceiveFrom` waits up to `timeoutMillis` for one datagram and returns
+  it with the sender's address and port. With `timeoutMillis == -1`,
+  interrupted waits are retried internally. With `timeoutMillis >= 0`, expiry
+  returns `.Err(.TimedOut(code))` as in §18.6, leaving the socket valid. On
+  Linux and macOS, bounded waits use nonblocking receives over one monotonic
+  timeout budget (not restarting on `EINTR` or spurious readiness) so a
+  datagram dropped after readiness (for example, a bad checksum) does not stall
+  past the limit; a ready datagram wins if already available when checked, and
+  a clock query failure returns `.Err(.Other(code))`. On Windows, bounded waits
+  poll for readiness once before `recvfrom` as in §18.6.
+- A zero-byte datagram succeeds with an empty `bytes` array (`[]`) and the
+  sender's address and port; it is not EOF.
+- If an arriving datagram contains more than `maximumBytes` bytes, the OS
+  dequeues and discards the excess data and `udpReceiveFrom` returns
+  `.Err(.MessageTooLong(code))` where `code` is the platform's message-too-long
+  code (`WSAEMSGSIZE` 10040 on Windows, `EMSGSIZE` 90 on Linux, `EMSGSIZE` 40
+  on macOS). The socket remains open and usable for later datagrams.
+
+#### Polling, buffer sizing, and closing
+
+- `udpPoll` borrows 1 to 64 sockets and waits up to `timeoutMillis` for
+  readability (a queued datagram or a socket error), returning zero-based ready
+  indices in ascending input order, or an empty array on timeout. An invalid
+  count or timeout returns `.InvalidInput` before any system call. An invalid
+  local descriptor or an interrupted poll returns an error. Polling does not
+  dequeue datagrams or clear socket errors, and readiness is advisory, as in
+  `tcpPoll`.
+- `udpSetReceiveBufferSize` and `udpSetSendBufferSize` take `inout UdpSocket`
+  and request OS socket receive and send buffer capacities via `SO_RCVBUF` and
+  `SO_SNDBUF`. Host kernels may clamp or scale the effective capacity according
+  to system limits without reporting an error, or reject a valid in-range
+  request that exceeds host limits with an OS error (such as `ENOBUFS` on
+  macOS).
+- `udpClose` consumes the socket, closes the native handle once, and reports
+  any close error. On error the handle is still consumed and never retried.
+  Destroying a `UdpSocket` without calling `udpClose` closes the handle in
+  `deinit` and ignores close errors.
+
+#### Errors and not provided
+
+`NetworkError` classification and platform link/syscall behavior match §18.6.
+Connected UDP sockets, IPv6, multicast, broadcast options, `SO_REUSEADDR`,
+buffer-size getters, bounded send timeouts, mixed TCP/UDP polling,
+scatter/gather I/O, and IOCP/`epoll`/`kqueue` datagram queues are not provided
+in this provisional interface. Binding `"0.0.0.0"` exposes the program to the
+network; these operations are not a sandbox and add no authentication or rate
+limiting.
+

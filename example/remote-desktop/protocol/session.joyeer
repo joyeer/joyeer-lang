@@ -1,0 +1,231 @@
+import System
+
+// Session lifecycle (Hello/HelloAck/Ping/Pong/Goodbye), EWMA RTT/jitter
+// estimation, and a noncopyable UdpEndpoint wrapper over System.UdpSocket.
+
+public enum SessionPhase {
+    Idle,
+    Connecting,
+    Connected,
+    Closed,
+}
+
+extension SessionPhase: Equatable {}
+
+public struct RttTracker {
+    public var hasSample: Bool
+    public var lastRttNs: Int
+    public var smoothedRttNs: Int
+    public var minRttNs: Int
+    public var jitterNs: Int
+    public var sampleCount: Int
+
+    public mutating func record(rttNs: Int) {
+        if rttNs < 0 { return }
+        &self.lastRttNs = rttNs
+        &self.sampleCount = self.sampleCount + 1
+        if !self.hasSample {
+            &self.hasSample = true
+            &self.smoothedRttNs = rttNs
+            &self.minRttNs = rttNs
+            &self.jitterNs = 0
+            return
+        }
+        if rttNs < self.minRttNs {
+            &self.minRttNs = rttNs
+        }
+        let diff = if rttNs >= self.smoothedRttNs {
+            rttNs - self.smoothedRttNs
+        } else {
+            self.smoothedRttNs - rttNs
+        }
+        let jitterQ = (self.jitterNs / 4) * 3 + (diff / 4)
+        let jitterR = ((self.jitterNs % 4) * 3 + (diff % 4)) / 4
+        &self.jitterNs = jitterQ + jitterR
+        let srttQ = (self.smoothedRttNs / 8) * 7 + (rttNs / 8)
+        let srttR = ((self.smoothedRttNs % 8) * 7 + (rttNs % 8)) / 8
+        &self.smoothedRttNs = srttQ + srttR
+    }
+}
+
+public func createRttTracker(): RttTracker {
+    return RttTracker(
+        hasSample: false,
+        lastRttNs: 0,
+        smoothedRttNs: 0,
+        minRttNs: 0,
+        jitterNs: 0,
+        sampleCount: 0)
+}
+
+public struct SessionState {
+    public var phase: SessionPhase
+    public var sessionId: UInt32
+    public var negotiatedWidth: UInt32
+    public var negotiatedHeight: UInt32
+    public var negotiatedDpiScaleMilli: UInt32
+    public var negotiatedCodecMask: UInt32
+    public var rtt: RttTracker
+    private var nextPingSeq: UInt32
+    private var lastPingSentNs: Int
+    private var hasSentPing: Bool
+    private var lastHeardNs: Int
+    private var pingIntervalNs: Int
+    private var idleTimeoutNs: Int
+
+    public mutating func markHeard(nowNs: Int) {
+        &self.lastHeardNs = nowNs
+    }
+
+    public borrowing func isTimedOut(nowNs: Int): Bool {
+        if self.phase != .Connected && self.phase != .Connecting { return false }
+        return nowNs - self.lastHeardNs >= self.idleTimeoutNs
+    }
+
+    // Client initiates handshake.
+    public mutating func startClientHandshake(request: HelloPayload, nowNs: Int): Result<[UInt8], ProtocolError> {
+        &self.phase = .Connecting
+        &self.sessionId = 0
+        &self.lastHeardNs = nowNs
+        return encodePacket(packet: Packet(sessionId: 0, body: .Hello(request)))
+    }
+
+    // Host accepts client Hello and assigns a sessionId.
+    public mutating func acceptHostHandshake(assignedSessionId: UInt32, response: HelloPayload,
+        nowNs: Int): Result<[UInt8], ProtocolError> {
+        &self.phase = .Connected
+        &self.sessionId = assignedSessionId
+        &self.negotiatedWidth = response.width
+        &self.negotiatedHeight = response.height
+        &self.negotiatedDpiScaleMilli = response.dpiScaleMilli
+        &self.negotiatedCodecMask = response.codecMask
+        &self.lastHeardNs = nowNs
+        return encodePacket(packet: Packet(sessionId: assignedSessionId, body: .HelloAck(response)))
+    }
+
+    // Client processes HelloAck.
+    public mutating func completeClientHandshake(sessionId: UInt32, response: HelloPayload, nowNs: Int): Bool {
+        if self.phase != .Connecting || sessionId == 0 { return false }
+        &self.phase = .Connected
+        &self.sessionId = sessionId
+        &self.negotiatedWidth = response.width
+        &self.negotiatedHeight = response.height
+        &self.negotiatedDpiScaleMilli = response.dpiScaleMilli
+        &self.negotiatedCodecMask = response.codecMask
+        &self.lastHeardNs = nowNs
+        return true
+    }
+
+    // Emits a Ping packet when the heartbeat interval elapses.
+    public mutating func maybeBuildPing(nowNs: Int): Optional<[UInt8]> {
+        if self.phase != .Connected { return .None }
+        if self.hasSentPing && nowNs - self.lastPingSentNs < self.pingIntervalNs {
+            return .None
+        }
+        let seq = self.nextPingSeq
+        &self.nextPingSeq = self.nextPingSeq + 1
+        &self.hasSentPing = true
+        &self.lastPingSentNs = nowNs
+        let ping = PingPayload(sequence: seq, timestampNs: nowNs &as UInt64)
+        match encodePacket(packet: Packet(sessionId: self.sessionId, body: .Ping(ping))) {
+            .Ok(encoded) => { return .Some(encoded) },
+            .Err(_) => { return .None },
+        }
+    }
+
+    // Echoes a peer Ping as Pong.
+    public mutating func buildPong(ping: PingPayload, nowNs: Int): Result<[UInt8], ProtocolError> {
+        &self.lastHeardNs = nowNs
+        return encodePacket(packet: Packet(sessionId: self.sessionId, body: .Pong(ping)))
+    }
+
+    // Records RTT from an echoed Pong, guarding against untrusted or out-of-range timestamps.
+    public mutating func onPong(pong: PingPayload, nowNs: Int) {
+        &self.lastHeardNs = nowNs
+        if nowNs < 0 { return }
+        let nowUnsigned = nowNs as UInt64
+        if nowUnsigned < pong.timestampNs { return }
+        let delta = nowUnsigned - pong.timestampNs
+        // Ignore implausible RTT samples (> 60s) from untrusted wire timestamps.
+        if delta > 60000000000 { return }
+        &self.rtt.record(rttNs: delta as Int)
+    }
+
+    // Builds a Goodbye packet and transitions to Closed.
+    public mutating func closeWithGoodbye(reason: UInt8): Result<[UInt8], ProtocolError> {
+        let id = self.sessionId
+        &self.phase = .Closed
+        return encodePacket(packet: Packet(sessionId: id, body: .Goodbye(reason)))
+    }
+
+    public mutating func onGoodbye() {
+        &self.phase = .Closed
+    }
+}
+
+public func createSessionState(pingIntervalNs: Int = 500000000,
+    idleTimeoutNs: Int = 5000000000): SessionState {
+    return SessionState(
+        phase: .Idle,
+        sessionId: 0,
+        negotiatedWidth: 0,
+        negotiatedHeight: 0,
+        negotiatedDpiScaleMilli: 1000,
+        negotiatedCodecMask: 0,
+        rtt: createRttTracker(),
+        nextPingSeq: 1,
+        lastPingSentNs: 0,
+        hasSentPing: false,
+        lastHeardNs: 0,
+        pingIntervalNs: pingIntervalNs,
+        idleTimeoutNs: idleTimeoutNs)
+}
+
+// Noncopyable UDP endpoint owning a System.UdpSocket with best-effort large
+// socket buffers for high-bitrate video streaming.
+public struct UdpEndpoint {
+    private var socket: UdpSocket
+
+    public borrowing func localPort(): Result<Int, NetworkError> {
+        return udpLocalPort(socket: self.socket)
+    }
+
+    public borrowing func sendRaw(bytes: [UInt8], address: String, port: Int): Result<Void, NetworkError> {
+        return udpSendTo(socket: self.socket, bytes: bytes, address: address, port: port)
+    }
+
+    public borrowing func receiveRaw(timeoutMillis: Int): Result<UdpDatagram, NetworkError> {
+        return udpReceiveFrom(socket: self.socket, maximumBytes: maxPacketBytes, timeoutMillis: timeoutMillis)
+    }
+
+    public consuming func close(): Result<Void, NetworkError> {
+        return udpClose(socket: consume self.socket)
+    }
+}
+
+public func openUdpEndpoint(address: String, port: Int,
+    bufferBytes: Int = 4194304): Result<UdpEndpoint, NetworkError> {
+    var socket = udpBind(address: address, port: port)?
+    if bufferBytes > 0 {
+        // Best-effort sizing: host kernels (notably macOS) may reject sizes above maxsockbuf.
+        match udpSetReceiveBufferSize(socket: &socket, sizeBytes: bufferBytes) {
+            .Ok(_) => { },
+            .Err(_) => {
+                match udpSetReceiveBufferSize(socket: &socket, sizeBytes: 1048576) {
+                    .Ok(_) => { },
+                    .Err(_) => { },
+                }
+            },
+        }
+        match udpSetSendBufferSize(socket: &socket, sizeBytes: bufferBytes) {
+            .Ok(_) => { },
+            .Err(_) => {
+                match udpSetSendBufferSize(socket: &socket, sizeBytes: 1048576) {
+                    .Ok(_) => { },
+                    .Err(_) => { },
+                }
+            },
+        }
+    }
+    return .Ok(UdpEndpoint(socket: consume socket))
+}

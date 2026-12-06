@@ -1,0 +1,587 @@
+import System
+import Foundation
+
+// Joyeer Remote Desktop Protocol (JRDP) v1 binary wire format.
+// All multi-byte integers are encoded in big-endian (network) byte order.
+// Packets stay within 1,200 bytes to avoid IPv4 UDP fragmentation.
+
+public let protocolMagic: UInt32 = 0x4A524450  // "JRDP"
+public let protocolVersion: UInt8 = 1
+public let maxPacketBytes: Int = 1200
+public let commonHeaderBytes: Int = 16
+public let videoSliceSubheaderBytes: Int = 16
+public let maxVideoSlicePayloadBytes: Int = 1168  // 1200 - 16 - 16
+public let maxSlicesPerFrame: Int = 512           // ~598 KiB max encoded frame
+public let controlDataSubheaderBytes: Int = 12
+public let maxControlChunkBytes: Int = 1172       // 1200 - 16 - 12
+public let maxControlMessageBytes: Int = 65536
+
+// Packet kinds.
+public let packetKindHello: UInt8 = 1
+public let packetKindHelloAck: UInt8 = 2
+public let packetKindPing: UInt8 = 3
+public let packetKindPong: UInt8 = 4
+public let packetKindVideoSlice: UInt8 = 5
+public let packetKindRequestIdr: UInt8 = 6
+public let packetKindControlData: UInt8 = 7
+public let packetKindControlAck: UInt8 = 8
+public let packetKindGoodbye: UInt8 = 9
+
+// Packet flags.
+public let flagVideoKeyframe: UInt8 = 1
+public let flagControlMessageEnd: UInt8 = 1
+
+// Codec capability bitmask in Hello / HelloAck.
+public let codecH264: UInt32 = 1
+public let codecHevc: UInt32 = 2
+public let codecHevc444: UInt32 = 4
+
+// Control message kind tags.
+public let controlKindMouseMove: UInt8 = 1
+public let controlKindMouseButton: UInt8 = 2
+public let controlKindMouseWheel: UInt8 = 3
+public let controlKindKeyEvent: UInt8 = 4
+public let controlKindDisplayResize: UInt8 = 5
+public let controlKindCursorShape: UInt8 = 6
+public let controlKindClipboardUtf8: UInt8 = 7
+
+// RequestIdr reasons.
+public let idrReasonPacketLoss: UInt8 = 1
+public let idrReasonFrameExpired: UInt8 = 2
+public let idrReasonManual: UInt8 = 3
+
+// Goodbye reasons.
+public let goodbyeReasonNormal: UInt8 = 0
+public let goodbyeReasonTimeout: UInt8 = 1
+public let goodbyeReasonProtocolError: UInt8 = 2
+
+public enum ProtocolError {
+    PacketTooShort,
+    PacketTooLarge,
+    InvalidMagic,
+    UnsupportedVersion(UInt8),
+    UnknownPacketKind(UInt8),
+    LengthMismatch,
+    InvalidPayload,
+    FrameTooLarge,
+    EmptyFrame,
+    InvalidUtf8,
+    SendWindowFull,
+}
+
+extension ProtocolError: Equatable {}
+
+public struct HelloPayload {
+    public let width: UInt32
+    public let height: UInt32
+    public let dpiScaleMilli: UInt32
+    public let codecMask: UInt32
+}
+
+extension HelloPayload: Equatable {}
+
+public struct PingPayload {
+    public let sequence: UInt32
+    public let timestampNs: UInt64
+}
+
+extension PingPayload: Equatable {}
+
+public struct VideoSlicePayload {
+    public let frameId: UInt32
+    public let sliceIndex: UInt16
+    public let sliceCount: UInt16
+    public let keyframe: Bool
+    public let captureTimestampNs: UInt64
+    public let bytes: [UInt8]
+}
+
+extension VideoSlicePayload: Equatable {}
+
+public struct RequestIdrPayload {
+    public let lastCompleteFrameId: UInt32
+    public let failedFrameId: UInt32
+    public let reason: UInt8
+}
+
+extension RequestIdrPayload: Equatable {}
+
+public struct ControlDataPayload {
+    public let sequence: UInt32
+    public let ack: UInt32
+    public let ackMask: UInt32
+    public let messageEnd: Bool
+    public let bytes: [UInt8]
+}
+
+extension ControlDataPayload: Equatable {}
+
+public struct ControlAckPayload {
+    public let ack: UInt32
+    public let ackMask: UInt32
+}
+
+extension ControlAckPayload: Equatable {}
+
+public enum PacketBody {
+    Hello(HelloPayload),
+    HelloAck(HelloPayload),
+    Ping(PingPayload),
+    Pong(PingPayload),
+    VideoSlice(VideoSlicePayload),
+    RequestIdr(RequestIdrPayload),
+    ControlData(ControlDataPayload),
+    ControlAck(ControlAckPayload),
+    Goodbye(UInt8),
+}
+
+extension PacketBody: Equatable {}
+
+public struct Packet {
+    public let sessionId: UInt32
+    public let body: PacketBody
+}
+
+extension Packet: Equatable {}
+
+// Typed desktop control messages carried over the reliable ordered control channel.
+
+public struct MouseMoveMessage {
+    public let x: Int32
+    public let y: Int32
+    public let relative: Bool
+}
+
+extension MouseMoveMessage: Equatable {}
+
+public struct MouseButtonMessage {
+    public let button: UInt8
+    public let pressed: Bool
+}
+
+extension MouseButtonMessage: Equatable {}
+
+public struct MouseWheelMessage {
+    public let deltaX: Int32
+    public let deltaY: Int32
+}
+
+extension MouseWheelMessage: Equatable {}
+
+public struct KeyEventMessage {
+    public let keyCode: UInt32
+    public let modifiers: UInt32
+    public let pressed: Bool
+}
+
+extension KeyEventMessage: Equatable {}
+
+public struct DisplayResizeMessage {
+    public let logicalWidth: UInt32
+    public let logicalHeight: UInt32
+    public let dpiScaleMilli: UInt32
+}
+
+extension DisplayResizeMessage: Equatable {}
+
+public struct CursorShapeMessage {
+    public let width: UInt16
+    public let height: UInt16
+    public let hotspotX: UInt16
+    public let hotspotY: UInt16
+    public let visible: Bool
+    public let rgba: [UInt8]
+}
+
+extension CursorShapeMessage: Equatable {}
+
+public enum ControlMessage {
+    MouseMove(MouseMoveMessage),
+    MouseButton(MouseButtonMessage),
+    MouseWheel(MouseWheelMessage),
+    KeyEvent(KeyEventMessage),
+    DisplayResize(DisplayResizeMessage),
+    CursorShape(CursorShapeMessage),
+    ClipboardUtf8(String),
+}
+
+extension ControlMessage: Equatable {}
+
+// Big-endian primitive helpers.
+
+func appendU16Be(out: inout [UInt8], value: UInt16) {
+    &out.append(element: ((value >> 8) & 0xFF) &as UInt8)
+    &out.append(element: (value & 0xFF) &as UInt8)
+}
+
+func appendU32Be(out: inout [UInt8], value: UInt32) {
+    &out.append(element: ((value >> 24) & 0xFF) &as UInt8)
+    &out.append(element: ((value >> 16) & 0xFF) &as UInt8)
+    &out.append(element: ((value >> 8) & 0xFF) &as UInt8)
+    &out.append(element: (value & 0xFF) &as UInt8)
+}
+
+func appendI32Be(out: inout [UInt8], value: Int32) {
+    appendU32Be(out: &out, value: value &as UInt32)
+}
+
+func appendU64Be(out: inout [UInt8], value: UInt64) {
+    appendU32Be(out: &out, value: ((value >> 32) & 0xFFFFFFFF) &as UInt32)
+    appendU32Be(out: &out, value: (value & 0xFFFFFFFF) &as UInt32)
+}
+
+func appendBytes(out: inout [UInt8], bytes: [UInt8]) {
+    var index = 0
+    while index < bytes.count {
+        &out.append(element: bytes[index])
+        index = index + 1
+    }
+}
+
+func readU16Be(bytes: [UInt8], offset: Int): UInt16 {
+    let b0 = (bytes[offset] as UInt16) << 8
+    let b1 = bytes[offset + 1] as UInt16
+    return b0 | b1
+}
+
+func readU32Be(bytes: [UInt8], offset: Int): UInt32 {
+    let b0 = (bytes[offset] as UInt32) << 24
+    let b1 = (bytes[offset + 1] as UInt32) << 16
+    let b2 = (bytes[offset + 2] as UInt32) << 8
+    let b3 = bytes[offset + 3] as UInt32
+    return b0 | b1 | b2 | b3
+}
+
+func readI32Be(bytes: [UInt8], offset: Int): Int32 {
+    return readU32Be(bytes: bytes, offset: offset) &as Int32
+}
+
+func readU64Be(bytes: [UInt8], offset: Int): UInt64 {
+    let high = (readU32Be(bytes: bytes, offset: offset) as UInt64) << 32
+    let low = readU32Be(bytes: bytes, offset: offset + 4) as UInt64
+    return high | low
+}
+
+func sliceBytes(bytes: [UInt8], start: Int, count: Int): [UInt8] {
+    var out: [UInt8] = []
+    var index = 0
+    while index < count {
+        &out.append(element: bytes[start + index])
+        index = index + 1
+    }
+    return out
+}
+
+private func appendHeader(out: inout [UInt8], kind: UInt8, flags: UInt8, sessionId: UInt32,
+    payloadLength: Int) {
+    appendU32Be(out: &out, value: protocolMagic)
+    &out.append(element: protocolVersion)
+    &out.append(element: kind)
+    &out.append(element: flags)
+    &out.append(element: 0)
+    appendU32Be(out: &out, value: sessionId)
+    appendU32Be(out: &out, value: payloadLength as UInt32)
+}
+
+public func encodePacket(packet: Packet): Result<[UInt8], ProtocolError> {
+    var out: [UInt8] = []
+    match packet.body {
+        .Hello(hello) => {
+            appendHeader(out: &out, kind: packetKindHello, flags: 0,
+                sessionId: packet.sessionId, payloadLength: 16)
+            appendU32Be(out: &out, value: hello.width)
+            appendU32Be(out: &out, value: hello.height)
+            appendU32Be(out: &out, value: hello.dpiScaleMilli)
+            appendU32Be(out: &out, value: hello.codecMask)
+        },
+        .HelloAck(hello) => {
+            appendHeader(out: &out, kind: packetKindHelloAck, flags: 0,
+                sessionId: packet.sessionId, payloadLength: 16)
+            appendU32Be(out: &out, value: hello.width)
+            appendU32Be(out: &out, value: hello.height)
+            appendU32Be(out: &out, value: hello.dpiScaleMilli)
+            appendU32Be(out: &out, value: hello.codecMask)
+        },
+        .Ping(ping) => {
+            appendHeader(out: &out, kind: packetKindPing, flags: 0,
+                sessionId: packet.sessionId, payloadLength: 12)
+            appendU32Be(out: &out, value: ping.sequence)
+            appendU64Be(out: &out, value: ping.timestampNs)
+        },
+        .Pong(pong) => {
+            appendHeader(out: &out, kind: packetKindPong, flags: 0,
+                sessionId: packet.sessionId, payloadLength: 12)
+            appendU32Be(out: &out, value: pong.sequence)
+            appendU64Be(out: &out, value: pong.timestampNs)
+        },
+        .VideoSlice(slice) => {
+            if slice.sliceCount == 0 || (slice.sliceCount as Int) > maxSlicesPerFrame ||
+                slice.sliceIndex >= slice.sliceCount || slice.bytes.count > maxVideoSlicePayloadBytes {
+                return .Err(.InvalidPayload)
+            }
+            let flags: UInt8 = if slice.keyframe { flagVideoKeyframe } else { 0 }
+            appendHeader(out: &out, kind: packetKindVideoSlice, flags: flags,
+                sessionId: packet.sessionId, payloadLength: videoSliceSubheaderBytes + slice.bytes.count)
+            appendU32Be(out: &out, value: slice.frameId)
+            appendU16Be(out: &out, value: slice.sliceIndex)
+            appendU16Be(out: &out, value: slice.sliceCount)
+            appendU64Be(out: &out, value: slice.captureTimestampNs)
+            appendBytes(out: &out, bytes: slice.bytes)
+        },
+        .RequestIdr(req) => {
+            appendHeader(out: &out, kind: packetKindRequestIdr, flags: 0,
+                sessionId: packet.sessionId, payloadLength: 9)
+            appendU32Be(out: &out, value: req.lastCompleteFrameId)
+            appendU32Be(out: &out, value: req.failedFrameId)
+            &out.append(element: req.reason)
+        },
+        .ControlData(ctrl) => {
+            if ctrl.bytes.count > maxControlChunkBytes {
+                return .Err(.PacketTooLarge)
+            }
+            let flags: UInt8 = if ctrl.messageEnd { flagControlMessageEnd } else { 0 }
+            appendHeader(out: &out, kind: packetKindControlData, flags: flags,
+                sessionId: packet.sessionId, payloadLength: controlDataSubheaderBytes + ctrl.bytes.count)
+            appendU32Be(out: &out, value: ctrl.sequence)
+            appendU32Be(out: &out, value: ctrl.ack)
+            appendU32Be(out: &out, value: ctrl.ackMask)
+            appendBytes(out: &out, bytes: ctrl.bytes)
+        },
+        .ControlAck(ack) => {
+            appendHeader(out: &out, kind: packetKindControlAck, flags: 0,
+                sessionId: packet.sessionId, payloadLength: 8)
+            appendU32Be(out: &out, value: ack.ack)
+            appendU32Be(out: &out, value: ack.ackMask)
+        },
+        .Goodbye(reason) => {
+            appendHeader(out: &out, kind: packetKindGoodbye, flags: 0,
+                sessionId: packet.sessionId, payloadLength: 1)
+            &out.append(element: reason)
+        },
+    }
+    if out.count > maxPacketBytes {
+        return .Err(.PacketTooLarge)
+    }
+    return .Ok(out)
+}
+
+public func decodePacket(bytes: [UInt8]): Result<Packet, ProtocolError> {
+    if bytes.count < commonHeaderBytes { return .Err(.PacketTooShort) }
+    if bytes.count > maxPacketBytes { return .Err(.PacketTooLarge) }
+
+    let magic = readU32Be(bytes: bytes, offset: 0)
+    if magic != protocolMagic { return .Err(.InvalidMagic) }
+
+    let version = bytes[4]
+    if version != protocolVersion { return .Err(.UnsupportedVersion(version)) }
+
+    let kind = bytes[5]
+    let flags = bytes[6]
+    let sessionId = readU32Be(bytes: bytes, offset: 8)
+    let payloadLength = readU32Be(bytes: bytes, offset: 12) as Int
+    if commonHeaderBytes + payloadLength != bytes.count {
+        return .Err(.LengthMismatch)
+    }
+
+    if kind == packetKindHello || kind == packetKindHelloAck {
+        if payloadLength != 16 { return .Err(.InvalidPayload) }
+        let payload = HelloPayload(
+            width: readU32Be(bytes: bytes, offset: 16),
+            height: readU32Be(bytes: bytes, offset: 20),
+            dpiScaleMilli: readU32Be(bytes: bytes, offset: 24),
+            codecMask: readU32Be(bytes: bytes, offset: 28))
+        let body: PacketBody = if kind == packetKindHello { .Hello(payload) } else { .HelloAck(payload) }
+        return .Ok(Packet(sessionId: sessionId, body: body))
+    }
+
+    if kind == packetKindPing || kind == packetKindPong {
+        if payloadLength != 12 { return .Err(.InvalidPayload) }
+        let payload = PingPayload(
+            sequence: readU32Be(bytes: bytes, offset: 16),
+            timestampNs: readU64Be(bytes: bytes, offset: 20))
+        let body: PacketBody = if kind == packetKindPing { .Ping(payload) } else { .Pong(payload) }
+        return .Ok(Packet(sessionId: sessionId, body: body))
+    }
+
+    if kind == packetKindVideoSlice {
+        if payloadLength < videoSliceSubheaderBytes { return .Err(.InvalidPayload) }
+        let frameId = readU32Be(bytes: bytes, offset: 16)
+        let sliceIndex = readU16Be(bytes: bytes, offset: 20)
+        let sliceCount = readU16Be(bytes: bytes, offset: 22)
+        if sliceCount == 0 || (sliceCount as Int) > maxSlicesPerFrame || sliceIndex >= sliceCount {
+            return .Err(.InvalidPayload)
+        }
+        let dataCount = payloadLength - videoSliceSubheaderBytes
+        if dataCount > maxVideoSlicePayloadBytes { return .Err(.InvalidPayload) }
+        let payload = VideoSlicePayload(
+            frameId: frameId,
+            sliceIndex: sliceIndex,
+            sliceCount: sliceCount,
+            keyframe: (flags & flagVideoKeyframe) != 0,
+            captureTimestampNs: readU64Be(bytes: bytes, offset: 24),
+            bytes: sliceBytes(bytes: bytes, start: 32, count: dataCount))
+        return .Ok(Packet(sessionId: sessionId, body: .VideoSlice(payload)))
+    }
+
+    if kind == packetKindRequestIdr {
+        if payloadLength != 9 { return .Err(.InvalidPayload) }
+        let payload = RequestIdrPayload(
+            lastCompleteFrameId: readU32Be(bytes: bytes, offset: 16),
+            failedFrameId: readU32Be(bytes: bytes, offset: 20),
+            reason: bytes[24])
+        return .Ok(Packet(sessionId: sessionId, body: .RequestIdr(payload)))
+    }
+
+    if kind == packetKindControlData {
+        if payloadLength < controlDataSubheaderBytes { return .Err(.InvalidPayload) }
+        let sequence = readU32Be(bytes: bytes, offset: 16)
+        if sequence == 0 { return .Err(.InvalidPayload) }
+        let dataCount = payloadLength - controlDataSubheaderBytes
+        let payload = ControlDataPayload(
+            sequence: sequence,
+            ack: readU32Be(bytes: bytes, offset: 20),
+            ackMask: readU32Be(bytes: bytes, offset: 24),
+            messageEnd: (flags & flagControlMessageEnd) != 0,
+            bytes: sliceBytes(bytes: bytes, start: 28, count: dataCount))
+        return .Ok(Packet(sessionId: sessionId, body: .ControlData(payload)))
+    }
+
+    if kind == packetKindControlAck {
+        if payloadLength != 8 { return .Err(.InvalidPayload) }
+        let payload = ControlAckPayload(
+            ack: readU32Be(bytes: bytes, offset: 16),
+            ackMask: readU32Be(bytes: bytes, offset: 20))
+        return .Ok(Packet(sessionId: sessionId, body: .ControlAck(payload)))
+    }
+
+    if kind == packetKindGoodbye {
+        if payloadLength != 1 { return .Err(.InvalidPayload) }
+        return .Ok(Packet(sessionId: sessionId, body: .Goodbye(bytes[16])))
+    }
+
+    return .Err(.UnknownPacketKind(kind))
+}
+
+public func encodeControlMessage(message: ControlMessage): Result<[UInt8], ProtocolError> {
+    var out: [UInt8] = []
+    match message {
+        .MouseMove(m) => {
+            &out.append(element: controlKindMouseMove)
+            appendI32Be(out: &out, value: m.x)
+            appendI32Be(out: &out, value: m.y)
+            &out.append(element: if m.relative { 1 } else { 0 })
+        },
+        .MouseButton(m) => {
+            &out.append(element: controlKindMouseButton)
+            &out.append(element: m.button)
+            &out.append(element: if m.pressed { 1 } else { 0 })
+        },
+        .MouseWheel(m) => {
+            &out.append(element: controlKindMouseWheel)
+            appendI32Be(out: &out, value: m.deltaX)
+            appendI32Be(out: &out, value: m.deltaY)
+        },
+        .KeyEvent(m) => {
+            &out.append(element: controlKindKeyEvent)
+            appendU32Be(out: &out, value: m.keyCode)
+            appendU32Be(out: &out, value: m.modifiers)
+            &out.append(element: if m.pressed { 1 } else { 0 })
+        },
+        .DisplayResize(m) => {
+            &out.append(element: controlKindDisplayResize)
+            appendU32Be(out: &out, value: m.logicalWidth)
+            appendU32Be(out: &out, value: m.logicalHeight)
+            appendU32Be(out: &out, value: m.dpiScaleMilli)
+        },
+        .CursorShape(m) => {
+            let expectedPixels = (m.width as Int) * (m.height as Int) * 4
+            if m.rgba.count != expectedPixels || expectedPixels + 10 > maxControlMessageBytes {
+                return .Err(.InvalidPayload)
+            }
+            &out.append(element: controlKindCursorShape)
+            appendU16Be(out: &out, value: m.width)
+            appendU16Be(out: &out, value: m.height)
+            appendU16Be(out: &out, value: m.hotspotX)
+            appendU16Be(out: &out, value: m.hotspotY)
+            &out.append(element: if m.visible { 1 } else { 0 })
+            appendBytes(out: &out, bytes: m.rgba)
+        },
+        .ClipboardUtf8(text) => {
+            if !isValidUtf8(text: text) { return .Err(.InvalidUtf8) }
+            let utf8 = text.utf8()
+            if utf8.count + 1 > maxControlMessageBytes { return .Err(.PacketTooLarge) }
+            &out.append(element: controlKindClipboardUtf8)
+            appendBytes(out: &out, bytes: utf8)
+        },
+    }
+    if out.count > maxControlMessageBytes { return .Err(.PacketTooLarge) }
+    return .Ok(out)
+}
+
+public func decodeControlMessage(bytes: [UInt8]): Result<ControlMessage, ProtocolError> {
+    if bytes.count < 1 { return .Err(.PacketTooShort) }
+    if bytes.count > maxControlMessageBytes { return .Err(.PacketTooLarge) }
+    let kind = bytes[0]
+
+    if kind == controlKindMouseMove {
+        if bytes.count != 10 { return .Err(.InvalidPayload) }
+        return .Ok(.MouseMove(MouseMoveMessage(
+            x: readI32Be(bytes: bytes, offset: 1),
+            y: readI32Be(bytes: bytes, offset: 5),
+            relative: bytes[9] != 0)))
+    }
+
+    if kind == controlKindMouseButton {
+        if bytes.count != 3 { return .Err(.InvalidPayload) }
+        return .Ok(.MouseButton(MouseButtonMessage(
+            button: bytes[1],
+            pressed: bytes[2] != 0)))
+    }
+
+    if kind == controlKindMouseWheel {
+        if bytes.count != 9 { return .Err(.InvalidPayload) }
+        return .Ok(.MouseWheel(MouseWheelMessage(
+            deltaX: readI32Be(bytes: bytes, offset: 1),
+            deltaY: readI32Be(bytes: bytes, offset: 5))))
+    }
+
+    if kind == controlKindKeyEvent {
+        if bytes.count != 10 { return .Err(.InvalidPayload) }
+        return .Ok(.KeyEvent(KeyEventMessage(
+            keyCode: readU32Be(bytes: bytes, offset: 1),
+            modifiers: readU32Be(bytes: bytes, offset: 5),
+            pressed: bytes[9] != 0)))
+    }
+
+    if kind == controlKindDisplayResize {
+        if bytes.count != 13 { return .Err(.InvalidPayload) }
+        return .Ok(.DisplayResize(DisplayResizeMessage(
+            logicalWidth: readU32Be(bytes: bytes, offset: 1),
+            logicalHeight: readU32Be(bytes: bytes, offset: 5),
+            dpiScaleMilli: readU32Be(bytes: bytes, offset: 9))))
+    }
+
+    if kind == controlKindCursorShape {
+        if bytes.count < 10 { return .Err(.InvalidPayload) }
+        let width = readU16Be(bytes: bytes, offset: 1)
+        let height = readU16Be(bytes: bytes, offset: 3)
+        let expectedPixels = (width as Int) * (height as Int) * 4
+        if bytes.count != 10 + expectedPixels { return .Err(.InvalidPayload) }
+        return .Ok(.CursorShape(CursorShapeMessage(
+            width: width,
+            height: height,
+            hotspotX: readU16Be(bytes: bytes, offset: 5),
+            hotspotY: readU16Be(bytes: bytes, offset: 7),
+            visible: bytes[9] != 0,
+            rgba: sliceBytes(bytes: bytes, start: 10, count: expectedPixels))))
+    }
+
+    if kind == controlKindClipboardUtf8 {
+        let payload = sliceBytes(bytes: bytes, start: 1, count: bytes.count - 1)
+        let text = byteString(bytes: payload)
+        if !isValidUtf8(text: text) { return .Err(.InvalidUtf8) }
+        return .Ok(.ClipboardUtf8(text))
+    }
+
+    return .Err(.UnknownPacketKind(kind))
+}

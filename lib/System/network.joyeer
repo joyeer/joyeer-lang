@@ -17,6 +17,7 @@ public enum NetworkError {
     PermissionDenied(Int),
     ConnectionRefused(Int),
     ConnectionReset(Int),
+    MessageTooLong(Int),
     TimedOut(Int),
     Other(Int),
 }
@@ -40,6 +41,23 @@ public struct TcpConnection {
         if self.handle >= 0 { discard(handle: self.handle) }
     }
 }
+
+// An IPv4 UDP datagram socket, owned and closed the same way (spec §18.10, decision 0050).
+public struct UdpSocket {
+    var handle: Int
+
+    deinit() {
+        if self.handle >= 0 { discard(handle: self.handle) }
+    }
+}
+
+public struct UdpDatagram {
+    public let bytes: [UInt8]
+    public let address: String
+    public let port: Int
+}
+
+extension UdpDatagram: Equatable {}
 
 public struct TcpReadiness {
     public let connections: [Int]
@@ -76,8 +94,27 @@ private let maximumSendChunk: Int = 1073741824
 private let maximumTimeoutMillis: Int = 2147483647
 private let maximumPollSockets: Int = 64
 private let maximumReadQueueSockets: Int = 4096
+private let maximumUdpPayload: Int = 65507
+private let maximumUdpBufferSize: Int = 67108864
 private let lowestPort: Int = 0
 private let highestPort: Int = 65535
+
+@c_extern(symbol: "joyeer_native_bytes_assign", pointer: "bytes")
+private func assignBytes(output: initializing [UInt8], bytes: [UInt8], count: Int): Void
+
+private func bytesPrefix(bytes: [UInt8], count: Int): [UInt8] {
+    if count <= 0 { return [] }
+    var slice: [UInt8]
+    assignBytes(output: &slice, bytes: bytes, count: count)
+    return slice
+}
+
+private func formatIpv4(address: [UInt8]): String {
+    return decimalString(value: byteToInt(value: address[4])) + "." +
+        decimalString(value: byteToInt(value: address[5])) + "." +
+        decimalString(value: byteToInt(value: address[6])) + "." +
+        decimalString(value: byteToInt(value: address[7]))
+}
 
 // The packed address of a dotted quad, or -1. Four decimal fields of one to
 // three digits, each 0...255, with no leading zero except a lone "0".
@@ -612,6 +649,161 @@ public func tcpCloseConnection(connection: consuming TcpConnection): Result<Void
 public func tcpCloseListener(listener: consuming TcpListener): Result<Void, NetworkError> {
     let status = nativeTcpClose(handle: listener.handle)
     &listener.handle = -1
+    if status < 0 { return .Err(failed(status: status)) }
+    return .Ok(())
+}
+
+public func udpBind(address: String, port: Int): Result<UdpSocket, NetworkError> {
+    let packed = parseIpv4(text: address)
+    if packed < 0 || port < lowestPort || port > highestPort {
+        return .Err(.InvalidInput(networkInvalidCode()))
+    }
+    let handle = nativeUdpOpen()
+    if handle < 0 { return .Err(failed(status: handle)) }
+    let status = nativeTcpBind(handle: handle, address: packed, port: port)
+    if status < 0 {
+        discard(handle: handle)
+        return .Err(failed(status: status))
+    }
+    return .Ok(UdpSocket(handle: handle))
+}
+
+public func udpLocalPort(socket: UdpSocket): Result<Int, NetworkError> {
+    if socket.handle < 0 { return .Err(.InvalidInput(networkInvalidCode())) }
+    let port = nativeTcpPort(handle: socket.handle)
+    if port < 0 { return .Err(failed(status: port)) }
+    return .Ok(port)
+}
+
+public func udpSendTo(socket: UdpSocket, bytes: [UInt8], address: String,
+    port: Int): Result<Void, NetworkError> {
+    let packed = parseIpv4(text: address)
+    if socket.handle < 0 || packed < 0 || port < 1 || port > highestPort || bytes.count > maximumUdpPayload {
+        return .Err(.InvalidInput(networkInvalidCode()))
+    }
+    let sent = if bytes.count == 0 {
+        let dummy: [UInt8] = [0]
+        nativeUdpSendTo(handle: socket.handle, buffer: dummy, count: 0, address: packed, port: port)
+    } else {
+        nativeUdpSendTo(handle: socket.handle, buffer: bytes, count: bytes.count, address: packed, port: port)
+    }
+    if sent < 0 { return .Err(failed(status: sent)) }
+    if sent != bytes.count { return .Err(.Other(networkInvalidCode())) }
+    return .Ok(())
+}
+
+private func buildDatagram(buffer: [UInt8], received: Int, maximumBytes: Int,
+    peer: [UInt8]): Result<UdpDatagram, NetworkError> {
+    if received > maximumBytes { return .Err(.MessageTooLong(networkMessageTooLongCode())) }
+    let peerPort = (byteToInt(value: peer[2]) << 8) | byteToInt(value: peer[3])
+    return .Ok(UdpDatagram(
+        bytes: bytesPrefix(bytes: buffer, count: received),
+        address: formatIpv4(address: peer),
+        port: peerPort))
+}
+
+@platform(windows)
+private func receiveDatagramWithin(handle: Int, maximumBytes: Int,
+    timeoutMillis: Int): Result<UdpDatagram, NetworkError> {
+    let problem = waitFailure(handle: handle, timeoutMillis: timeoutMillis)
+    match problem {
+        .Some(error) => { return .Err(error) },
+        .None => { },
+    }
+    var buffer = zeroBuffer(count: maximumBytes + 1)
+    var peer = zeroBuffer(count: 16)
+    let received = nativeUdpReceiveFrom(handle: handle, buffer: &buffer, count: maximumBytes + 1, peer: &peer)
+    if received < 0 { return .Err(failed(status: received)) }
+    return buildDatagram(buffer: buffer, received: received, maximumBytes: maximumBytes, peer: peer)
+}
+
+@platform(linux, darwin)
+private func receiveDatagramWithin(handle: Int, maximumBytes: Int,
+    timeoutMillis: Int): Result<UdpDatagram, NetworkError> {
+    var buffer = zeroBuffer(count: maximumBytes + 1)
+    var peer = zeroBuffer(count: 16)
+    if timeoutMillis < 0 {
+        let received = nativeUdpReceiveFrom(handle: handle, buffer: &buffer, count: maximumBytes + 1, peer: &peer)
+        if received < 0 { return .Err(failed(status: received)) }
+        return buildDatagram(buffer: buffer, received: received, maximumBytes: maximumBytes, peer: peer)
+    }
+    let started = if timeoutMillis > 0 { networkClock()? } else { 0 }
+    while true {
+        let received = nativeUdpReceiveFromNonblocking(handle: handle, buffer: &buffer,
+            count: maximumBytes + 1, peer: &peer)
+        if received >= 0 {
+            return buildDatagram(buffer: buffer, received: received, maximumBytes: maximumBytes, peer: peer)
+        }
+        if !nativeTcpWouldBlock(status: received) {
+            if timeoutMillis > 0 && nativeTcpInterrupted(status: received) {
+                let _remaining = timeRemaining(started: started, timeoutMillis: timeoutMillis)?
+                continue
+            }
+            return .Err(failed(status: received))
+        }
+        if timeoutMillis == 0 { return .Err(.TimedOut(networkTimeoutCode())) }
+        let remaining = timeRemaining(started: started, timeoutMillis: timeoutMillis)?
+        let ready = nativeUdpWaitOnce(handle: handle, timeoutMillis: remaining)
+        if ready == 0 { return .Err(.TimedOut(networkTimeoutCode())) }
+        if ready < 0 && !nativeTcpInterrupted(status: ready) { return .Err(failed(status: ready)) }
+    }
+    return .Err(.TimedOut(networkTimeoutCode()))
+}
+
+public func udpReceiveFrom(socket: UdpSocket, maximumBytes: Int,
+    timeoutMillis: Int): Result<UdpDatagram, NetworkError> {
+    if socket.handle < 0 || maximumBytes < 1 || maximumBytes > maximumUdpPayload ||
+        !validTimeout(timeoutMillis: timeoutMillis) {
+        return .Err(.InvalidInput(networkInvalidCode()))
+    }
+    return receiveDatagramWithin(handle: socket.handle, maximumBytes: maximumBytes, timeoutMillis: timeoutMillis)
+}
+
+public func udpPoll(sockets: [UdpSocket], timeoutMillis: Int): Result<[Int], NetworkError> {
+    if !validTimeout(timeoutMillis: timeoutMillis) || sockets.count == 0 || sockets.count > maximumPollSockets {
+        return .Err(.InvalidInput(networkInvalidCode()))
+    }
+    var handles: [Int] = []
+    var index = 0
+    while index < sockets.count {
+        if sockets[index].handle < 0 { return .Err(.InvalidInput(networkInvalidCode())) }
+        &handles.append(element: sockets[index].handle)
+        index = index + 1
+    }
+    var ready = zeroBuffer(count: sockets.count)
+    let status = nativeTcpPoll(handles: handles, readiness: &ready, timeoutMillis: timeoutMillis)
+    if status < 0 { return .Err(failed(status: status)) }
+    var indices: [Int] = []
+    index = 0
+    while index < sockets.count {
+        if ready[index] != 0 { &indices.append(element: index) }
+        index = index + 1
+    }
+    return .Ok(consume indices)
+}
+
+public func udpSetReceiveBufferSize(socket: inout UdpSocket, sizeBytes: Int): Result<Void, NetworkError> {
+    if socket.handle < 0 || sizeBytes < 1 || sizeBytes > maximumUdpBufferSize {
+        return .Err(.InvalidInput(networkInvalidCode()))
+    }
+    let status = nativeUdpSetBufferSize(handle: socket.handle, receive: true, sizeBytes: sizeBytes)
+    if status < 0 { return .Err(failed(status: status)) }
+    return .Ok(())
+}
+
+public func udpSetSendBufferSize(socket: inout UdpSocket, sizeBytes: Int): Result<Void, NetworkError> {
+    if socket.handle < 0 || sizeBytes < 1 || sizeBytes > maximumUdpBufferSize {
+        return .Err(.InvalidInput(networkInvalidCode()))
+    }
+    let status = nativeUdpSetBufferSize(handle: socket.handle, receive: false, sizeBytes: sizeBytes)
+    if status < 0 { return .Err(failed(status: status)) }
+    return .Ok(())
+}
+
+public func udpClose(socket: consuming UdpSocket): Result<Void, NetworkError> {
+    if socket.handle < 0 { return .Ok(()) }
+    let status = nativeTcpClose(handle: socket.handle)
+    &socket.handle = -1
     if status < 0 { return .Err(failed(status: status)) }
     return .Ok(())
 }

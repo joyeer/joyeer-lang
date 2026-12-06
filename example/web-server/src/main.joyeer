@@ -39,6 +39,7 @@ private func describe(error: NetworkError): String {
         .PermissionDenied(code) => "permission denied (platform code " + decimalString(value: code) + ")",
         .ConnectionRefused(code) => "connection refused (platform code " + decimalString(value: code) + ")",
         .ConnectionReset(code) => "connection reset (platform code " + decimalString(value: code) + ")",
+        .MessageTooLong(code) => "message too long (platform code " + decimalString(value: code) + ")",
         .TimedOut(code) => "timed out (platform code " + decimalString(value: code) + ")",
         .Other(code) => "network failure (platform code " + decimalString(value: code) + ")",
     }

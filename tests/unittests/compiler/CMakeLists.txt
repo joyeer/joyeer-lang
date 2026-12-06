@@ -1070,6 +1070,8 @@ if(JOYEER_CLANG_EXECUTABLE)
     if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE)
         add_joyeer_native_regression(E2ETcpReadQueueTransfer tcp_read_queue_transfer
                 "TCP read queue transfer passed\n")
+        add_joyeer_native_regression(E2EUdp udp
+                "UDP loopback passed\n")
     endif()
     if(WIN32)
         file(GLOB tcp_queue_system_sources "${JOYEER_SOURCE_DIR}/lib/System/*.joyeer")
