@@ -142,6 +142,17 @@ func nativeWait(child: Int, emergency: Bool): Result<ProcessStatus, ProcessError
     fatalError(message: "child wait returned without status")
 }
 
+@platform(ios)
+func nativeStart(executable: String, arguments: [String], workingDirectory: String): Result<Int, ProcessError> {
+    // Child process spawning is disallowed on iOS (ENOSYS = 78).
+    return .Err(.LaunchFailed(78))
+}
+
+@platform(ios)
+func nativeWait(child: Int, emergency: Bool): Result<ProcessStatus, ProcessError> {
+    return .Err(.WaitFailed(78))
+}
+
 // waitpid/wait4 may report a stopped child under a tracer. Only an exit or
 // a terminating signal discharges the owner's obligation to wait.
 @platform(posix)

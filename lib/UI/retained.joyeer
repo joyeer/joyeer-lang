@@ -412,12 +412,14 @@ extension PrecomputedMeasurer: LayoutMeasurer {
 func updatePaintGeometry(
     tree: inout RetainedTree,
     nodeIdx: Int,
+    offsetX: Float,
+    offsetY: Float,
     scrollOffsetY: Float,
     clipRect: Rect): Void {
     let raw = tree.layoutTree.layoutOf(node: tree.nodes[nodeIdx].layoutId).toRect()
     let shifted = Rect(
-        x: raw.x,
-        y: raw.y - scrollOffsetY,
+        x: raw.x + offsetX,
+        y: raw.y + offsetY - scrollOffsetY,
         width: raw.width,
         height: raw.height)
     &tree.nodes[nodeIdx].paintRect = shifted
@@ -451,44 +453,54 @@ func updatePaintGeometry(
         updatePaintGeometry(
             tree: &tree,
             nodeIdx: child,
+            offsetX: offsetX,
+            offsetY: offsetY,
             scrollOffsetY: childScrollY,
             clipRect: childClip)
         child = tree.nodes[child].nextSibling
     }
 }
 
-// Computes Flexbox layout and ScrollView paint/clip geometry headlessly (no GPU/DirectWrite needed).
+// Computes Flexbox layout and ScrollView paint/clip geometry headlessly (no GPU/text engine needed).
 public func layoutRetainedTreeHeadless(
     tree: inout RetainedTree,
     availableWidth: Float,
     availableHeight: Float,
-    dpiScale: Float = 1.0): Void {
+    dpiScale: Float = 1.0,
+    safeArea: Edges = zeroEdges()): Void {
     if tree.rootIdx < 0 { return }
+    let innerW = maxFloat(a: 0.0, b: availableWidth - safeArea.left - safeArea.right)
+    let innerH = maxFloat(a: 0.0, b: availableHeight - safeArea.top - safeArea.bottom)
     var measurer = HeadlessLeafMeasurer(nodes: tree.nodes)
     computeLayout(
         tree: &tree.layoutTree,
         root: tree.nodes[tree.rootIdx].layoutId,
-        availableWidth: availableWidth,
-        availableHeight: availableHeight,
+        availableWidth: innerW,
+        availableHeight: innerH,
         dpiScale: dpiScale,
         measurer: &measurer)
     let rootIdx = tree.rootIdx
     updatePaintGeometry(
         tree: &tree,
         nodeIdx: rootIdx,
+        offsetX: safeArea.left,
+        offsetY: safeArea.top,
         scrollOffsetY: 0.0,
         clipRect: unclippedRect())
 }
 
-// Computes Flexbox layout using native DirectWrite text measurement for Text/Button/Checkbox leaves.
+// Computes Flexbox layout using native text measurement for Text/Button/Checkbox leaves.
 public func layoutRetainedTree(
     tree: inout RetainedTree,
     textSys: inout TextSystem,
     fonts: FontPalette,
     availableWidth: Float,
     availableHeight: Float,
-    dpiScale: Float = 1.0): Void {
+    dpiScale: Float = 1.0,
+    safeArea: Edges = zeroEdges()): Void {
     if tree.rootIdx < 0 { return }
+    let innerW = maxFloat(a: 0.0, b: availableWidth - safeArea.left - safeArea.right)
+    let innerH = maxFloat(a: 0.0, b: availableHeight - safeArea.top - safeArea.bottom)
     var measurer = PrecomputedMeasurer(widths: [:], heights: [:])
     var i = 0
     while i < tree.nodes.count {
@@ -519,13 +531,15 @@ public func layoutRetainedTree(
     computeLayout(
         tree: &tree.layoutTree,
         root: tree.nodes[rootIdx].layoutId,
-        availableWidth: availableWidth,
-        availableHeight: availableHeight,
+        availableWidth: innerW,
+        availableHeight: innerH,
         dpiScale: dpiScale,
         measurer: &measurer)
     updatePaintGeometry(
         tree: &tree,
         nodeIdx: rootIdx,
+        offsetX: safeArea.left,
+        offsetY: safeArea.top,
         scrollOffsetY: 0.0,
         clipRect: unclippedRect())
 }
@@ -609,33 +623,228 @@ public func updateHover(tree: inout RetainedTree, x: Float, y: Float): Bool {
     return hit.nodeIndex != prevHovered
 }
 
-// Applies a vertical mouse-wheel delta to the innermost ScrollView under `(x, y)`.
-// Returns true if the scroll offset changed.
-public func scrollAt(tree: inout RetainedTree, x: Float, y: Float, deltaY: Float): Bool {
-    let hit = hitTest(tree: tree, x: x, y: y)
-    if hit.scrollNodeIndex < 0 { return false }
-    let idx = hit.scrollNodeIndex
-    let viewportH = tree.nodes[idx].paintRect.height
-    let maxScroll = maxFloat(a: 0.0, b: tree.nodes[idx].contentHeight - viewportH)
-    let prev = tree.nodes[idx].scrollOffsetY
-    var next = prev - deltaY * 40.0
+// Applies a direct logical pixel vertical scroll delta to a specific ScrollView node index.
+// Positive `deltaPx` scrolls content upward (increasing `scrollOffsetY`).
+public func scrollNodeByPx(
+    tree: inout RetainedTree,
+    scrollIdx: Int,
+    deltaPx: Float,
+    safeArea: Edges = zeroEdges()): Bool {
+    if scrollIdx < 0 || scrollIdx >= tree.nodes.count { return false }
+    if !tree.nodes[scrollIdx].isScrollView { return false }
+    let viewportH = tree.nodes[scrollIdx].paintRect.height
+    let maxScroll = maxFloat(a: 0.0, b: tree.nodes[scrollIdx].contentHeight - viewportH)
+    let prev = tree.nodes[scrollIdx].scrollOffsetY
+    var next = prev + deltaPx
     if next < 0.0 { next = 0.0 }
     if next > maxScroll { next = maxScroll }
     let diff = next - prev
     if diff > -0.01 && diff < 0.01 {
         return false
     }
-    &tree.nodes[idx].scrollOffsetY = next
-    &tree.ephemeral[tree.nodes[idx].identity] = EphemeralState(
+    &tree.nodes[scrollIdx].scrollOffsetY = next
+    &tree.ephemeral[tree.nodes[scrollIdx].identity] = EphemeralState(
         scrollOffsetY: next,
-        hoverProgress: tree.nodes[idx].hoverProgress,
-        focused: tree.nodes[idx].focused)
+        hoverProgress: tree.nodes[scrollIdx].hoverProgress,
+        focused: tree.nodes[scrollIdx].focused)
     let rootIdx = tree.rootIdx
     updatePaintGeometry(
         tree: &tree,
         nodeIdx: rootIdx,
+        offsetX: safeArea.left,
+        offsetY: safeArea.top,
         scrollOffsetY: 0.0,
         clipRect: unclippedRect())
+    return true
+}
+
+// Applies a vertical mouse-wheel delta to the innermost ScrollView under `(x, y)`.
+// Returns true if the scroll offset changed.
+public func scrollAt(
+    tree: inout RetainedTree,
+    x: Float,
+    y: Float,
+    deltaY: Float,
+    safeArea: Edges = zeroEdges()): Bool {
+    let hit = hitTest(tree: tree, x: x, y: y)
+    if hit.scrollNodeIndex < 0 { return false }
+    return scrollNodeByPx(
+        tree: &tree,
+        scrollIdx: hit.scrollNodeIndex,
+        deltaPx: 0.0 - deltaY * 40.0,
+        safeArea: safeArea)
+}
+
+// Primary touch & kinetic-scrolling state machine (Decision 0049).
+// Disambiguates taps from scroll drags via a 6 pt slop threshold and applies
+// frame-rate-independent exponential deceleration on release.
+public struct TouchScrollState {
+    public var active: Bool
+    public var touchId: UInt32
+    public var startX: Float
+    public var startY: Float
+    public var lastX: Float
+    public var lastY: Float
+    public var lastTimestampNs: UInt64
+    public var dragging: Bool
+    public var scrollNodeIdx: Int
+    public var pressedActionIdx: Int
+    public var kineticScrollNodeIdx: Int
+    public var velocityYPxPerSec: Float
+}
+
+public func newTouchScrollState(): TouchScrollState {
+    return TouchScrollState(
+        active: false,
+        touchId: 0,
+        startX: 0.0,
+        startY: 0.0,
+        lastX: 0.0,
+        lastY: 0.0,
+        lastTimestampNs: 0,
+        dragging: false,
+        scrollNodeIdx: -1,
+        pressedActionIdx: -1,
+        kineticScrollNodeIdx: -1,
+        velocityYPxPerSec: 0.0)
+}
+
+public func touchBegan(
+    touch: inout TouchScrollState,
+    tree: RetainedTree,
+    touchId: UInt32,
+    x: Float,
+    y: Float,
+    timestampNs: UInt64): Void {
+    if touch.active { return }
+    let hit = hitTest(tree: tree, x: x, y: y)
+    &touch.active = true
+    &touch.touchId = touchId
+    &touch.startX = x
+    &touch.startY = y
+    &touch.lastX = x
+    &touch.lastY = y
+    &touch.lastTimestampNs = timestampNs
+    &touch.dragging = false
+    &touch.scrollNodeIdx = hit.scrollNodeIndex
+    &touch.pressedActionIdx = hit.actionIndex
+    // Touching stops any ongoing kinetic coast immediately.
+    &touch.velocityYPxPerSec = 0.0
+    &touch.kineticScrollNodeIdx = hit.scrollNodeIndex
+}
+
+// Returns true if scroll offset moved (caller should repaint).
+public func touchMoved(
+    touch: inout TouchScrollState,
+    tree: inout RetainedTree,
+    touchId: UInt32,
+    x: Float,
+    y: Float,
+    timestampNs: UInt64,
+    safeArea: Edges = zeroEdges()): Bool {
+    if !touch.active || touch.touchId != touchId { return false }
+    let dxTotal = x - touch.startX
+    let dyTotal = y - touch.startY
+    let distSq = dxTotal * dxTotal + dyTotal * dyTotal
+    if !touch.dragging && distSq >= 36.0 {
+        // Past 6 pt slop: cancel tap candidate and enter scroll drag.
+        &touch.dragging = true
+        &touch.pressedActionIdx = -1
+    }
+    let dy = y - touch.lastY
+    let dtNs: UInt64 = if timestampNs > touch.lastTimestampNs { timestampNs - touch.lastTimestampNs } else { 0 }
+    &touch.lastX = x
+    &touch.lastY = y
+    &touch.lastTimestampNs = timestampNs
+
+    if !touch.dragging || touch.scrollNodeIdx < 0 {
+        return false
+    }
+    // Dragging finger upward (dy < 0) scrolls content downward (positive scrollOffsetY delta).
+    let scrollDelta = 0.0 - dy
+    if dtNs > 100000 && dtNs < 200000000 {
+        let dtSec = (dtNs as Float) / 1000000000.0
+        let instVel = scrollDelta / dtSec
+        &touch.velocityYPxPerSec = touch.velocityYPxPerSec * 0.4 + instVel * 0.6
+    }
+    return scrollNodeByPx(
+        tree: &tree,
+        scrollIdx: touch.scrollNodeIdx,
+        deltaPx: scrollDelta,
+        safeArea: safeArea)
+}
+
+// Returns actionIndex (>= 0) if this touch completed as a tap, or -1 otherwise.
+public func touchEnded(
+    touch: inout TouchScrollState,
+    tree: RetainedTree,
+    touchId: UInt32,
+    x: Float,
+    y: Float): Int {
+    if !touch.active || touch.touchId != touchId { return -1 }
+    let wasDragging = touch.dragging
+    let pressedAction = touch.pressedActionIdx
+    &touch.active = false
+    &touch.dragging = false
+    &touch.pressedActionIdx = -1
+    if wasDragging {
+        // Keep kinetic coast only if release velocity is noticeable.
+        if touch.velocityYPxPerSec > -30.0 && touch.velocityYPxPerSec < 30.0 {
+            &touch.velocityYPxPerSec = 0.0
+            &touch.kineticScrollNodeIdx = -1
+        }
+        return -1
+    }
+    &touch.velocityYPxPerSec = 0.0
+    &touch.kineticScrollNodeIdx = -1
+    if pressedAction >= 0 {
+        let hit = hitTest(tree: tree, x: x, y: y)
+        if hit.actionIndex == pressedAction {
+            return pressedAction
+        }
+    }
+    return -1
+}
+
+public func touchCancelled(touch: inout TouchScrollState, touchId: UInt32): Void {
+    if !touch.active || touch.touchId != touchId { return }
+    &touch.active = false
+    &touch.dragging = false
+    &touch.pressedActionIdx = -1
+    &touch.velocityYPxPerSec = 0.0
+    &touch.kineticScrollNodeIdx = -1
+}
+
+// Advances kinetic deceleration by `dtMs` milliseconds (60Hz / 120Hz ProMotion invariant).
+// Returns true while scrolling is still coasting.
+public func stepKineticScroll(
+    touch: inout TouchScrollState,
+    tree: inout RetainedTree,
+    dtMs: Float,
+    safeArea: Edges = zeroEdges()): Bool {
+    if touch.active || touch.kineticScrollNodeIdx < 0 { return false }
+    if touch.velocityYPxPerSec > -15.0 && touch.velocityYPxPerSec < 15.0 {
+        &touch.velocityYPxPerSec = 0.0
+        &touch.kineticScrollNodeIdx = -1
+        return false
+    }
+    if dtMs <= 0.0 { return true }
+    let dtSec = dtMs / 1000.0
+    let moved = scrollNodeByPx(
+        tree: &tree,
+        scrollIdx: touch.kineticScrollNodeIdx,
+        deltaPx: touch.velocityYPxPerSec * dtSec,
+        safeArea: safeArea)
+    // Exponential damping (~0.92 per 16.67ms frame, scaled cleanly for any dtMs).
+    let decayPerSec: Float = 5.0
+    var factor: Float = 1.0 - decayPerSec * dtSec
+    if factor < 0.0 { factor = 0.0 }
+    &touch.velocityYPxPerSec = touch.velocityYPxPerSec * factor
+    if !moved || (touch.velocityYPxPerSec > -15.0 && touch.velocityYPxPerSec < 15.0) {
+        &touch.velocityYPxPerSec = 0.0
+        &touch.kineticScrollNodeIdx = -1
+        return false
+    }
     return true
 }
 

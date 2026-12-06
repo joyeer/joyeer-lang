@@ -330,19 +330,19 @@ public func exitProcess(status: Int32): Never {
 
 // ---- macOS: libSystem -----------------------------------------------------------
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "write")
 private func writeDescriptor(descriptor: Int32, buffer: Int, count: Int): Int
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "read")
 private func readDescriptor(descriptor: Int32, buffer: Int, count: Int): Int
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "pthread_sigmask")
 private func threadSignalMask(how: Int32, signals: Int, previous: Int): Int32
 
-@platform(macos)
+@platform(darwin)
 func maskPanicPipeSignal() {
     // Darwin's sigset_t is the low 32 bits of the scratch word. Block on
     // this thread only so a closed pipe cannot preempt the contract exit.
@@ -351,24 +351,24 @@ func maskPanicPipeSignal() {
     threadSignalMask(how: 1, signals: mask, previous: 0)
 }
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "isatty")
 private func isTerminal(descriptor: Int32): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "__error")
 private func errorLocation(): Int
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "_exit")
 private func exitSystem(status: Int32): Never
 
-@platform(macos)
+@platform(darwin)
 private func failureCode(): Int {
     return 0 - (load32(address: errorLocation()) as Int)
 }
 
-@platform(macos)
+@platform(darwin)
 private func systemWrite(descriptor: Int, data: Int, count: Int, scratch: Int, wide: Int): Int {
     var outcome = writeDescriptor(descriptor: descriptor as Int32, buffer: data, count: count)
     while outcome < 0 && failureCode() == 0 - 4 {
@@ -378,7 +378,7 @@ private func systemWrite(descriptor: Int, data: Int, count: Int, scratch: Int, w
     return outcome
 }
 
-@platform(macos)
+@platform(darwin)
 private func systemRead(data: Int, count: Int, scratch: Int): Int {
     var outcome = readDescriptor(descriptor: 0, buffer: data, count: count)
     while outcome < 0 && failureCode() == 0 - 4 {
@@ -388,19 +388,19 @@ private func systemRead(data: Int, count: Int, scratch: Int): Int {
     return outcome
 }
 
-@platform(macos)
+@platform(darwin)
 private func systemTerminal(descriptor: Int, scratch: Int): Bool {
     return isTerminal(descriptor: descriptor as Int32) != 0
 }
 
-@platform(macos)
+@platform(darwin)
 private func systemProbe(descriptor: Int): Int32 {
     let outcome = systemWrite(descriptor: descriptor, data: 0, count: 0, scratch: 0, wide: 0)
     if outcome < 0 { return (0 - outcome) as Int32 }
     return 0
 }
 
-@platform(macos)
+@platform(darwin)
 public func exitProcess(status: Int32): Never {
     exitSystem(status: status)
 }

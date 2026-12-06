@@ -8,6 +8,8 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi.h>
+#elif defined(__APPLE__)
+#include <TargetConditionals.h>
 #endif
 
 #ifdef __cplusplus
@@ -36,6 +38,18 @@ extern "C" {
 #define JOYEER_UI_EVENT_TEXT_INPUT       10u
 #define JOYEER_UI_EVENT_WAKE_UP          11u
 #define JOYEER_UI_EVENT_FOCUS_CHANGED    12u
+#define JOYEER_UI_EVENT_TOUCH_BEGAN      13u
+#define JOYEER_UI_EVENT_TOUCH_MOVED      14u
+#define JOYEER_UI_EVENT_TOUCH_ENDED      15u
+#define JOYEER_UI_EVENT_TOUCH_CANCELLED  16u
+#define JOYEER_UI_EVENT_APP_LIFECYCLE    17u
+#define JOYEER_UI_EVENT_KEYBOARD_INSETS  18u
+#define JOYEER_UI_EVENT_SAFE_AREA        19u
+
+#define JOYEER_UI_LIFECYCLE_ACTIVE         0u
+#define JOYEER_UI_LIFECYCLE_INACTIVE       1u
+#define JOYEER_UI_LIFECYCLE_BACKGROUND     2u
+#define JOYEER_UI_LIFECYCLE_MEMORY_WARNING 3u
 
 #define JOYEER_UI_MOD_SHIFT (1u << 0)
 #define JOYEER_UI_MOD_CTRL  (1u << 1)
@@ -47,6 +61,7 @@ extern "C" {
 #define JOYEER_UI_MOUSE_MIDDLE 2u
 
 #define JOYEER_UI_METRICS_BYTES      20
+#define JOYEER_UI_SAFE_AREA_BYTES    16
 #define JOYEER_UI_EVENT_BYTES        32
 #define JOYEER_UI_QUAD_BYTES         96
 #define JOYEER_UI_SHADOW_BYTES       64
@@ -70,6 +85,9 @@ int64_t joyeer_ui_window_create(
 void joyeer_ui_window_destroy(int64_t window);
 
 int32_t joyeer_ui_window_metrics(int64_t window, uint8_t* out_metrics_20b);
+
+// Writes 16 bytes LE: f32 top, f32 right, f32 bottom, f32 left (logical pixels).
+int32_t joyeer_ui_window_safe_area(int64_t window, uint8_t* out_insets_16b);
 
 int32_t joyeer_ui_window_wait_events(int64_t window, int32_t timeout_ms);
 
@@ -189,6 +207,71 @@ int32_t joyeer_ui_internal_renderer_submit(
     const uint8_t* poly_sprites, int64_t poly_count);
 
 #endif /* _WIN32 */
+
+#ifdef __APPLE__
+
+#define JOYEER_UI_EVENT_QUEUE_CAP 1024
+#define JOYEER_UI_TASK_QUEUE_CAP  256
+
+typedef struct JoyeerUiEventRecord {
+    uint32_t kind;
+    uint8_t bytes[JOYEER_UI_EVENT_BYTES];
+} JoyeerUiEventRecord;
+
+typedef struct JoyeerUiAppleWindow {
+    uint32_t slot_index;
+    uint32_t generation;
+    uint32_t flags;
+    uint32_t logical_width;
+    uint32_t logical_height;
+    uint32_t physical_width;
+    uint32_t physical_height;
+    float dpi_scale;
+    float safe_top;
+    float safe_right;
+    float safe_bottom;
+    float safe_left;
+    bool backgrounded;
+    bool closed;
+
+    void* native_window;     /* NSWindow* on macOS, UIWindow* on iOS */
+    void* native_view;       /* NSView* on macOS, UIView* on iOS */
+    void* metal_layer;       /* CAMetalLayer* (retained) */
+    void* offscreen_texture; /* id<MTLTexture> for hidden/headless windows */
+    uint32_t offscreen_width;
+    uint32_t offscreen_height;
+
+    JoyeerUiEventRecord events[JOYEER_UI_EVENT_QUEUE_CAP];
+    uint32_t event_head;
+    uint32_t event_count;
+    bool wake_pending;
+
+    int64_t completed_tasks[JOYEER_UI_TASK_QUEUE_CAP];
+    uint32_t task_head;
+    uint32_t task_count;
+} JoyeerUiAppleWindow;
+
+/* Shared macOS + iOS Metal renderer bridge (ui_sokol_metal.m). */
+bool joyeer_ui_internal_metal_acquire(void);
+void joyeer_ui_internal_metal_release(void);
+void* joyeer_ui_internal_metal_device(void);
+bool joyeer_ui_internal_metal_window_attach(JoyeerUiAppleWindow* win);
+void joyeer_ui_internal_metal_window_detach(JoyeerUiAppleWindow* win);
+int32_t joyeer_ui_internal_atlas_create(
+    uint32_t atlas_id, uint32_t width, uint32_t height, uint32_t format);
+int32_t joyeer_ui_internal_atlas_upload(
+    uint32_t atlas_id,
+    uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+    const uint8_t* pixels, int64_t pixels_len);
+int32_t joyeer_ui_internal_metal_submit(
+    JoyeerUiAppleWindow* win,
+    float clear_r, float clear_g, float clear_b, float clear_a,
+    const uint8_t* quads, int64_t quad_count,
+    const uint8_t* shadows, int64_t shadow_count,
+    const uint8_t* mono_sprites, int64_t mono_count,
+    const uint8_t* poly_sprites, int64_t poly_count);
+
+#endif /* __APPLE__ */
 
 #ifdef __cplusplus
 }

@@ -159,6 +159,7 @@ public struct AppOptions {
     public let softwareAdapter: Bool = false
     public let clearColor: Color = colorRgb8(r: 15, g: 19, b: 28)
     public let closeOnEscape: Bool = true
+    public let respectSafeArea: Bool = true
 }
 
 func enqueueCommand<A: Copyable>(command: Command<A>, queue: inout [A]): Void {
@@ -175,15 +176,294 @@ func enqueueCommand<A: Copyable>(command: Command<A>, queue: inout [A]): Void {
     }
 }
 
-// Runs a TEA desktop application with async `Command<Action>` and `AppTasks<Action>` support.
-// Uses 0%-CPU idle waiting (`timeoutMs = -1`) when quiescent and ~120fps ticks only while
-// retained hover transitions are actively interpolating.
-public func runApp<S, A: Copyable>(
+// Steppable TEA application driver shared across desktop (Win32 / AppKit) and mobile (UIKit).
+// Owns all noncopyable GPU/text/window resources and linear AppTasks cleanly (Decision 0049).
+public struct AppDriver<S, A: Copyable> {
+    let options: AppOptions
+    var window: Window
+    var textSys: TextSystem
+    let fonts: FontPalette
+    var state: S
+    var tasks: AppTasks<A>
+    var retained: RetainedTree
+    var actions: [A]
+    var pendingActions: [A]
+    var scene: Scene
+    var touch: TouchScrollState
+    var safeArea: Edges
+    var keyboardBottomInset: Float
+    var needsViewRebuild: Bool
+    var needsLayout: Bool
+    var needsPaint: Bool
+    var animating: Bool
+    var backgrounded: Bool
+    var lastFrameNs: UInt64
+    var running: Bool
+    let updateFn: (inout S, A, inout AppTasks<A>): Command<A>
+    let viewFn: (S): Element<A>
+
+    public func isRunning(): Bool {
+        return self.running
+    }
+
+    public func needsAnimationFrame(): Bool {
+        if self.backgrounded { return false }
+        return self.animating || self.needsViewRebuild || self.needsLayout || self.needsPaint
+    }
+
+    public func waitEvents(): Result<Bool, WindowError> {
+        let timeoutMs: Int32 = if self.needsAnimationFrame() { 8 } else { -1 }
+        return self.window.waitEvents(timeoutMs: timeoutMs)
+    }
+
+    public mutating func step(nowNs: UInt64): Bool {
+        if !self.running { return false }
+
+        // 1. Drain any completed background tasks without blocking.
+        var drainingTasks = true
+        while drainingTasks {
+            match self.window.pollCompletedTask() {
+                .Ok(.Some(taskId)) => {
+                    match &self.tasks.finishTask(taskId: taskId) {
+                        .Some(act) => { &self.pendingActions.append(element: act) },
+                        .None => {},
+                    }
+                },
+                .Ok(.None) => { drainingTasks = false },
+                .Err(_) => {
+                    drainingTasks = false
+                    &self.running = false
+                },
+            }
+        }
+
+        // 2. Drain OS / touch / lifecycle events queued since the last step.
+        var polling = true
+        while polling && self.running {
+            match self.window.pollEvent() {
+                .Ok(.Some(ev)) => {
+                    match ev {
+                        .CloseRequested(timestampNs: _) => { &self.running = false },
+                        .Resized(physicalWidth: _, physicalHeight: _, timestampNs: _) => {
+                            if self.options.respectSafeArea {
+                                match self.window.safeArea() {
+                                    .Ok(insets) => { &self.safeArea = insets },
+                                    .Err(_) => {},
+                                }
+                            }
+                            &self.needsLayout = true
+                            &self.needsPaint = true
+                        },
+                        .DpiChanged(dpiScale: _, physicalWidth: _, physicalHeight: _, timestampNs: _) => {
+                            &self.needsLayout = true
+                            &self.needsPaint = true
+                        },
+                        .SafeAreaChanged(timestampNs: _) => {
+                            if self.options.respectSafeArea {
+                                match self.window.safeArea() {
+                                    .Ok(insets) => { &self.safeArea = insets },
+                                    .Err(_) => {},
+                                }
+                                &self.needsLayout = true
+                                &self.needsPaint = true
+                            }
+                        },
+                        .AppLifecycle(state: life, timestampNs: _) => {
+                            match life {
+                                .Background => { &self.backgrounded = true },
+                                .Active => {
+                                    &self.backgrounded = false
+                                    &self.needsPaint = true
+                                },
+                                .Inactive => {},
+                                .MemoryWarning => {},
+                                .Other(_) => {},
+                            }
+                        },
+                        .KeyboardInsetsChanged(bottomInset: kb, durationMs: _, timestampNs: _) => {
+                            &self.keyboardBottomInset = kb
+                            &self.needsLayout = true
+                            &self.needsPaint = true
+                        },
+                        .MouseMove(x: mx, y: my, modifiers: _, timestampNs: _) => {
+                            if updateHover(tree: &self.retained, x: mx, y: my) {
+                                let still = stepTransitions(tree: &self.retained, dtMs: 0.0)
+                                &self.animating = still
+                                &self.needsPaint = true
+                            }
+                        },
+                        .MouseDown(x: mx, y: my, button: btn, modifiers: _, timestampNs: _) => {
+                            match btn {
+                                .Left => {
+                                    let hit = hitTest(tree: self.retained, x: mx, y: my)
+                                    if hit.actionIndex >= 0 && hit.actionIndex < self.actions.count {
+                                        &self.pendingActions.append(element: self.actions[hit.actionIndex])
+                                    }
+                                },
+                                _ => {},
+                            }
+                        },
+                        .MouseWheel(deltaX: _, deltaY: dy, modifiers: _, timestampNs: _) => {
+                            var scrollIdx = -1
+                            if self.retained.hoveredNode >= 0 && self.retained.hoveredNode < self.retained.nodes.count {
+                                var cur = self.retained.hoveredNode
+                                while cur >= 0 {
+                                    if self.retained.nodes[cur].isScrollView {
+                                        scrollIdx = cur
+                                        break
+                                    }
+                                    cur = self.retained.nodes[cur].parentIdx
+                                }
+                            }
+                            if scrollIdx >= 0 {
+                                let effSafe = self.effectiveSafeArea()
+                                let r = self.retained.nodes[scrollIdx].paintRect
+                                if scrollAt(tree: &self.retained, x: r.x + 1.0, y: r.y + 1.0, deltaY: dy, safeArea: effSafe) {
+                                    &self.needsPaint = true
+                                }
+                            }
+                        },
+                        .TouchBegan(touchId: tid, x: tx, y: ty, timestampNs: ts) => {
+                            touchBegan(touch: &self.touch, tree: self.retained, touchId: tid, x: tx, y: ty, timestampNs: ts)
+                        },
+                        .TouchMoved(touchId: tid, x: tx, y: ty, timestampNs: ts) => {
+                            let effSafe = self.effectiveSafeArea()
+                            if touchMoved(touch: &self.touch, tree: &self.retained, touchId: tid, x: tx, y: ty, timestampNs: ts, safeArea: effSafe) {
+                                &self.needsPaint = true
+                            }
+                        },
+                        .TouchEnded(touchId: tid, x: tx, y: ty, timestampNs: _) => {
+                            let actIdx = touchEnded(touch: &self.touch, tree: self.retained, touchId: tid, x: tx, y: ty)
+                            if actIdx >= 0 && actIdx < self.actions.count {
+                                &self.pendingActions.append(element: self.actions[actIdx])
+                            }
+                            if self.touch.kineticScrollNodeIdx >= 0 {
+                                &self.animating = true
+                            }
+                        },
+                        .TouchCancelled(touchId: tid, x: _, y: _, timestampNs: _) => {
+                            touchCancelled(touch: &self.touch, touchId: tid)
+                        },
+                        .KeyDown(keyCode: kc, isRepeat: _, modifiers: _, timestampNs: _) => {
+                            if self.options.closeOnEscape && kc == 27 {
+                                &self.running = false
+                            }
+                        },
+                        .WakeUp(timestampNs: _) => {},
+                        .MouseUp(x: _, y: _, button: _, modifiers: _, timestampNs: _) => {},
+                        .KeyUp(keyCode: _, modifiers: _, timestampNs: _) => {},
+                        .TextInput(codepoint: _, modifiers: _, timestampNs: _) => {},
+                        .FocusChanged(focused: _, timestampNs: _) => {},
+                    }
+                },
+                .Ok(.None) => { polling = false },
+                .Err(_) => {
+                    polling = false
+                    &self.running = false
+                },
+            }
+        }
+        if !self.running { return false }
+
+        // 3. Process queued TEA actions until quiescent.
+        var actIdx = 0
+        while actIdx < self.pendingActions.count {
+            let cmd = (self.updateFn)(&self.state, self.pendingActions[actIdx], &self.tasks)
+            enqueueCommand(command: cmd, queue: &self.pendingActions)
+            &self.needsViewRebuild = true
+            actIdx += 1
+        }
+        if self.pendingActions.count > 0 {
+            &self.pendingActions = []
+        }
+
+        // 4. Reconcile declarative view tree against retained arena when state changed.
+        if self.needsViewRebuild {
+            let element = (self.viewFn)(self.state)
+            reconcile(tree: &self.retained, root: element, actions: &self.actions)
+            &self.needsViewRebuild = false
+            &self.needsLayout = true
+            &self.needsPaint = true
+        }
+
+        // 5. Advance 120fps hover transitions and kinetic touch scrolling.
+        let dtNs: UInt64 = if nowNs >= self.lastFrameNs { nowNs - self.lastFrameNs } else { 0 }
+        let dtMs = ((dtNs as Float) / 1000000.0)
+        &self.lastFrameNs = nowNs
+        let effSafe = self.effectiveSafeArea()
+        var stillAnimating = false
+        if self.animating {
+            if stepTransitions(tree: &self.retained, dtMs: dtMs) {
+                stillAnimating = true
+                &self.needsPaint = true
+            }
+            if stepKineticScroll(touch: &self.touch, tree: &self.retained, dtMs: dtMs, safeArea: effSafe) {
+                stillAnimating = true
+                &self.needsPaint = true
+            }
+            &self.animating = stillAnimating
+        }
+
+        // 6. Layout and paint when dirty and foregrounded.
+        if !self.backgrounded && (self.needsLayout || self.needsPaint) {
+            match self.window.metrics() {
+                .Ok(m) => {
+                    let lw = m.logicalWidth as Float
+                    let lh = m.logicalHeight as Float
+                    let dpi = m.dpiScale
+                    if self.needsLayout {
+                        layoutRetainedTree(
+                            tree: &self.retained,
+                            textSys: &self.textSys,
+                            fonts: self.fonts,
+                            availableWidth: lw,
+                            availableHeight: lh,
+                            dpiScale: dpi,
+                            safeArea: effSafe)
+                        &self.needsLayout = false
+                    }
+                    &self.scene.clear()
+                    paintRetainedTree(
+                        tree: self.retained,
+                        window: self.window,
+                        textSys: &self.textSys,
+                        fonts: self.fonts,
+                        scene: &self.scene,
+                        dpiScale: dpi)
+                    let _sub = self.scene.submit(window: self.window, clearColor: self.options.clearColor)
+                    &self.needsPaint = false
+                },
+                .Err(_) => { &self.running = false },
+            }
+        }
+        return self.running
+    }
+
+    func effectiveSafeArea(): Edges {
+        if !self.options.respectSafeArea {
+            return zeroEdges()
+        }
+        let bottom = maxFloat(a: self.safeArea.bottom, b: self.keyboardBottomInset)
+        return Edges(
+            top: self.safeArea.top,
+            right: self.safeArea.right,
+            bottom: bottom,
+            left: self.safeArea.left)
+    }
+
+    public consuming func shutdown(): Void {
+        consume self.tasks.shutdown()
+        consume self.textSys.close()
+        consume self.window.close()
+    }
+}
+
+public func createAppDriver<S, A: Copyable>(
     options: AppOptions,
     initialState: consuming S,
     initialCommand: Command<A> = .None,
     update: (inout S, A, inout AppTasks<A>): Command<A>,
-    view: (S): Element<A>): Result<Void, WindowError> {
+    view: (S): Element<A>): Result<AppDriver<S, A>, WindowError> {
     var window = openWindow(options: WindowOptions(
         title: options.title,
         logicalWidth: options.width,
@@ -210,189 +490,68 @@ public func runApp<S, A: Copyable>(
         },
     }
 
-    var state = consume initialState
-    var tasks: AppTasks<A> = newAppTasks(wake: window.wakeHandle())
-    var retained = newRetainedTree()
-    var actions: [A] = []
-    var pendingActions: [A] = []
-    enqueueCommand(command: initialCommand, queue: &pendingActions)
-
-    var scene = newScene()
-    var needsViewRebuild = true
-    var needsLayout = true
-    var needsPaint = true
-    var animating = false
-    var lastFrameNs = UI.PlatformHAL.monotonicNanoseconds()
-    var running = true
-
-    while running {
-        // 1. Drain any completed background tasks without blocking.
-        var drainingTasks = true
-        while drainingTasks {
-            match window.pollCompletedTask() {
-                .Ok(.Some(taskId)) => {
-                    match &tasks.finishTask(taskId: taskId) {
-                        .Some(act) => { &pendingActions.append(element: act) },
-                        .None => {},
-                    }
-                },
-                .Ok(.None) => { drainingTasks = false },
-                .Err(_) => {
-                    drainingTasks = false
-                    running = false
-                },
-            }
-        }
-
-        // 2. Process queued TEA actions until quiescent.
-        var actIdx = 0
-        while actIdx < pendingActions.count {
-            let cmd = update(&state, pendingActions[actIdx], &tasks)
-            enqueueCommand(command: cmd, queue: &pendingActions)
-            needsViewRebuild = true
-            actIdx += 1
-        }
-        if pendingActions.count > 0 {
-            pendingActions = []
-        }
-
-        // 3. Reconcile declarative view tree against retained arena when state changed.
-        if needsViewRebuild {
-            let element = view(state)
-            reconcile(tree: &retained, root: element, actions: &actions)
-            needsViewRebuild = false
-            needsLayout = true
-            needsPaint = true
-        }
-
-        // 4. Advance 120fps hover transitions when animating.
-        let nowNs = UI.PlatformHAL.monotonicNanoseconds()
-        let dtNs: UInt64 = if nowNs >= lastFrameNs { nowNs - lastFrameNs } else { 0 }
-        let dtMs = ((dtNs as Float) / 1000000.0)
-        lastFrameNs = nowNs
-        if animating {
-            let stillAnimating = stepTransitions(tree: &retained, dtMs: dtMs)
-            animating = stillAnimating
-            needsPaint = true
-        }
-
-        // 5. Layout and paint when dirty.
-        if needsLayout || needsPaint {
-            match window.metrics() {
-                .Ok(m) => {
-                    let lw = m.logicalWidth as Float
-                    let lh = m.logicalHeight as Float
-                    let dpi = m.dpiScale
-                    if needsLayout {
-                        layoutRetainedTree(
-                            tree: &retained,
-                            textSys: &textSys,
-                            fonts: fonts,
-                            availableWidth: lw,
-                            availableHeight: lh,
-                            dpiScale: dpi)
-                        needsLayout = false
-                    }
-                    &scene.clear()
-                    paintRetainedTree(
-                        tree: retained,
-                        window: window,
-                        textSys: &textSys,
-                        fonts: fonts,
-                        scene: &scene,
-                        dpiScale: dpi)
-                    let _sub = scene.submit(window: window, clearColor: options.clearColor)
-                    needsPaint = false
-                },
-                .Err(_) => { running = false },
-            }
-        }
-
-        if !running { break }
-
-        // 6. Block at 0% CPU when idle, or ~8ms (~120fps) while transitions are interpolating.
-        let timeoutMs: Int32 = if animating { 8 } else { -1 }
-        match window.waitEvents(timeoutMs: timeoutMs) {
-            .Ok(_) => {},
-            .Err(_) => { break },
-        }
-
-        // 7. Drain OS events.
-        var polling = true
-        while polling {
-            match window.pollEvent() {
-                .Ok(.Some(ev)) => {
-                    match ev {
-                        .CloseRequested(timestampNs: _) => { running = false },
-                        .Resized(physicalWidth: _, physicalHeight: _, timestampNs: _) => {
-                            needsLayout = true
-                            needsPaint = true
-                        },
-                        .DpiChanged(dpiScale: _, physicalWidth: _, physicalHeight: _, timestampNs: _) => {
-                            needsLayout = true
-                            needsPaint = true
-                        },
-                        .MouseMove(x: mx, y: my, modifiers: _, timestampNs: _) => {
-                            if updateHover(tree: &retained, x: mx, y: my) {
-                                let still = stepTransitions(tree: &retained, dtMs: 0.0)
-                                animating = still
-                                needsPaint = true
-                            }
-                        },
-                        .MouseDown(x: mx, y: my, button: btn, modifiers: _, timestampNs: _) => {
-                            match btn {
-                                .Left => {
-                                    let hit = hitTest(tree: retained, x: mx, y: my)
-                                    if hit.actionIndex >= 0 && hit.actionIndex < actions.count {
-                                        &pendingActions.append(element: actions[hit.actionIndex])
-                                    }
-                                },
-                                _ => {},
-                            }
-                        },
-                        .MouseWheel(deltaX: _, deltaY: dy, modifiers: _, timestampNs: _) => {
-                            // Wheel scrolls the ScrollView currently under the hovered cursor or root scroll.
-                            var scrollIdx = -1
-                            if retained.hoveredNode >= 0 && retained.hoveredNode < retained.nodes.count {
-                                var cur = retained.hoveredNode
-                                while cur >= 0 {
-                                    if retained.nodes[cur].isScrollView {
-                                        scrollIdx = cur
-                                        break
-                                    }
-                                    cur = retained.nodes[cur].parentIdx
-                                }
-                            }
-                            if scrollIdx >= 0 {
-                                let r = retained.nodes[scrollIdx].paintRect
-                                if scrollAt(tree: &retained, x: r.x + 1.0, y: r.y + 1.0, deltaY: dy) {
-                                    needsPaint = true
-                                }
-                            }
-                        },
-                        .KeyDown(keyCode: kc, isRepeat: _, modifiers: _, timestampNs: _) => {
-                            if options.closeOnEscape && kc == 27 {
-                                running = false
-                            }
-                        },
-                        .WakeUp(timestampNs: _) => {},
-                        .MouseUp(x: _, y: _, button: _, modifiers: _, timestampNs: _) => {},
-                        .KeyUp(keyCode: _, modifiers: _, timestampNs: _) => {},
-                        .TextInput(codepoint: _, modifiers: _, timestampNs: _) => {},
-                        .FocusChanged(focused: _, timestampNs: _) => {},
-                    }
-                },
-                .Ok(.None) => { polling = false },
-                .Err(_) => {
-                    polling = false
-                    running = false
-                },
-            }
+    var safeArea = zeroEdges()
+    if options.respectSafeArea {
+        match window.safeArea() {
+            .Ok(insets) => { safeArea = insets },
+            .Err(_) => {},
         }
     }
 
-    consume tasks.shutdown()
-    consume textSys.close()
-    consume window.close()
+    var tasks: AppTasks<A> = newAppTasks(wake: window.wakeHandle())
+    var pendingActions: [A] = []
+    enqueueCommand(command: initialCommand, queue: &pendingActions)
+
+    return .Ok(AppDriver(
+        options: options,
+        window: consume window,
+        textSys: consume textSys,
+        fonts: fonts,
+        state: consume initialState,
+        tasks: consume tasks,
+        retained: newRetainedTree(),
+        actions: [],
+        pendingActions: pendingActions,
+        scene: newScene(),
+        touch: newTouchScrollState(),
+        safeArea: safeArea,
+        keyboardBottomInset: 0.0,
+        needsViewRebuild: true,
+        needsLayout: true,
+        needsPaint: true,
+        animating: false,
+        backgrounded: false,
+        lastFrameNs: UI.PlatformHAL.monotonicNanoseconds(),
+        running: true,
+        updateFn: update,
+        viewFn: view))
+}
+
+// Runs a TEA application with async `Command<Action>` and `AppTasks<Action>` support.
+// Works identically on desktop (Win32 / AppKit) and iOS/iPadOS (UIKit).
+public func runApp<S, A: Copyable>(
+    options: AppOptions,
+    initialState: consuming S,
+    initialCommand: Command<A> = .None,
+    update: (inout S, A, inout AppTasks<A>): Command<A>,
+    view: (S): Element<A>): Result<Void, WindowError> {
+    var driver = createAppDriver(
+        options: options,
+        initialState: consume initialState,
+        initialCommand: initialCommand,
+        update: update,
+        view: view)?
+
+    while driver.isRunning() {
+        if !&driver.step(nowNs: UI.PlatformHAL.monotonicNanoseconds()) {
+            break
+        }
+        match driver.waitEvents() {
+            .Ok(_) => {},
+            .Err(_) => { break },
+        }
+    }
+
+    consume driver.shutdown()
     return .Ok(())
 }

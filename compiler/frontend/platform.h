@@ -17,6 +17,7 @@ enum class TargetPlatform {
     windows,
     linux,
     macos,
+    ios,
 };
 
 // The platform this compiler was built for; the backend generates code only

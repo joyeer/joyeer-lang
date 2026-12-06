@@ -351,4 +351,147 @@ TEST(ModuleArgumentsTest, TerminatesOptionParsingBeforeNamedSourceList) {
     EXPECT_EQ(arguments->sourceFiles.size(), 2u);
 }
 
+// spec: 11-annotations.md §11.5
+TEST(ModuleArgumentsTest, ParsesTargetTriplesAndNormalizesVersions) {
+    struct Case {
+        const char* input;
+        joyeer::semantic::TargetPlatform platform;
+        const char* normalizedPrefix;
+    };
+    for (const auto& item : {
+            Case {"arm64-apple-ios", joyeer::semantic::TargetPlatform::ios, "arm64-apple-ios17.0"},
+            Case {"aarch64-apple-ios17", joyeer::semantic::TargetPlatform::ios, "arm64-apple-ios17.0"},
+            Case {"arm64-apple-ios16.4", joyeer::semantic::TargetPlatform::ios, "arm64-apple-ios16.4"},
+            Case {"arm64-apple-ios-simulator", joyeer::semantic::TargetPlatform::ios, "arm64-apple-ios17.0-simulator"},
+            Case {"aarch64-apple-ios18.2-simulator", joyeer::semantic::TargetPlatform::ios, "arm64-apple-ios18.2-simulator"},
+            Case {"arm64-apple-macos", joyeer::semantic::TargetPlatform::macos, "arm64-apple-macosx"},
+            Case {"arm64-apple-macosx14.0", joyeer::semantic::TargetPlatform::macos, "arm64-apple-macosx14.0"},
+            Case {"x86_64-pc-windows-msvc", joyeer::semantic::TargetPlatform::windows, "x86_64-pc-windows-msvc"},
+            Case {"aarch64-unknown-linux-gnu", joyeer::semantic::TargetPlatform::linux, "aarch64-unknown-linux-gnu"},
+            Case {"x86_64-unknown-linux-musl", joyeer::semantic::TargetPlatform::linux, "x86_64-unknown-linux-musl"},
+        }) {
+        Diagnostics diagnostics;
+        const auto arguments = parseArguments(diagnostics, {
+            "joyeer", "--target", item.input, source().string(),
+        });
+        ASSERT_FALSE(diagnostics.hasFailure()) << item.input;
+        EXPECT_TRUE(arguments->accepted) << item.input;
+        EXPECT_EQ(arguments->targetPlatform, item.platform) << item.input;
+        EXPECT_TRUE(arguments->targetTriple.starts_with(item.normalizedPrefix))
+                << item.input << " -> " << arguments->targetTriple;
+    }
+}
+
+// spec: 11-annotations.md §11.5
+TEST(ModuleArgumentsTest, RejectsInvalidDuplicateOrUnsupportedTargets) {
+    for (const auto& values : std::vector<std::vector<std::string>> {
+            {"joyeer", "--target"},
+            {"joyeer", "--target", "-O0", source().string()},
+            {"joyeer", "--target", "arm64-apple-darwin", source().string()},
+            {"joyeer", "--target", "arm64-apple-ios15.9", source().string()},
+            {"joyeer", "--target", "arm64-apple-ios65536", source().string()},
+            {"joyeer", "--target", "arm64-apple-ios17.256", source().string()},
+            {"joyeer", "--target", "arm64-apple-ios017.0", source().string()},
+            {"joyeer", "--target", "arm64-apple-ios17.0.1.2", source().string()},
+            {"joyeer", "--target", "arm64-apple-ios0", source().string()},
+            {"joyeer", "--target", "arm64-apple-iosabc", source().string()},
+            {"joyeer", "--target", "arm64-apple-ios17.", source().string()},
+            {"joyeer", "--target", "arm64-apple-ios17.0-macabi", source().string()},
+            {"joyeer", "--target", "x86_64-apple-ios17.0", source().string()},
+            {"joyeer", "--target", "x86_64-apple-ios17.0-simulator", source().string()},
+            {"joyeer", "--target", "arm64-apple-tvos17.0", source().string()},
+            {"joyeer", "--target", "arm64-apple-watchos10.0", source().string()},
+            {"joyeer", "--target", "arm64-apple-xros1.0", source().string()},
+            {"joyeer", "--target", "i386-pc-windows-msvc", source().string()},
+            {"joyeer", "--target", "arm64-apple-ios17.0", "--target", "arm64-apple-ios17.0", source().string()},
+            {"joyeer", "--target", "arm64-apple-ios17.0", "-o", "app-out", source().string()},
+            {"joyeer", "--target", "arm64-apple-ios17.0-simulator", "-o", "app-out", source().string()},
+        }) {
+        Diagnostics diagnostics;
+        const auto arguments = parseArguments(diagnostics, values);
+        EXPECT_FALSE(arguments->accepted);
+        EXPECT_TRUE(std::any_of(diagnostics.errors.begin(), diagnostics.errors.end(),
+                [](const auto& error) { return error.code == "driver.unsupported-target-platform"; }));
+    }
+}
+
+TEST(ModuleArgumentsTest, AcceptsEmitObjectAndRejectsConflictingOutputModesAndLinkInputs) {
+    {
+        Diagnostics diagnostics;
+        const auto arguments = parseArguments(diagnostics, {
+            "joyeer", "--emit-object", "app.o", source().string(),
+        });
+        ASSERT_FALSE(diagnostics.hasFailure());
+        EXPECT_TRUE(arguments->accepted);
+        EXPECT_EQ(arguments->outputMode, joyeer::OutputMode::object);
+    }
+    for (const auto& values : std::vector<std::vector<std::string>> {
+            {"joyeer", "-o", "a", "--emit-object", "b.o", source().string()},
+            {"joyeer", "--emit-object", "a.o", "--emit-llvm", "b.ll", source().string()},
+            {"joyeer", "--emit-object", "a.o", "--emit-object", "b.o", source().string()},
+            {"joyeer", "-o", "a", "-o", "b", source().string()},
+            {"joyeer", "--module-name", "app", "--runtime-module", "app",
+             "--emit-object", "a.o", "--emit-runtime-object", "b.o", source().string()},
+            {"joyeer", "--module-name", "app", "--runtime-module", "app",
+             "-o", "a", "--emit-runtime-object", "b.o", source().string()},
+        }) {
+        Diagnostics diagnostics;
+        const auto arguments = parseArguments(diagnostics, values);
+        EXPECT_FALSE(arguments->accepted);
+        EXPECT_TRUE(std::any_of(diagnostics.errors.begin(), diagnostics.errors.end(),
+                [](const auto& error) { return error.code == "driver.conflicting-output-modes"; }));
+    }
+    // `--emit-object` is orthogonal to `--runtime-module` (spec §19.1).
+    {
+        Diagnostics diagnostics;
+        const auto arguments = parseArguments(diagnostics, {
+            "joyeer", "--module-name", "app", "--runtime-module", "app",
+            "--emit-object", "app.o", source().string(),
+        });
+        EXPECT_FALSE(diagnostics.hasFailure());
+        EXPECT_TRUE(arguments->accepted);
+        EXPECT_EQ(arguments->outputMode, joyeer::OutputMode::object);
+    }
+    for (const auto& values : std::vector<std::vector<std::string>> {
+            {"joyeer", "--emit-object", "app.o", "--link-library", source("ir_test.cpp").string(), source().string()},
+            {"joyeer", "--emit-object", "app.o", "--link-lib", "foo", source().string()},
+            {"joyeer", "--emit-object", "app.o", "--link-path", source().parent_path().string(), source().string()},
+        }) {
+        Diagnostics diagnostics;
+        const auto arguments = parseArguments(diagnostics, values);
+        EXPECT_FALSE(arguments->accepted);
+        EXPECT_TRUE(std::any_of(diagnostics.errors.begin(), diagnostics.errors.end(),
+                [](const auto& error) { return error.code == "driver.native-library-error"; }));
+    }
+}
+
+TEST(ModuleArgumentsTest, SelectsDebugFormatByTargetRegardlessOfFlagOrder) {
+    for (const auto& values : std::vector<std::vector<std::string>> {
+            {"joyeer", "-gfull", "--target", "x86_64-pc-windows-msvc", source().string()},
+            {"joyeer", "--target", "x86_64-pc-windows-msvc", "-gfull", source().string()},
+        }) {
+        Diagnostics diagnostics;
+        const auto arguments = parseArguments(diagnostics, values);
+        ASSERT_FALSE(diagnostics.hasFailure());
+        EXPECT_EQ(arguments->debugInfo.format, joyeer::DebugInfoFormat::codeView);
+    }
+    for (const auto& values : std::vector<std::vector<std::string>> {
+            {"joyeer", "-gfull", "--target", "arm64-apple-ios17.0", source().string()},
+            {"joyeer", "--target", "arm64-apple-ios17.0", "-gfull", source().string()},
+        }) {
+        Diagnostics diagnostics;
+        const auto arguments = parseArguments(diagnostics, values);
+        ASSERT_FALSE(diagnostics.hasFailure());
+        EXPECT_EQ(arguments->debugInfo.format, joyeer::DebugInfoFormat::dwarf);
+    }
+    {
+        Diagnostics diagnostics;
+        const auto arguments = parseArguments(diagnostics, {
+            "joyeer", "-gcodeview", "--target", "arm64-apple-ios17.0", source().string(),
+        });
+        EXPECT_FALSE(arguments->accepted);
+        EXPECT_TRUE(diagnostics.hasFailure());
+    }
+}
+
 } // namespace

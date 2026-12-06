@@ -112,16 +112,23 @@ void Builder::emitFunction(const ir::Function& function) {
 
 void Builder::emitNativeExport(const ir::Function& function) {
     auto* entry = declareNativeFunction(function);
-    builder.SetCurrentDebugLocation(nullptr);
+    auto* target = functions.at(function.id);
+    if (target->hasInternalLinkage()) {
+        artificialWrapperDebug(entry, function.debugLocation.has_value() ? function.debugLocation->span.sourceId : 0u);
+    } else {
+        builder.SetCurrentDebugLocation(nullptr);
+    }
     builder.SetInsertPoint(llvm::BasicBlock::Create(context(), "entry", entry));
     std::vector<llvm::Value*> arguments;
     for (auto& argument : entry->args()) arguments.push_back(&argument);
     // The exported C entry is separate from Joyeer's internal calling
     // convention, even when the first scalar slice needs no conversions.
-    auto* result = builder.CreateCall(functions.at(function.id), arguments);
+    auto* result = builder.CreateCall(target, arguments);
     if (type(function.resultType).kind == typing::TypeKind::never) builder.CreateUnreachable();
     else if (function.returnsValue) builder.CreateRet(result);
     else builder.CreateRetVoid();
+    subprogram = nullptr;
+    builder.SetCurrentDebugLocation(nullptr);
 }
 
 bool Builder::emitInstruction(const ir::Instruction& instruction) {
@@ -728,14 +735,24 @@ void Builder::emitEntry() {
     auto* wrapper = llvm::Function::Create(llvm::FunctionType::get(builder.getInt64Ty(), {pointer()}, false),
             llvm::GlobalValue::ExternalLinkage, "joyeer_main", module());
     wrapper->getArg(0)->setName("args");
+    auto* target = functions.at(entry->id);
+    if (target->hasInternalLinkage()) {
+        // Internalized `main` (e.g. `--emit-object`) can be inlined into `joyeer_main` at -O1+;
+        // an artificial subprogram preserves all inlined DWARF locations and variable records.
+        artificialWrapperDebug(wrapper, entry->debugLocation.has_value() ? entry->debugLocation->span.sourceId : 0u);
+    } else {
+        builder.SetCurrentDebugLocation(nullptr);
+    }
     builder.SetInsertPoint(llvm::BasicBlock::Create(context(), "entry", wrapper));
     if (arguments) {
         auto* value = builder.CreateLoad(llvmType(entry->parameters[0].value.type), wrapper->getArg(0), "arguments");
-        builder.CreateRet(builder.CreateCall(functions.at(entry->id), {value}, "status"));
+        builder.CreateRet(builder.CreateCall(target, {value}, "status"));
     } else {
-        builder.CreateCall(functions.at(entry->id));
+        builder.CreateCall(target);
         builder.CreateRet(integer(0));
     }
+    subprogram = nullptr;
+    builder.SetCurrentDebugLocation(nullptr);
     hasEntryPoint = true;
 }
 

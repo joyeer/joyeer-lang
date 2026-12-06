@@ -145,12 +145,30 @@ void Builder::functionDebug(const ir::Function& function) {
     const auto [line, column] = position(span);
     static_cast<void>(column);
     auto flags = llvm::DISubprogram::SPFlagDefinition;
+    if (activeFunction->hasInternalLinkage()) flags |= llvm::DISubprogram::SPFlagLocalToUnit;
     if (options.optimizationLevel != OptimizationLevel::O0) flags |= llvm::DISubprogram::SPFlagOptimized;
     subprogram = debug->createFunction(debugFiles.at(span.sourceId), function.name,
             activeFunction->getName(), debugFiles.at(span.sourceId), line, signatureType,
             line, llvm::DINode::FlagZero, flags);
     activeFunction->setSubprogram(subprogram);
     if (function.debugScope.has_value()) debugScopes.emplace(*function.debugScope, subprogram);
+}
+
+void Builder::artificialWrapperDebug(llvm::Function* wrapper, uint32_t sourceId) {
+    subprogram = nullptr;
+    builder.SetCurrentDebugLocation(nullptr);
+    if (!debug) return;
+    const auto fileIndex = sourceId < debugFiles.size() ? sourceId : 0u;
+    std::vector<llvm::Metadata*> signature;
+    auto* signatureType = debug->createSubroutineType(debug->getOrCreateTypeArray(signature));
+    auto flags = llvm::DISubprogram::SPFlagDefinition;
+    if (wrapper->hasInternalLinkage()) flags |= llvm::DISubprogram::SPFlagLocalToUnit;
+    if (options.optimizationLevel != OptimizationLevel::O0) flags |= llvm::DISubprogram::SPFlagOptimized;
+    subprogram = debug->createFunction(debugFiles.at(fileIndex), wrapper->getName(),
+            wrapper->getName(), debugFiles.at(fileIndex), 0, signatureType, 0,
+            llvm::DINode::FlagArtificial, flags);
+    wrapper->setSubprogram(subprogram);
+    builder.SetCurrentDebugLocation(llvm::DILocation::get(context(), 0, 0, subprogram));
 }
 
 void Builder::ownershipDebug(ir::TypeId id) {

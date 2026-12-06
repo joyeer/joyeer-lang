@@ -5,85 +5,85 @@ private let solSocket: Int32 = 0xffff
 private let addressBytes: Int = 16
 private let eventBytes: Int = 48
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "socket")
 private func socketP(family: Int32, kind: Int32, proto: Int32): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "bind", pointer: "address")
 private func bindP(socket: Int32, address: [UInt8], length: UInt32): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "listen")
 private func listenP(socket: Int32, backlog: Int32): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "accept")
 private func acceptP(socket: Int32, address: Int, length: Int): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "connect", pointer: "address")
 private func connectP(socket: Int32, address: [UInt8], length: UInt32): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "getsockname", pointer: "address", pointer: "length")
 private func nameP(socket: Int32, address: inout [UInt8], length: inout [UInt8]): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "setsockopt", pointer: "value")
 private func setSocketOptionP(socket: Int32, level: Int32, option: Int32, value: [UInt8], length: UInt32): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "getsockopt", pointer: "value", pointer: "length")
 private func getSocketOptionP(socket: Int32, level: Int32, option: Int32, value: inout [UInt8],
     length: inout [UInt8]): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "joyeer_intrinsic_darwin_fcntl_int")
 func controlP(descriptor: Int32, command: Int32, argument: Int32): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "recv", pointer: "buffer")
 private func receiveP(socket: Int32, buffer: inout [UInt8], count: Int, flags: Int32): Int
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "send", pointer: "buffer")
 private func sendP(socket: Int32, buffer: [UInt8], count: Int, flags: Int32): Int
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "poll", pointer: "fds")
 private func pollP(fds: inout [UInt8], count: UInt32, timeout: Int32): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "close")
 private func closeSocketP(descriptor: Int32): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "kqueue")
 private func kqueueP(): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "kevent64")
 private func keventP(queue: Int32, changes: Int, changeCount: Int32, events: Int, eventCount: Int32,
     flags: UInt32, timeout: Int): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "joyeer_intrinsic_address_of", pointer: "bytes")
 private func bufferAddress(bytes: inout [UInt8]): Int
 
-@platform(macos)
+@platform(darwin)
 private func outcome(status: Int): Int {
     if status < 0 { return 0 - (cErrno() as Int) }
     return status
 }
 
-@platform(macos)
+@platform(darwin)
 func networkInvalidCode(): Int { return 22 }
 
-@platform(macos)
+@platform(darwin)
 func networkTimeoutCode(): Int { return 60 }
 
-@platform(macos)
+@platform(darwin)
 func classifyNetworkError(code: Int): NetworkError {
     if code == 22 { return .InvalidInput(code) }
     if code == 48 { return .AddressInUse(code) }
@@ -96,7 +96,7 @@ func classifyNetworkError(code: Int): NetworkError {
 }
 
 // Darwin's sockaddr_in starts with the length byte, unlike Linux and Winsock.
-@platform(macos)
+@platform(darwin)
 private func socketAddress(address: Int, port: Int): [UInt8] {
     var bytes = zeroBuffer(count: addressBytes)
     &bytes[0] = addressBytes as UInt8
@@ -110,7 +110,7 @@ private func socketAddress(address: Int, port: Int): [UInt8] {
     return bytes
 }
 
-@platform(macos)
+@platform(darwin)
 private func setCloseOnExec(handle: Int): Int {
     // F_SETFD, FD_CLOEXEC. Darwin has no SOCK_CLOEXEC bit on socket/accept.
     var status = 0 - interrupted
@@ -120,14 +120,14 @@ private func setCloseOnExec(handle: Int): Int {
     return status
 }
 
-@platform(macos)
+@platform(darwin)
 private func setSocketFlag(handle: Int, option: Int32): Int {
     let one: [UInt8] = [1, 0, 0, 0]
     return outcome(status: setSocketOptionP(socket: handle as Int32, level: solSocket,
         option: option, value: one, length: 4) as Int)
 }
 
-@platform(macos)
+@platform(darwin)
 private func configureSocket(handle: Int, accepted: Bool): Int {
     var status = setCloseOnExec(handle: handle)
     if status >= 0 { status = setSocketFlag(handle: handle, option: 0x1022) }  // SO_NOSIGPIPE
@@ -140,14 +140,14 @@ private func configureSocket(handle: Int, accepted: Bool): Int {
     return handle
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeTcpOpen(): Int {
     let handle = outcome(status: socketP(family: 2, kind: 1, proto: 6) as Int)
     if handle < 0 { return handle }
     return configureSocket(handle: handle, accepted: false)
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeTcpPrepareListener(handle: Int): Int {
     let reused = setSocketFlag(handle: handle, option: 4)  // SO_REUSEADDR
     if reused < 0 { return reused }
@@ -155,19 +155,19 @@ func nativeTcpPrepareListener(handle: Int): Int {
     return nativeTcpSetNonblocking(handle: handle, enabled: true)
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeTcpBind(handle: Int, address: Int, port: Int): Int {
     let name = socketAddress(address: address, port: port)
     return outcome(status: bindP(socket: handle as Int32, address: name, length: addressBytes as UInt32) as Int)
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeTcpListen(handle: Int, backlog: Int): Int {
     let limit = if backlog > 2147483647 { 2147483647 } else { backlog }
     return outcome(status: listenP(socket: handle as Int32, backlog: limit as Int32) as Int)
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeTcpAccept(handle: Int): Int {
     var accepted = 0 - interrupted
     while accepted == 0 - interrupted {
@@ -177,13 +177,13 @@ func nativeTcpAccept(handle: Int): Int {
     return configureSocket(handle: accepted, accepted: true)
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeTcpConnect(handle: Int, address: Int, port: Int): Int {
     let name = socketAddress(address: address, port: port)
     return outcome(status: connectP(socket: handle as Int32, address: name, length: addressBytes as UInt32) as Int)
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeTcpPort(handle: Int): Int {
     var name = zeroBuffer(count: addressBytes)
     var length: [UInt8] = [16, 0, 0, 0]
@@ -192,7 +192,7 @@ func nativeTcpPort(handle: Int): Int {
     return ((name[2] as Int) << 8) | (name[3] as Int)
 }
 
-@platform(macos)
+@platform(darwin)
 private func recvWithFlags(handle: Int, buffer: inout [UInt8], count: Int, flags: Int32): Int {
     var received = 0 - interrupted
     while received == 0 - interrupted {
@@ -201,17 +201,17 @@ private func recvWithFlags(handle: Int, buffer: inout [UInt8], count: Int, flags
     return received
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeTcpReceive(handle: Int, buffer: inout [UInt8], count: Int): Int {
     return recvWithFlags(handle: handle, buffer: &buffer, count: count, flags: 0)
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeTcpReceiveNonblocking(handle: Int, buffer: inout [UInt8], count: Int): Int {
     return recvWithFlags(handle: handle, buffer: &buffer, count: count, flags: 0x80)  // MSG_DONTWAIT
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeTcpSend(handle: Int, buffer: [UInt8], count: Int, retry: Bool): Int {
     var sent = outcome(status: sendP(socket: handle as Int32, buffer: buffer, count: count, flags: 0))
     while retry && sent == 0 - interrupted {
@@ -220,13 +220,13 @@ func nativeTcpSend(handle: Int, buffer: [UInt8], count: Int, retry: Bool): Int {
     return sent
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeTcpClose(handle: Int): Int {
     return outcome(status: closeSocketP(descriptor: handle as Int32) as Int)
 }
 
 // Both pollfd and kevent64_s use little-endian scalar fields on Apple silicon.
-@platform(macos)
+@platform(darwin)
 private func putInteger(bytes: inout [UInt8], offset: Int, width: Int, value: Int) {
     var index = 0
     while index < width {
@@ -235,7 +235,7 @@ private func putInteger(bytes: inout [UInt8], offset: Int, width: Int, value: In
     }
 }
 
-@platform(macos)
+@platform(darwin)
 private func readInteger(bytes: [UInt8], offset: Int, width: Int): Int {
     var value = 0
     var index = width
@@ -246,7 +246,7 @@ private func readInteger(bytes: [UInt8], offset: Int, width: Int): Int {
     return value
 }
 
-@platform(macos)
+@platform(darwin)
 private func pollOne(handle: Int, timeoutMillis: Int, writable: Bool): Int {
     var entry = zeroBuffer(count: 8)
     putInteger(bytes: &entry, offset: 0, width: 4, value: handle)
@@ -259,22 +259,22 @@ private func pollOne(handle: Int, timeoutMillis: Int, writable: Bool): Int {
     return ready
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeTcpWait(handle: Int, timeoutMillis: Int): Int {
     return pollOne(handle: handle, timeoutMillis: timeoutMillis, writable: false)
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeTcpWaitWritable(handle: Int, timeoutMillis: Int): Int {
     return pollOne(handle: handle, timeoutMillis: timeoutMillis, writable: true)
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeTcpWaitConnect(handle: Int, timeoutMillis: Int): Int {
     return nativeTcpWaitWritable(handle: handle, timeoutMillis: timeoutMillis)
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeTcpPoll(handles: [Int], readiness: inout [UInt8], timeoutMillis: Int): Int {
     var entries = zeroBuffer(count: handles.count * 8)
     var index = 0
@@ -297,7 +297,7 @@ func nativeTcpPoll(handles: [Int], readiness: inout [UInt8], timeoutMillis: Int)
     return 0
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeTcpSetNonblocking(handle: Int, enabled: Bool): Int {
     let descriptor = handle as Int32
     let flags = outcome(status: controlP(descriptor: descriptor, command: 3, argument: 0) as Int)  // F_GETFL
@@ -307,16 +307,16 @@ func nativeTcpSetNonblocking(handle: Int, enabled: Bool): Int {
     return outcome(status: controlP(descriptor: descriptor, command: 4, argument: updated as Int32) as Int)
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeTcpConnectPending(status: Int): Bool { return status == -36 }
 
-@platform(macos)
+@platform(darwin)
 func nativeTcpWouldBlock(status: Int): Bool { return status == -35 }
 
-@platform(macos)
+@platform(darwin)
 func nativeTcpInterrupted(status: Int): Bool { return status == 0 - interrupted }
 
-@platform(macos)
+@platform(darwin)
 func nativeTcpSocketError(handle: Int): Int {
     var code = zeroBuffer(count: 4)
     var length: [UInt8] = [4, 0, 0, 0]
@@ -326,7 +326,7 @@ func nativeTcpSocketError(handle: Int): Int {
     return 0 - socketErrorNumber(bytes: code)
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeReadQueueOpen(capacity: Int): Result<NativeTcpReadQueue, NetworkError> {
     let descriptor = outcome(status: kqueueP() as Int)
     if descriptor < 0 { return .Err(classifyNetworkError(code: 0 - descriptor)) }
@@ -338,7 +338,7 @@ func nativeReadQueueOpen(capacity: Int): Result<NativeTcpReadQueue, NetworkError
     return .Ok(NativeTcpReadQueue(handle: descriptor, records: 0, capacity: capacity))
 }
 
-@platform(macos)
+@platform(darwin)
 private func changeReadEvent(port: Int, handle: Int, index: Int, flags: Int): Int {
     var entry = zeroBuffer(count: eventBytes)
     putInteger(bytes: &entry, offset: 0, width: 8, value: handle)
@@ -350,17 +350,17 @@ private func changeReadEvent(port: Int, handle: Int, index: Int, flags: Int): In
         events: 0, eventCount: 0, flags: 0, timeout: 0) as Int)
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeReadQueueRegister(port: NativeTcpReadQueue, handle: Int, index: Int): Int {
     return changeReadEvent(port: port.handle, handle: handle, index: index, flags: 0x81)  // EV_ADD | EV_DISPATCH
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeReadQueueArm(port: NativeTcpReadQueue, handle: Int, index: Int): Int {
     return changeReadEvent(port: port.handle, handle: handle, index: index, flags: 4)  // EV_ENABLE
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeReadQueueWait(port: NativeTcpReadQueue, timeoutMillis: Int, event: inout TcpReadQueueEvent): Int {
     var entry = zeroBuffer(count: eventBytes)
     var limit: [UInt8] = []
@@ -387,15 +387,15 @@ func nativeReadQueueWait(port: NativeTcpReadQueue, timeoutMillis: Int, event: in
     return 1
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeReadQueueCancelled(status: Int): Bool { return false }
 
-@platform(macos)
+@platform(darwin)
 func nativeReadQueueCloseSocket(handle: Int): Int {
     return nativeTcpClose(handle: handle)
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeReadQueueDestroy(port: NativeTcpReadQueue) {
     if nativeTcpClose(handle: port.handle) < 0 { }
 }

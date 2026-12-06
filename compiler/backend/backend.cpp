@@ -193,19 +193,50 @@ JoyeerBackendStatus emitObject(
         return JOYEER_BACKEND_INVALID_IR;
     }
 
-    llvm::Triple triple(llvm::sys::getDefaultTargetTriple());
+    const bool explicitTriple = options.targetTriple != nullptr && options.targetTriple[0] != '\0';
+    llvm::Triple triple(explicitTriple
+            ? llvm::Triple::normalize(options.targetTriple)
+            : llvm::sys::getDefaultTargetTriple());
 #if defined(__APPLE__)
-    // Runtime objects must match the configured SDK/deployment target, not
-    // accidentally inherit a newer OS version from the machine running LLVM.
-    triple.setOSName("macosx" JOYEER_MACOS_DEPLOYMENT_TARGET);
-#endif
-#if defined(_WIN32)
+    if (!explicitTriple ||
+        (triple.getOS() == llvm::Triple::MacOSX && triple.getOSMajorVersion() == 0)) {
+        // Runtime objects and versionless macOS triples must match the configured
+        // SDK/deployment target rather than stamping minos 0.0 or host OS drift.
+        triple.setOSName("macosx" JOYEER_MACOS_DEPLOYMENT_TARGET);
+    }
+    const bool validMacos = triple.getOS() == llvm::Triple::MacOSX &&
+            triple.getEnvironment() == llvm::Triple::UnknownEnvironment &&
+            triple.getArch() == llvm::Triple::aarch64;
+    const bool validIOS = triple.getOS() == llvm::Triple::IOS &&
+            (triple.getEnvironment() == llvm::Triple::UnknownEnvironment || triple.isSimulatorEnvironment()) &&
+            triple.getArch() == llvm::Triple::aarch64 &&
+            triple.getOSMajorVersion() >= 16;
+    if (!validMacos && !validIOS) {
+        report(
+                diagnosticCallback,
+                diagnosticContext,
+                JOYEER_BACKEND_CODE_GENERATION_FAILED,
+                "unsupported target triple for macOS ARM64 backend: '" + triple.str() + "'");
+        return JOYEER_BACKEND_CODE_GENERATION_FAILED;
+    }
+#elif defined(_WIN32)
     if (!triple.isWindowsMSVCEnvironment() || triple.getArch() != windowsTargetArchitecture) {
         report(
                 diagnosticCallback,
                 diagnosticContext,
                 JOYEER_BACKEND_CODE_GENERATION_FAILED,
-                "LLVM default target must match the Windows native backend architecture");
+                "LLVM target must match the Windows native backend architecture");
+        return JOYEER_BACKEND_CODE_GENERATION_FAILED;
+    }
+#elif defined(__linux__)
+    const llvm::Triple hostTriple(llvm::sys::getDefaultTargetTriple());
+    if (triple.getOS() != llvm::Triple::Linux || triple.getArch() != hostTriple.getArch() ||
+        (triple.getEnvironment() != llvm::Triple::GNU && triple.getEnvironment() != llvm::Triple::Musl)) {
+        report(
+                diagnosticCallback,
+                diagnosticContext,
+                JOYEER_BACKEND_CODE_GENERATION_FAILED,
+                "unsupported target triple for Linux native backend: '" + triple.str() + "'");
         return JOYEER_BACKEND_CODE_GENERATION_FAILED;
     }
 #endif
@@ -221,12 +252,11 @@ JoyeerBackendStatus emitObject(
     }
 
     llvm::TargetOptions targetOptions;
-    // Position-independent code on Linux, so an object also links into a PIE executable
-    // (the default of the C toolchains that link the runtime into their own programs).
+    // Position-independent code on Linux and Darwin/iOS targets.
     std::optional<llvm::Reloc::Model> relocationModel;
-#if !defined(_WIN32) && !defined(__APPLE__)
-    relocationModel = llvm::Reloc::PIC_;
-#endif
+    if (!triple.isOSWindows()) {
+        relocationModel = llvm::Reloc::PIC_;
+    }
     std::unique_ptr<llvm::TargetMachine> targetMachine(target->createTargetMachine(
             triple,
             "generic",

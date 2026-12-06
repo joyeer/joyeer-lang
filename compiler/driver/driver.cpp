@@ -270,6 +270,8 @@ Driver::Driver(Diagnostics* diagnostics, CommandLineArguments::Ptr arguments)
                 arguments->nativeLibraries,
                 joyeer::StandardLibrary::libraryDirectoryFor(arguments->sysroot),
                 arguments->standardLibrary,
+                arguments->targetPlatform,
+                arguments->targetTriple,
             }) {}
 
 int Driver::run() {
@@ -280,6 +282,7 @@ int Driver::run() {
         return 1;
     }
     if(arguments->outputMode == joyeer::OutputMode::executable ||
+       arguments->outputMode == joyeer::OutputMode::object ||
        arguments->outputMode == joyeer::OutputMode::runtimeObject) {
         const auto& source = compiler.getLastCompiledSourceFile();
         if (source == nullptr) {
@@ -291,17 +294,23 @@ int Driver::run() {
             // Standard modules that were actually imported bring their native archives.
             auto linkLibraries = arguments->nativeLibraries;
             auto linkInputs = arguments->nativeLinkInputs;
-            for (const auto& library : compiler.implicitNativeLibraries()) {
-                if (std::find(linkLibraries.begin(), linkLibraries.end(), library) == linkLibraries.end()) {
-                    linkLibraries.push_back(library);
-                    linkInputs.emplace_back(library);
+            if (arguments->outputMode == joyeer::OutputMode::executable) {
+                for (const auto& library : compiler.implicitNativeLibraries()) {
+                    if (std::find(linkLibraries.begin(), linkLibraries.end(), library) == linkLibraries.end()) {
+                        linkLibraries.push_back(library);
+                        linkInputs.emplace_back(library);
+                    }
                 }
             }
+            const auto explicitMacosVersion = joyeer::macosDeploymentVersionFromTriple(arguments->targetTriple);
+            const std::string effectiveDeploymentTarget = !explicitMacosVersion.empty()
+                    ? explicitMacosVersion
+                    : std::string(JOYEER_MACOS_DEPLOYMENT_TARGET);
             const joyeer::native::LinkOptions options {
                         runtimePath(),
                         std::filesystem::u8path(JOYEER_SDK_ROOT_PATH),
                         JOYEER_SDK_VERSION,
-                        JOYEER_MACOS_DEPLOYMENT_TARGET,
+                        effectiveDeploymentTarget,
                         debugSymbolTool(),
                         arguments->outputFile,
                         arguments->optimizationLevel,
@@ -311,8 +320,11 @@ int Driver::run() {
                         std::move(linkInputs),
                         source->llvmUsesThreads,
                         arguments->nativeSearchPaths,
+                        arguments->targetTriple,
                     };
-            const auto linking = arguments->outputMode == joyeer::OutputMode::runtimeObject
+            const bool objectOnly = arguments->outputMode == joyeer::OutputMode::runtimeObject ||
+                    arguments->outputMode == joyeer::OutputMode::object;
+            const auto linking = objectOnly
                     ? joyeer::native::Linker().emitObject(source->llvmIR, options, arguments->sanitizeRuntimeObject)
                     : joyeer::native::Linker().link(source->llvmIR, source->llvmHasEntryPoint, options);
             for (const auto& diagnostic : linking.diagnostics) {

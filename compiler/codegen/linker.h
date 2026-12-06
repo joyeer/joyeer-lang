@@ -42,6 +42,8 @@ struct LinkOptions {
     // The program starts tasks: Linux links the thread library after the runtime archive group.
     bool usesThreads = false;
     std::vector<std::filesystem::path> nativeSearchPaths;
+    // Normalized LLVM target triple for object emission; empty selects the host default.
+    std::string targetTriple;
 };
 
 struct LinkResult {

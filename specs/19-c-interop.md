@@ -147,7 +147,7 @@ parameter list, nor a variadic function.
 Bindings to C spelling rather than fixed-width typedefs must use the
 representation selected for the actual target, not the build host:
 
-| C type | 64-bit LP64 targets (macOS/Linux) | 64-bit LLP64 targets (Windows) |
+| C type | 64-bit LP64 targets (Linux/macOS/iOS) | 64-bit LLP64 targets (Windows) |
 |---|---|---|
 | `signed char` / `unsigned char` | `Int8` / `UInt8` | `Int8` / `UInt8` |
 | `short` / `unsigned short` | `Int16` / `UInt16` | `Int16` / `UInt16` |
@@ -300,8 +300,8 @@ function values (§5.6.1).
 | `joyeer_intrinsic_float_bits` | `(value: Float) -> UInt32` | The IEEE 754 bit pattern of `value` |
 | `joyeer_intrinsic_syscall` | `(number: Int, first: Int, second: Int, third: Int, fourth: Int, fifth: Int, sixth: Int) -> Int` | A Linux system call: `number` and the six arguments in the architecture's registers, the kernel's result returned unchanged (-4095 to -1 is a negated `errno`). Lowers to inline assembly (`syscall` on x86-64, `svc #0` on AArch64); it is a diagnostic on any other architecture, and only a Linux program can run it. [Decision 0011](../docs/decisions/0011-runtime-without-the-c-library.md) |
 | `joyeer_intrinsic_target_architecture` | `() -> Int` | A constant: 1 for an x86-64 target, 2 for AArch64, 0 otherwise, so a runtime unit can choose the system call numbers of its architecture |
-| `joyeer_intrinsic_darwin_fcntl_int` | `(descriptor: Int32, command: Int32, argument: Int32) -> Int32` | Calls Darwin `fcntl(int, int, ...)` with one C `int` vararg. Only for commands that take an `int` or no argument, such as the descriptor and status flags used by `System`. It is not a general variadic binding and only macOS uses it. |
-| `joyeer_intrinsic_darwin_openat_mode` | `(path: inout [UInt8], descriptor: Int32, flags: Int32, mode: Int32) -> Int32` | Calls Darwin `openat(int, const char *, int, ...)` with one C `int` vararg for the promoted `mode_t`. `path` is a NUL-terminated byte pointer. Only macOS `System` uses it; this is not a general variadic binding. |
+| `joyeer_intrinsic_darwin_fcntl_int` | `(descriptor: Int32, command: Int32, argument: Int32) -> Int32` | Calls Darwin `fcntl(int, int, ...)` with one C `int` vararg. Only for commands that take an `int` or no argument, such as the descriptor and status flags used by `System`. It is not a general variadic binding and only Darwin (`macos` and `ios`) uses it. |
+| `joyeer_intrinsic_darwin_openat_mode` | `(path: inout [UInt8], descriptor: Int32, flags: Int32, mode: Int32) -> Int32` | Calls Darwin `openat(int, const char *, int, ...)` with one C `int` vararg for the promoted `mode_t`. `path` is a NUL-terminated byte pointer. Only Darwin (`macos` and `ios`) `System` uses it; this is not a general variadic binding. |
 | `joyeer_intrinsic_string_data` | `(text: String) -> Int` | The address of the bytes of the borrowed `text`, as a C binding receives them; meaningful only while `text` is alive and unchanged. The collections prelude's String operations build on it ([0028](../docs/decisions/0028-ir-opcode-set.md)) |
 | `joyeer_intrinsic_string_count` | `(text: String) -> Int` | The byte count of `text` |
 

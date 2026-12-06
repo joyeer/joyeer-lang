@@ -5,6 +5,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef _WIN32
+#include <pthread.h>
+#include <unistd.h>
+#endif
+
 static uint32_t read_u32_le(const uint8_t* src) {
     return (uint32_t)src[0]
         | ((uint32_t)src[1] << 8)
@@ -31,12 +36,21 @@ typedef struct WakeArgs {
     int32_t status;
 } WakeArgs;
 
+#ifdef _WIN32
 static DWORD WINAPI wake_thread_proc(LPVOID param) {
     WakeArgs* args = (WakeArgs*)param;
     Sleep(20);
     args->status = joyeer_ui_window_wake_up(args->handle);
     return 0;
 }
+#else
+static void* wake_thread_proc(void* param) {
+    WakeArgs* args = (WakeArgs*)param;
+    usleep(20000);
+    args->status = joyeer_ui_window_wake_up(args->handle);
+    return NULL;
+}
+#endif
 
 int main(void) {
     // 1. Invalid arguments and handles must fail deterministically without crashing.
@@ -211,6 +225,7 @@ int main(void) {
     WakeArgs wargs;
     wargs.handle = win;
     wargs.status = -999;
+#ifdef _WIN32
     HANDLE th = CreateThread(NULL, 0, wake_thread_proc, &wargs, 0, NULL);
     if (!th) {
         joyeer_ui_window_destroy(win);
@@ -219,6 +234,15 @@ int main(void) {
     int32_t wait_res = joyeer_ui_window_wait_events(win, 2000);
     WaitForSingleObject(th, INFINITE);
     CloseHandle(th);
+#else
+    pthread_t th;
+    if (pthread_create(&th, NULL, wake_thread_proc, &wargs) != 0) {
+        joyeer_ui_window_destroy(win);
+        return fail("pthread_create failed");
+    }
+    int32_t wait_res = joyeer_ui_window_wait_events(win, 2000);
+    pthread_join(th, NULL);
+#endif
     if (wargs.status != JOYEER_UI_OK || wait_res != 1) {
         joyeer_ui_window_destroy(win);
         return fail("cross-thread wake_up did not wake wait_events");

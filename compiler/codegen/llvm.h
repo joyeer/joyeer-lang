@@ -22,6 +22,10 @@ struct EmitOptions {
     bool emitVariables = false;
     // Inspection callers keep text by default; native builds need only a handle.
     bool emitText = true;
+    // Normalized LLVM target triple; empty selects the host default.
+    std::string targetTriple;
+    // Emit non-exported Joyeer functions with internal linkage (used by `--emit-object`).
+    bool internalizeFunctions = false;
 };
 
 enum class DiagnosticId {

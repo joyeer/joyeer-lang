@@ -130,3 +130,72 @@ if(JOYEER_SANITIZE_RUNTIME)
     set_target_properties(JoyeerAsanRuntime PROPERTIES LINKER_LANGUAGE C)
     target_include_directories(JoyeerAsanRuntime PUBLIC ${JOYEER_RUNTIME_INCLUDE_DIR})
 endif()
+
+if(JOYEER_BUILD_IOS_RUNTIME)
+    if(NOT APPLE OR CMAKE_CROSSCOMPILING)
+        message(FATAL_ERROR "JOYEER_BUILD_IOS_RUNTIME requires a native macOS ARM64 host")
+    endif()
+    set(JOYEER_IOS_DEPLOYMENT_TARGET "17.0" CACHE STRING
+            "Minimum iOS/iPadOS deployment version for Joyeer iOS runtime archives")
+    if(NOT JOYEER_IOS_DEPLOYMENT_TARGET MATCHES "^([1-9][0-9]*)(\\.[0-9]+)?(\\.[0-9]+)?$" OR
+       CMAKE_MATCH_1 LESS 16)
+        message(FATAL_ERROR
+                "JOYEER_IOS_DEPLOYMENT_TARGET must be a valid iOS version >= 16.0 (got '${JOYEER_IOS_DEPLOYMENT_TARGET}')")
+    endif()
+
+    function(joyeer_ios_runtime_archive TARGET_NAME OUTPUT_NAME TRIPLE TAG)
+        set(ios_dir "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/${TAG}")
+        set(core_obj "${ios_dir}/runtime-core.o")
+        set(entry_obj "${ios_dir}/runtime-entry.o")
+        set(threads_obj "${ios_dir}/runtime-threads.o")
+        set(channels_obj "${ios_dir}/runtime-channels.o")
+        set(archive_path "${JOYEER_LIB_OUTPUT_INTDIR}/${OUTPUT_NAME}")
+
+        foreach(spec
+                "core;runtime.core;${core_obj};JOYEER_RUNTIME_CORE_SOURCES"
+                "entry;runtime.entry;${entry_obj};JOYEER_RUNTIME_ENTRY_SOURCES"
+                "threads;runtime.threads;${threads_obj};JOYEER_RUNTIME_THREADS_SOURCES"
+                "channels;runtime.channels;${channels_obj};JOYEER_RUNTIME_CHANNELS_SOURCES")
+            list(GET spec 0 part_name)
+            list(GET spec 1 module_name)
+            list(GET spec 2 obj_path)
+            list(GET spec 3 sources_var)
+            add_custom_command(
+                    OUTPUT "${obj_path}"
+                    COMMAND "${CMAKE_COMMAND}" -E make_directory "${ios_dir}"
+                    COMMAND "$<TARGET_FILE:joyeer>"
+                            --target "${TRIPLE}"
+                            --module-name ${module_name}
+                            --runtime-core-module ${module_name}
+                            "$<IF:$<CONFIG:Debug>,-O0,-O2>"
+                            "$<IF:$<CONFIG:Debug>,-gfull,-g0>"
+                            --emit-runtime-object "${obj_path}"
+                            -- ${${sources_var}}
+                    DEPENDS joyeer JoyeerBackend ${${sources_var}}
+                    COMMENT "Compiling Joyeer iOS runtime (${TAG}: ${part_name})"
+                    VERBATIM)
+        endforeach()
+
+        add_custom_command(
+                OUTPUT "${archive_path}"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/lib"
+                COMMAND "${CMAKE_COMMAND}" -E rm -f "${archive_path}"
+                COMMAND "${CMAKE_AR}" rcs "${archive_path}"
+                        "${core_obj}" "${entry_obj}" "${threads_obj}" "${channels_obj}"
+                DEPENDS "${core_obj}" "${entry_obj}" "${threads_obj}" "${channels_obj}"
+                COMMENT "Archiving ${OUTPUT_NAME} (${TRIPLE})"
+                VERBATIM)
+        add_custom_target(${TARGET_NAME} ALL DEPENDS "${archive_path}")
+        set_target_properties(${TARGET_NAME} PROPERTIES
+                JOYEER_IOS_ARCHIVE "${archive_path}"
+                JOYEER_IOS_CORE_OBJECT "${core_obj}"
+                JOYEER_IOS_ENTRY_OBJECT "${entry_obj}"
+                JOYEER_IOS_THREADS_OBJECT "${threads_obj}"
+                JOYEER_IOS_CHANNELS_OBJECT "${channels_obj}")
+    endfunction()
+
+    joyeer_ios_runtime_archive(JoyeerRuntimeIOS "libJoyeerRuntime-ios.a"
+            "arm64-apple-ios${JOYEER_IOS_DEPLOYMENT_TARGET}" "ios")
+    joyeer_ios_runtime_archive(JoyeerRuntimeIOSSimulator "libJoyeerRuntime-iossim.a"
+            "arm64-apple-ios${JOYEER_IOS_DEPLOYMENT_TARGET}-simulator" "iossim")
+endif()

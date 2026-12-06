@@ -77,6 +77,7 @@ iteration, a progress log, and deletion once every item is done. Start from the
 | [0014](plan/0014-systems-language-readiness.md) | Language review follow-up: views, explicit copies, hashing, closures, the `unsafe` tier, backend optimizations, AI tooling |
 | [0016](plan/0016-swift-style-benchmarks.md) | Swift-style benchmark runner and reporting: in-process Joyeer timing over `stdout` + unified Python driver and Markdown reports |
 | [0017](plan/0017-desktop-ui-framework.md) | Desktop UI framework: GPUI-style GPU rendering, native text to Glyph Atlas, pure-Joyeer Flexbox, TEA pure-function components, and staged language/toolchain changes |
+| [0018](plan/0018-ios-ipados-ui-apps.md) | iOS and iPadOS UI applications: ARM64 cross-compilation, shared Metal/CoreText HAL, host-driven `AppDriver`, UIKit shell, and mobile controls |
 
 ## Decisions
 
@@ -128,6 +129,8 @@ in the spec.
 | [0041](decisions/0041-numeric-float-integer-conversions.md) | Explicit `Int <-> Float/Double` and `Float <-> Double` conversions with exact IEEE 754 bounds checks (accepted, implemented) |
 | [0042](decisions/0042-trailing-collection-blocks.md) | Expected-return-type generic inference and fixed-rule `@collect` trailing blocks for declarative tree building (proposed) |
 | [0043](decisions/0043-ui-platform-hal-and-scene-abi.md) | Desktop UI Platform HAL C ABI, generational handles, event wire layout, and `sokol_gfx` instanced GPU primitive layouts (accepted, M0) |
+| [0048](decisions/0048-ios-target-and-object-output.md) | iOS target platform (`@platform(ios)` / `@platform(darwin)`), `--target` cross-compilation, and `--emit-object` output (accepted, Phase 1) |
+| [0049](decisions/0049-mobile-ui-hal-and-host-driven-appdriver.md) | Mobile UI PlatformHAL extensions (Safe Area, touch, lifecycle) and `AppDriver` / iOS thread-synchronized architecture (accepted) |
 
 ## Conventions
 

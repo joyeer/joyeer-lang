@@ -1,7 +1,7 @@
-if(NOT WIN32)
+if(NOT WIN32 AND NOT APPLE)
     message(FATAL_ERROR
-        "JOYEER_BUILD_UI currently supports Windows only (Phase 0 / M0). "
-        "macOS and Linux PlatformHAL backends are planned for Phase 4 (M4).")
+        "JOYEER_BUILD_UI currently supports Windows and Apple (macOS/iOS) only. "
+        "Linux PlatformHAL backend is planned for Phase 4 (M4).")
 endif()
 
 include(FetchContent)
@@ -11,20 +11,38 @@ FetchContent_Declare(joyeer_sokol
     SOURCE_SUBDIR joyeer-no-automatic-add-subdirectory)
 FetchContent_MakeAvailable(joyeer_sokol)
 
-# Keep sokol_gfx, OS windowing, and DirectWrite private in one optional archive, never JoyeerRuntime.
-add_library(JoyeerUI STATIC
-    PlatformHAL/native/ui_win32.c
-    PlatformHAL/native/ui_sokol.c
-    PlatformHAL/native/ui_dwrite.cpp)
+# Keep sokol_gfx, OS windowing, and native text private in one optional archive, never JoyeerRuntime.
+if(WIN32)
+    add_library(JoyeerUI STATIC
+        PlatformHAL/native/ui_win32.c
+        PlatformHAL/native/ui_sokol.c
+        PlatformHAL/native/ui_dwrite.cpp)
+    target_compile_definitions(JoyeerUI PRIVATE
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+        UNICODE
+        _UNICODE)
+elseif(APPLE)
+    enable_language(OBJC)
+    add_library(JoyeerUI STATIC
+        PlatformHAL/native/ui_macos.m
+        PlatformHAL/native/ui_sokol_metal.m
+        PlatformHAL/native/ui_coretext.m)
+    # -fmodules emits Mach-O LC_LINKER_OPTION commands for Metal/QuartzCore/CoreText/CoreGraphics/Cocoa
+    # so ld64.lld resolves Apple frameworks automatically only for executables that link JoyeerUI.
+    target_compile_options(JoyeerUI PRIVATE -fmodules -fno-objc-arc)
+    target_link_libraries(JoyeerUI INTERFACE
+        "-framework Cocoa"
+        "-framework Metal"
+        "-framework QuartzCore"
+        "-framework CoreText"
+        "-framework CoreGraphics"
+        "-framework CoreFoundation")
+endif()
 target_include_directories(JoyeerUI PRIVATE
     "${JOYEER_RUNTIME_INCLUDE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/PlatformHAL/native"
     "${joyeer_sokol_SOURCE_DIR}")
-target_compile_definitions(JoyeerUI PRIVATE
-    WIN32_LEAN_AND_MEAN
-    NOMINMAX
-    UNICODE
-    _UNICODE)
 
 set(package "${CMAKE_CURRENT_BINARY_DIR}/package/$<CONFIG>")
 set_target_properties(JoyeerUI PROPERTIES

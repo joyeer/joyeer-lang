@@ -8,11 +8,11 @@ private func loadByte(address: Int): UInt8
 @c_extern(symbol: "joyeer_intrinsic_load_u64")
 private func loadWord(address: Int): UInt64
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "getcwd", pointer: "buffer")
 private func getcwdP(buffer: inout [UInt8], size: Int): Int
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "clock_gettime")
 private func clockGettimeP(clock: UInt32, stamp: Int): Int32
 
@@ -23,6 +23,10 @@ private func getPid(): Int32
 @platform(macos)
 @c_extern(symbol: "proc_pidpath", pointer: "buffer")
 private func procPidPath(pid: Int32, buffer: inout [UInt8], size: UInt32): Int32
+
+@platform(ios)
+@c_extern(symbol: "_NSGetExecutablePath", pointer: "buffer", pointer: "size")
+private func nsGetExecutablePath(buffer: inout [UInt8], size: inout [UInt8]): Int32
 
 @platform(posix)
 func nativeEnvironmentVariable(name: String): Result<String?, HostQueryError> {
@@ -65,7 +69,7 @@ private func cwdBytes(buffer: inout [UInt8]): Int {
     return length - 1
 }
 
-@platform(macos)
+@platform(darwin)
 private func cwdBytes(buffer: inout [UInt8]): Int {
     let size = buffer.count
     if getcwdP(buffer: &buffer, size: size) == 0 { return 0 - (cErrno() as Int) }
@@ -111,10 +115,30 @@ func nativeExecutablePath(): Result<String, HostQueryError> {
     return .Ok(stringFromBytes(bytes: buffer, count: length))
 }
 
+@platform(ios)
+func nativeExecutablePath(): Result<String, HostQueryError> {
+    let capacity = 4096
+    var buffer = zeroBuffer(count: capacity)
+    var sizeBytes = zeroBuffer(count: 4)
+    &sizeBytes[0] = (capacity & 255) as UInt8
+    &sizeBytes[1] = ((capacity >> 8) & 255) as UInt8
+    &sizeBytes[2] = ((capacity >> 16) & 255) as UInt8
+    &sizeBytes[3] = ((capacity >> 24) & 255) as UInt8
+    if nsGetExecutablePath(buffer: &buffer, size: &sizeBytes) != 0 {
+        return .Err(.OutOfRange(queryOverflowCode()))
+    }
+    var length = 0
+    while length < capacity && buffer[length] != 0 { length = length + 1 }
+    if length == 0 || length >= capacity || buffer[0] != b'/' {
+        return .Err(.QueryFailed(invalidInputCode()))
+    }
+    return .Ok(stringFromBytes(bytes: buffer, count: length))
+}
+
 @platform(linux)
 private func queryOverflowCode(): Int { return 75 }
 
-@platform(macos)
+@platform(darwin)
 private func queryOverflowCode(): Int { return 84 }
 
 @platform(linux)
@@ -125,7 +149,7 @@ private func sampleClock(monotonic: Bool, slot: Int): Int {
     return 0 - outcome
 }
 
-@platform(macos)
+@platform(darwin)
 private func sampleClock(monotonic: Bool, slot: Int): Int {
     let clock: UInt32 = if monotonic { 6 } else { 0 }
     if clockGettimeP(clock: clock, stamp: slot) != 0 { return cErrno() as Int }

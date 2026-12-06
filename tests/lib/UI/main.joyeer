@@ -720,6 +720,116 @@ func testM3CollectAndMapAction(): Result<Void, String> {
     return .Ok(())
 }
 
+struct DriverTestState {
+    var count: Int
+}
+
+func driverTestUpdate(
+    state: inout DriverTestState,
+    action: M2TestAction,
+    tasks: inout UI.AppTasks<M2TestAction>): UI.Command<M2TestAction> {
+    if tasks.activeCount() < 0 { return .None }
+    match action {
+        .ItemClick(v) => { &state.count += v },
+        _ => {},
+    }
+    return .None
+}
+
+func driverTestView(state: DriverTestState): UI.Element<M2TestAction> {
+    return UI.VStack(gap: 8.0, styles: [.Padding(12.0)]) {
+        UI.Text(value: "Count: \(state.count)")
+        UI.Button(label: "Add", onClick: .ItemClick(1))
+    }
+}
+
+func testMobileTouchKineticAndSafeArea(): Result<Void, String> {
+    let safe = UI.Edges(top: 59.0, right: 0.0, bottom: 34.0, left: 0.0)
+    let root: UI.Element<M2TestAction> = UI.ScrollView(
+        styles: [.Width(.Percent(100.0)), .Height(.Percent(100.0))],
+        key: "mobile-scroll") {
+        for idx in 0..<20 {
+            UI.Button(
+                label: "Item \(idx)",
+                onClick: .ItemClick(idx),
+                styles: [.Width(.Percent(100.0)), .Height(.Px(60.0))])
+        }
+    }
+
+    var tree = UI.newRetainedTree()
+    var actions: [M2TestAction] = []
+    UI.reconcile(tree: &tree, root: root, actions: &actions)
+    UI.layoutRetainedTreeHeadless(
+        tree: &tree,
+        availableWidth: 393.0,
+        availableHeight: 852.0,
+        dpiScale: 3.0,
+        safeArea: safe)
+
+    // Root paintRect must sit inside safeArea (top=59, height=852-59-34=759).
+    let rootRect = tree.nodes[tree.rootIdx].paintRect
+    if rootRect.y < 58.5 || rootRect.y > 59.5 {
+        return .Err("expected safe-area root y == 59, got \(rootRect.y)")
+    }
+    if rootRect.height < 758.5 || rootRect.height > 759.5 {
+        return .Err("expected safe-area root height == 759, got \(rootRect.height)")
+    }
+
+    // 1. Tap below 6 pt slop triggers button action without scrolling.
+    var touch = UI.newTouchScrollState()
+    UI.touchBegan(touch: &touch, tree: tree, touchId: 1, x: 100.0, y: 80.0, timestampNs: 1000000)
+    let movedTap = UI.touchMoved(
+        touch: &touch, tree: &tree, touchId: 1, x: 101.0, y: 82.0,
+        timestampNs: 10000000, safeArea: safe)
+    if movedTap {
+        return .Err("sub-slop touch should not scroll")
+    }
+    let tapAct = UI.touchEnded(touch: &touch, tree: tree, touchId: 1, x: 101.0, y: 82.0)
+    if tapAct != 0 {
+        return .Err("expected tap to fire action index 0, got \(tapAct)")
+    }
+
+    // 2. Drag past 6 pt slop scrolls and suppresses tap, then coasts kinetically.
+    UI.touchBegan(touch: &touch, tree: tree, touchId: 2, x: 100.0, y: 300.0, timestampNs: 20000000)
+    let movedDrag = UI.touchMoved(
+        touch: &touch, tree: &tree, touchId: 2, x: 100.0, y: 220.0,
+        timestampNs: 36000000, safeArea: safe)
+    if !movedDrag {
+        return .Err("touch drag past slop should scroll ScrollView")
+    }
+    let afterDragScroll = tree.nodes[tree.rootIdx].scrollOffsetY
+    if afterDragScroll < 70.0 {
+        return .Err("expected scroll offset >= 70 after 80pt drag, got \(afterDragScroll)")
+    }
+    let dragAct = UI.touchEnded(touch: &touch, tree: tree, touchId: 2, x: 100.0, y: 220.0)
+    if dragAct != -1 {
+        return .Err("drag release must suppress button tap action")
+    }
+    let coasting = UI.stepKineticScroll(touch: &touch, tree: &tree, dtMs: 16.0, safeArea: safe)
+    if !coasting || tree.nodes[tree.rootIdx].scrollOffsetY <= afterDragScroll {
+        return .Err("expected kinetic scroll to continue after fast drag release")
+    }
+
+    // 3. Steppable AppDriver on hidden native window with initialCommand & safeArea query.
+    var driver: UI.AppDriver<DriverTestState, M2TestAction>
+    match UI.createAppDriver(
+        options: UI.AppOptions(title: "Driver Test", width: 320, height: 240, hidden: true, softwareAdapter: true),
+        initialState: DriverTestState(count: 10),
+        initialCommand: .Emit(.ItemClick(5)),
+        update: driverTestUpdate,
+        view: driverTestView) {
+        .Ok(d) => { driver = consume d },
+        .Err(_) => { return .Err("failed to create AppDriver") },
+    }
+    let stepped = &driver.step(nowNs: UI.PlatformHAL.monotonicNanoseconds())
+    let stillIdle = !driver.needsAnimationFrame()
+    consume driver.shutdown()
+    if !stepped || !stillIdle {
+        return .Err("expected AppDriver.step to succeed and settle idle")
+    }
+    return .Ok(())
+}
+
 func runAll(): Result<Void, String> {
     testWireLayouts()?
     testWindowAndGpuSubmit()?
@@ -729,6 +839,7 @@ func runAll(): Result<Void, String> {
     testReconcileMemoAndHitTest()?
     testAsyncCommandTasks()?
     testM3CollectAndMapAction()?
+    testMobileTouchKineticAndSafeArea()?
     return .Ok(())
 }
 

@@ -37,6 +37,8 @@ struct CommandLineArguments {
     joyeer::OutputMode outputMode = joyeer::OutputMode::validate;
     joyeer::OptimizationLevel optimizationLevel = joyeer::OptimizationLevel::O2;
     joyeer::DebugInfoOptions debugInfo;
+    joyeer::semantic::TargetPlatform targetPlatform = joyeer::semantic::hostPlatform();
+    std::string targetTriple;
 
     Diagnostics* diagnostics;
 

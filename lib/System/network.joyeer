@@ -190,7 +190,7 @@ private func acceptConnection(listener: Int, timeoutMillis: Int): Result<TcpConn
     return .Ok(TcpConnection(handle: handle))
 }
 
-@platform(macos)
+@platform(darwin)
 private func waitAfterWouldBlock(handle: Int, started: Int, timeoutMillis: Int): Result<Void, NetworkError> {
     if timeoutMillis == 0 { return .Err(.TimedOut(networkTimeoutCode())) }
     let limit = if timeoutMillis > 0 { timeRemaining(started: started, timeoutMillis: timeoutMillis)? } else { -1 }
@@ -200,7 +200,7 @@ private func waitAfterWouldBlock(handle: Int, started: Int, timeoutMillis: Int):
     return .Ok(())
 }
 
-@platform(macos)
+@platform(darwin)
 private func acceptConnection(listener: Int, timeoutMillis: Int): Result<TcpConnection, NetworkError> {
     let started = if timeoutMillis > 0 { networkClock()? } else { 0 }
     var handle = nativeTcpAccept(handle: listener)
@@ -500,7 +500,7 @@ private func receiveWithin(handle: Int, maximumBytes: Int, timeoutMillis: Int): 
     return .Ok(stringFromBytes(bytes: buffer, count: received))
 }
 
-@platform(macos)
+@platform(darwin)
 private func receiveWithin(handle: Int, maximumBytes: Int, timeoutMillis: Int): Result<String, NetworkError> {
     var buffer = zeroBuffer(count: maximumBytes)
     if timeoutMillis < 0 {

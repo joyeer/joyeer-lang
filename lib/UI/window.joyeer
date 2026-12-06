@@ -59,6 +59,14 @@ public enum MouseButton {
     Other(UInt32),
 }
 
+public enum AppLifecycleState {
+    Active,
+    Inactive,
+    Background,
+    MemoryWarning,
+    Other(UInt32),
+}
+
 public enum WindowEvent {
     CloseRequested(timestampNs: UInt64),
     Resized(physicalWidth: UInt32, physicalHeight: UInt32, timestampNs: UInt64),
@@ -72,6 +80,13 @@ public enum WindowEvent {
     TextInput(codepoint: UInt32, modifiers: Modifiers, timestampNs: UInt64),
     WakeUp(timestampNs: UInt64),
     FocusChanged(focused: Bool, timestampNs: UInt64),
+    TouchBegan(touchId: UInt32, x: Float, y: Float, timestampNs: UInt64),
+    TouchMoved(touchId: UInt32, x: Float, y: Float, timestampNs: UInt64),
+    TouchEnded(touchId: UInt32, x: Float, y: Float, timestampNs: UInt64),
+    TouchCancelled(touchId: UInt32, x: Float, y: Float, timestampNs: UInt64),
+    AppLifecycle(state: AppLifecycleState, timestampNs: UInt64),
+    KeyboardInsetsChanged(bottomInset: Float, durationMs: Float, timestampNs: UInt64),
+    SafeAreaChanged(timestampNs: UInt64),
 }
 
 private func decodeModifiers(bits: UInt32): Modifiers {
@@ -91,6 +106,16 @@ private func decodeMouseButton(code: UInt32): MouseButton {
     }
 }
 
+private func decodeLifecycleState(code: UInt32): AppLifecycleState {
+    return match code {
+        0 => .Active,
+        1 => .Inactive,
+        2 => .Background,
+        3 => .MemoryWarning,
+        _ => .Other(code),
+    }
+}
+
 private func decodeWindowEvent(raw: UI.PlatformHAL.HalRawEvent): WindowEvent? {
     let mods = decodeModifiers(bits: raw.modifiers)
     return match raw.kind {
@@ -106,6 +131,13 @@ private func decodeWindowEvent(raw: UI.PlatformHAL.HalRawEvent): WindowEvent? {
         10 => .Some(.TextInput(codepoint: raw.a, modifiers: mods, timestampNs: raw.timestampNs)),
         11 => .Some(.WakeUp(timestampNs: raw.timestampNs)),
         12 => .Some(.FocusChanged(focused: raw.b != 0, timestampNs: raw.timestampNs)),
+        13 => .Some(.TouchBegan(touchId: raw.a, x: raw.x, y: raw.y, timestampNs: raw.timestampNs)),
+        14 => .Some(.TouchMoved(touchId: raw.a, x: raw.x, y: raw.y, timestampNs: raw.timestampNs)),
+        15 => .Some(.TouchEnded(touchId: raw.a, x: raw.x, y: raw.y, timestampNs: raw.timestampNs)),
+        16 => .Some(.TouchCancelled(touchId: raw.a, x: raw.x, y: raw.y, timestampNs: raw.timestampNs)),
+        17 => .Some(.AppLifecycle(state: decodeLifecycleState(code: raw.a), timestampNs: raw.timestampNs)),
+        18 => .Some(.KeyboardInsetsChanged(bottomInset: raw.x, durationMs: raw.y, timestampNs: raw.timestampNs)),
+        19 => .Some(.SafeAreaChanged(timestampNs: raw.timestampNs)),
         _ => nil,
     }
 }
@@ -148,6 +180,17 @@ public struct Window {
                 physicalWidth: m.physicalWidth,
                 physicalHeight: m.physicalHeight,
                 dpiScale: m.dpiScale)),
+            .Err(err) => .Err(mapHalError(error: err)),
+        }
+    }
+
+    public func safeArea(): Result<Edges, WindowError> {
+        return match self.native.safeArea() {
+            .Ok(insets) => .Ok(Edges(
+                top: insets.top,
+                right: insets.right,
+                bottom: insets.bottom,
+                left: insets.left)),
             .Err(err) => .Err(mapHalError(error: err)),
         }
     }

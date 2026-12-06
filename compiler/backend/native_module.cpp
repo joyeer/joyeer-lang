@@ -26,7 +26,8 @@ extern "C" JoyeerBackendStatus joyeer_backend_build_module(
             options->irVersion != joyeer::llvmbackend::wire::version ||
             options->joyeerIR == nullptr || options->joyeerIRSize == 0 ||
             options->optimizationLevel > JOYEER_BACKEND_O3 ||
-            options->emitLineTables > 1 || options->emitVariables > 1 || options->codeView > 1) {
+            options->emitLineTables > 1 || options->emitVariables > 1 || options->codeView > 1 ||
+            options->internalizeFunctions > 1) {
         reportIRDiagnostic(callback, context, {joyeer::llvmbackend::DiagnosticId::invalidModule, {}, {}, {},
                 "invalid native backend module options"});
         return JOYEER_BACKEND_INVALID_ARGUMENT;
@@ -48,6 +49,9 @@ extern "C" JoyeerBackendStatus joyeer_backend_build_module(
             options->codeView != 0 ? joyeer::DebugInfoFormat::codeView : joyeer::DebugInfoFormat::dwarf,
             static_cast<joyeer::OptimizationLevel>(options->optimizationLevel),
             options->emitVariables != 0,
+            false,
+            options->targetTriple != nullptr ? std::string(options->targetTriple) : std::string(),
+            options->internalizeFunctions != 0,
         });
         const auto diagnostics = builder.build();
         for (const auto& diagnostic : diagnostics) reportIRDiagnostic(callback, context, diagnostic);
