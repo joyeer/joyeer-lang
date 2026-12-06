@@ -48,8 +48,8 @@ joyeer --module-name example.web_server -O2 -o web-server -- \
   --address 127.0.0.1 \
   --port 8080 \
   --workers 8 \
-  --parent-base-url https://github.com/joyeer/joyeer-lang/blob/main \
-  --repo-url https://github.com/joyeer/joyeer-lang
+  --parent-base-url https://github.com/joyeer-lang/joyeer/blob/main \
+  --repo-url https://github.com/joyeer-lang/joyeer
 ```
 
 Then open <http://127.0.0.1:8080/>.

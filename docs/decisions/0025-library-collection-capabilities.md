@@ -5,8 +5,8 @@
   structure `role` enum that replaced the inert-zero bit.
 - Spec: §2.6 (`Array`), §4.1.1 (copyability), §4.4 (access paths), §20.12.5 (layout intrinsics) and
   §21 (a library array stays a valid task input) change with this record.
-- Implementation: [#27](https://github.com/joyeer/joyeer-lang/pull/27) and the subsequent
-  [library collection switch](https://github.com/joyeer/joyeer-lang/pull/31).
+- Implementation: [#27](https://github.com/joyeer-lang/joyeer/pull/27) and the subsequent
+  [library collection switch](https://github.com/joyeer-lang/joyeer/pull/31).
 
 ## Context
 

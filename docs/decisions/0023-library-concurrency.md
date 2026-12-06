@@ -1,6 +1,6 @@
 # 0023: Concurrency as a source-library prelude
 
-- Status: accepted (2026-11-14), implemented in [#23](https://github.com/joyeer/joyeer-lang/pull/23).
+- Status: accepted (2026-11-14), implemented in [#23](https://github.com/joyeer-lang/joyeer/pull/23).
   See [final platform validation](#final-platform-validation).
 - Spec: §2.6.3, §4.1.1/§4.7.1, §5.6.1, §19.4.5, §20.5/.6/.12,
   [§21](../../specs/21-concurrency.md), and Appendix C.

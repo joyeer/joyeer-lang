@@ -217,7 +217,7 @@ fern workflows) and `InstalledCompilerNativeHello`. See the
 These layout gates do not establish standalone distributable packaging.
 
 The earlier x86-64 runs at `5d75dad` report complete-suite totals. That
-[revision registered `Fern.HostFailures` and `Fern.Installed`](https://github.com/joyeer/joyeer-lang/blob/5d75dadece5e904aec2b2338117d59156487d3b4/tests/fern/CMakeLists.txt#L102-L104)
+[revision registered `Fern.HostFailures` and `Fern.Installed`](https://github.com/joyeer-lang/joyeer/blob/5d75dadece5e904aec2b2338117d59156487d3b4/tests/fern/CMakeLists.txt#L102-L104)
 on both platforms, but the available records have no per-case logs.
 `DebugInstallerRelocatesStandardLibrary` was added later at `9dd339d` and
 is not covered by those runs.

@@ -1,7 +1,7 @@
 # 0024: Optional and Result as role-bound library enums
 
 - Status: accepted by the user (2026-11-14) after three language-designer reviews (see "Review").
-  Implemented in [#26](https://github.com/joyeer/joyeer-lang/pull/26); see the
+  Implemented in [#26](https://github.com/joyeer-lang/joyeer/pull/26); see the
   [collection validation](../impl/runtime.md#collection-validation).
   Amended by [0031](0031-equatable.md) (2026-11-21): the role prelude's empty `Equatable` extensions of both enums
   are admitted, and `==` on them is defined through `Equatable` instead of rejected.
