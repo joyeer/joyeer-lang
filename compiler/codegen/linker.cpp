@@ -342,6 +342,7 @@ LinkResult Linker::emitObject(
         outputPath.c_str(),
         backendOptimizationLevel(options.optimizationLevel),
         options.module.get(),
+        options.targetTriple.empty() ? nullptr : options.targetTriple.c_str(),
     };
     BackendDiagnostic diagnostic;
     auto emit = joyeer_backend_emit_object;

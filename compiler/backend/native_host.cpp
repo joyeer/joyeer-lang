@@ -6,7 +6,6 @@
 #include <vector>
 
 #include "llvm/IR/InlineAsm.h"
-#include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
 
 namespace joyeer::llvmbackend::native {
@@ -46,8 +45,8 @@ llvm::Value* Builder::emitIntrinsic(const intrinsic::Descriptor& descriptor,
                 descriptor.operation == Operation::doubleBits ? builder.getInt64Ty() : builder.getInt32Ty(), temporary());
     }
     if (descriptor.operation == Operation::targetArchitecture) {
-        const llvm::Triple target(llvm::sys::getDefaultTargetTriple());
-        return integer(target.getArch() == llvm::Triple::x86_64 ? 1 : target.getArch() == llvm::Triple::aarch64 ? 2 : 0);
+        return integer(targetTriple.getArch() == llvm::Triple::x86_64
+                ? 1 : targetTriple.getArch() == llvm::Triple::aarch64 ? 2 : 0);
     }
     if (descriptor.operation == Operation::darwinFcntlInt) {
         // Darwin ARM64 passes fcntl's int vararg on the stack, unlike a fixed third parameter.
@@ -64,9 +63,8 @@ llvm::Value* Builder::emitIntrinsic(const intrinsic::Descriptor& descriptor,
         // call number and the six arguments go in the architecture's registers; the kernel
         // result comes back in the first. Constraint 0 ties the number to the result
         // register (rax) or the first argument to it (x0), which the call overwrites.
-        const llvm::Triple target(llvm::sys::getDefaultTargetTriple());
-        const bool x86 = target.getArch() == llvm::Triple::x86_64;
-        if (!x86 && target.getArch() != llvm::Triple::aarch64) {
+        const bool x86 = targetTriple.getArch() == llvm::Triple::x86_64;
+        if (!x86 && targetTriple.getArch() != llvm::Triple::aarch64) {
             report(DiagnosticId::unsupportedExternal, {},
                     "joyeer_intrinsic_syscall requires an x86-64 or AArch64 target");
             return integer(0);
@@ -88,7 +86,7 @@ llvm::Value* Builder::emitIntrinsic(const intrinsic::Descriptor& descriptor,
             table = new llvm::GlobalVariable(module(), tableType, false,
                     llvm::GlobalValue::LinkOnceODRLinkage, llvm::ConstantAggregateZero::get(tableType), symbol);
             table->setAlignment(llvm::Align(8));
-            if (!llvm::Triple(llvm::sys::getDefaultTargetTriple()).isOSBinFormatMachO()) {
+            if (!targetTriple.isOSBinFormatMachO()) {
                 auto* comdat = module().getOrInsertComdat(symbol);
                 comdat->setSelectionKind(llvm::Comdat::Any);
                 table->setComdat(comdat);

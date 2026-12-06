@@ -166,11 +166,11 @@ private func conditionBroadcast(condition: Int): Int32
 private func conditionDestroy(condition: Int): Int32
 
 // macOS's mutex and condition are not valid when zero (their initialisers carry a signature).
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "pthread_mutex_init")
 private func mutexInit(mutex: Int, attributes: Int): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "pthread_cond_init")
 private func conditionInit(condition: Int, attributes: Int): Int32
 
@@ -272,7 +272,7 @@ private func initLock(storage: Int): Int {
     return 0
 }
 
-@platform(macos)
+@platform(darwin)
 private func initLock(storage: Int): Int {
     zero(address: storage, bytes: lockBytes)
     let status = mutexInit(mutex: storage, attributes: 0) as Int
@@ -327,7 +327,7 @@ private func initCondition(storage: Int): Int {
     return 0
 }
 
-@platform(macos)
+@platform(darwin)
 private func initCondition(storage: Int): Int {
     zero(address: storage, bytes: lockBytes)
     let status = conditionInit(condition: storage, attributes: 0) as Int

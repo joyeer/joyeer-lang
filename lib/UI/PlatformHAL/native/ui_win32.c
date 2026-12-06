@@ -856,6 +856,14 @@ int32_t joyeer_ui_window_metrics(int64_t handle, uint8_t* out_metrics_20b) {
     return JOYEER_UI_OK;
 }
 
+int32_t joyeer_ui_window_safe_area(int64_t handle, uint8_t* out_insets_16b) {
+    if (!out_insets_16b) return JOYEER_UI_ERR_INVALID_ARGUMENT;
+    JoyeerUiWindow* win = joyeer_ui_internal_lookup_window(handle);
+    if (!win) return JOYEER_UI_ERR_INVALID_HANDLE;
+    memset(out_insets_16b, 0, JOYEER_UI_SAFE_AREA_BYTES);
+    return JOYEER_UI_OK;
+}
+
 static void pump_messages(void) {
     MSG msg;
     while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {

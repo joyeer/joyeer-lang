@@ -29,6 +29,7 @@ const char* platformName(TargetPlatform platform) {
         case TargetPlatform::windows: return "windows";
         case TargetPlatform::linux: return "linux";
         case TargetPlatform::macos: return "macos";
+        case TargetPlatform::ios: return "ios";
     }
     return "unknown";
 }
@@ -39,12 +40,15 @@ constexpr unsigned bit(TargetPlatform platform) {
     return 1u << static_cast<unsigned>(platform);
 }
 
-constexpr unsigned posixPlatforms = bit(TargetPlatform::linux) | bit(TargetPlatform::macos);
+constexpr unsigned darwinPlatforms = bit(TargetPlatform::macos) | bit(TargetPlatform::ios);
+constexpr unsigned posixPlatforms = bit(TargetPlatform::linux) | darwinPlatforms;
 constexpr unsigned everyPlatform = bit(TargetPlatform::windows) | posixPlatforms;
 
 std::string describe(unsigned mask) {
     std::string result;
-    for (const auto platform : {TargetPlatform::windows, TargetPlatform::linux, TargetPlatform::macos}) {
+    for (const auto platform : {
+            TargetPlatform::windows, TargetPlatform::linux,
+            TargetPlatform::macos, TargetPlatform::ios}) {
         if ((mask & bit(platform)) == 0) continue;
         if (!result.empty()) result += ", ";
         result += platformName(platform);
@@ -218,11 +222,13 @@ private:
             if (text == "windows") mask |= bit(TargetPlatform::windows);
             else if (text == "linux") mask |= bit(TargetPlatform::linux);
             else if (text == "macos") mask |= bit(TargetPlatform::macos);
+            else if (text == "ios") mask |= bit(TargetPlatform::ios);
+            else if (text == "darwin") mask |= darwinPlatforms;
             else if (text == "posix") mask |= posixPlatforms;
             else {
                 report(PlatformDiagnosticId::unknownName, argument->span,
                        "unknown platform '" + std::string(text) + "'",
-                       "use windows, linux, macos, or posix");
+                       "use windows, linux, macos, ios, darwin, or posix");
                 valid = false;
             }
         }

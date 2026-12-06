@@ -54,7 +54,7 @@ private func prefersRelaxedAccounting(): Bool {
     return targetArchitecture() == 2
 }
 
-@platform(linux, macos)
+@platform(posix)
 private func prefersRelaxedAccounting(): Bool {
     return false
 }
@@ -81,12 +81,12 @@ private func virtualFree(address: Int, size: Int, kind: UInt32): Int32
 private func systemCall(number: Int, first: Int, second: Int, third: Int, fourth: Int, fifth: Int,
     sixth: Int): Int
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "mmap")
 private func memoryMap(address: Int, length: Int, protection: Int32, flags: Int32,
     descriptor: Int32, offset: Int): Int
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "munmap")
 private func memoryUnmap(address: Int, length: Int): Int32
 
@@ -104,7 +104,7 @@ public func unmapPages(address: Int, size: Int): Void {
 }
 
 // MAP_PRIVATE | MAP_ANONYMOUS is 0x1002 on macOS, 0x22 on Linux.
-@platform(macos)
+@platform(darwin)
 public func mapPages(size: Int): Int {
     let address = memoryMap(address: 0, length: size, protection: 3, flags: 4098,
         descriptor: -1, offset: 0)
@@ -112,7 +112,7 @@ public func mapPages(size: Int): Int {
     return address
 }
 
-@platform(macos)
+@platform(darwin)
 public func unmapPages(address: Int, size: Int): Void {
     memoryUnmap(address: address, length: size)
 }
@@ -237,7 +237,7 @@ private func mappingPrefix(address: Int): Int {
     return address & (pageBytes - 1)
 }
 
-@platform(windows, macos)
+@platform(windows, darwin)
 private func mappingPrefix(address: Int): Int {
     return 0
 }
@@ -313,7 +313,7 @@ private func takeMoved(size: Int, previous: Int): Int {
     return take(size: size)
 }
 
-@platform(windows, macos)
+@platform(windows, darwin)
 private func takeMoved(size: Int, previous: Int): Int {
     return take(size: size)
 }
@@ -356,7 +356,7 @@ private func resizeLarge(address: Int, prefix: Int, before: Int, after: Int): In
     return 0
 }
 
-@platform(windows, macos)
+@platform(windows, darwin)
 private func resizeLarge(address: Int, prefix: Int, before: Int, after: Int): Int {
     if before == after { return address }
     return 0

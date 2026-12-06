@@ -15,6 +15,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -1816,4 +1817,143 @@ TEST(LLVMBackendABITest, RejectsAnOpcodeOutsideTheTable) {
     if (nativeModule != nullptr) joyeer_backend_destroy_module(nativeModule);
     EXPECT_NE(messages.find("unknown opcode"), std::string::npos) << messages;
 }
+
+TEST_F(LLVMBackendTest, InternalizesNonExportedFunctionsForObjectOutput) {
+    joyeer::llvmbackend::EmitOptions options;
+    options.internalizeFunctions = true;
+    ASSERT_NO_FATAL_FAILURE(emit(
+            "func helper(x: Int): Int { return x + 1 }\n"
+            "func main() { print(value: helper(x: 41)) }\n",
+            false, options));
+    ASSERT_TRUE(result.succeeded()) << joyeer::llvmbackend::dump(result.diagnostics);
+    EXPECT_TRUE(result.hasEntryPoint);
+    EXPECT_NE(result.text.find("define internal "), std::string::npos) << result.text;
+    EXPECT_NE(result.text.find("define i64 @joyeer_main("), std::string::npos) << result.text;
+    EXPECT_NE(result.text.find("define i32 @joyeer_main_uses_arguments("), std::string::npos) << result.text;
+    // No joyeer_fn_* function may retain external linkage in object output.
+    EXPECT_EQ(result.text.find("define i64 @joyeer_fn_"), std::string::npos) << result.text;
+    EXPECT_EQ(result.text.find("define void @joyeer_fn_"), std::string::npos) << result.text;
+}
+
+TEST(LLVMBackendABITest, RejectsInvalidInternalizeFlag) {
+    joyeer::ir::Module module;
+    module.sourceName = "invalid-flag.joyeer";
+    module.types = { { 0, "Void", joyeer::typing::TypeKind::voidType } };
+    joyeer::llvmbackend::wire::Writer writer;
+    writer(module);
+    const JoyeerBackendModuleOptions options {
+        JOYEER_BACKEND_ABI_VERSION, sizeof(JoyeerBackendModuleOptions), joyeer::llvmbackend::wire::version,
+        writer.bytes.data(), writer.bytes.size(), JOYEER_BACKEND_O0, 0, 0, 0,
+        nullptr, 2,
+    };
+    JoyeerBackendModule* nativeModule = nullptr;
+    EXPECT_EQ(joyeer_backend_build_module(&options, &nativeModule, nullptr, nullptr),
+              JOYEER_BACKEND_INVALID_ARGUMENT);
+    EXPECT_EQ(nativeModule, nullptr);
+}
+
+TEST(LLVMBackendABITest, RejectsUnsupportedTargetTriples) {
+    joyeer::ir::Module module;
+    module.sourceName = "bad-target.joyeer";
+    module.types = { { 0, "Void", joyeer::typing::TypeKind::voidType } };
+    joyeer::llvmbackend::wire::Writer writer;
+    writer(module);
+    for (const char* triple : {
+            "arm64-apple-tvos17.0",
+            "arm64-apple-darwin",
+            "arm64-apple-ios17.0-macabi",
+            "arm64-apple-ios15.0",
+            "x86_64-apple-ios17.0",
+            "not-a-valid-triple",
+        }) {
+        const JoyeerBackendModuleOptions options {
+            JOYEER_BACKEND_ABI_VERSION, sizeof(JoyeerBackendModuleOptions), joyeer::llvmbackend::wire::version,
+            writer.bytes.data(), writer.bytes.size(), JOYEER_BACKEND_O0, 0, 0, 0,
+            triple, 0,
+        };
+        JoyeerBackendModule* nativeModule = nullptr;
+        EXPECT_EQ(joyeer_backend_build_module(&options, &nativeModule, nullptr, nullptr),
+                  JOYEER_BACKEND_INVALID_IR) << triple;
+        EXPECT_EQ(nativeModule, nullptr) << triple;
+    }
+}
+
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+TEST_F(LLVMBackendTest, EmitsIosAndSimulatorArm64MachOObjectsWithBuildVersion) {
+    struct Case {
+        const char* triple;
+        uint32_t expectedPlatform; // Mach-O PLATFORM_IOS = 2, PLATFORM_IOSSIMULATOR = 7
+    };
+    for (const auto& item : {
+            Case {"arm64-apple-ios17.0", 2u},
+            Case {"arm64-apple-ios17.0-simulator", 7u},
+        }) {
+        joyeer::llvmbackend::EmitOptions emitOptions;
+        emitOptions.emitText = false;
+        emitOptions.emitLineTables = true;
+        emitOptions.emitVariables = true;
+        emitOptions.debugInfoFormat = joyeer::DebugInfoFormat::dwarf;
+        emitOptions.targetTriple = item.triple;
+        emitOptions.internalizeFunctions = true;
+        ASSERT_NO_FATAL_FAILURE(emit(
+                "func add(a: Int, b: Int): Int { return a + b }\n"
+                "func main() { print(value: add(a: 20, b: 22)) }\n",
+                true, emitOptions));
+        ASSERT_TRUE(result.succeeded()) << item.triple << ": " << joyeer::llvmbackend::dump(result.diagnostics);
+        ASSERT_NE(result.module, nullptr);
+
+        const auto outPath = std::filesystem::temp_directory_path() /
+                ("joyeer-ios-test-" + std::to_string(getpid()) + "-" + std::to_string(item.expectedPlatform) + ".o");
+        joyeer::native::LinkOptions linkOptions;
+        linkOptions.outputFile = outPath;
+        linkOptions.optimizationLevel = joyeer::OptimizationLevel::O2;
+        linkOptions.debugInfo.emitLineTables = true;
+        linkOptions.debugInfo.emitVariables = true;
+        linkOptions.module = result.module;
+        linkOptions.targetTriple = item.triple;
+        const auto emitted = joyeer::native::Linker().emitObject("", linkOptions);
+        ASSERT_TRUE(emitted.succeeded()) << item.triple << ": " << joyeer::native::dump(emitted.diagnostics);
+
+        std::ifstream file(outPath, std::ios::binary);
+        ASSERT_TRUE(file.good());
+        const std::vector<uint8_t> bytes(
+                (std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        std::error_code ec;
+        std::filesystem::remove(outPath, ec);
+
+        auto readU32 = [&](size_t off) -> uint32_t {
+            return static_cast<uint32_t>(bytes[off]) |
+                    (static_cast<uint32_t>(bytes[off + 1]) << 8) |
+                    (static_cast<uint32_t>(bytes[off + 2]) << 16) |
+                    (static_cast<uint32_t>(bytes[off + 3]) << 24);
+        };
+        ASSERT_GE(bytes.size(), 32u);
+        EXPECT_EQ(readU32(0), 0xfeedfacfu);   // MH_MAGIC_64
+        EXPECT_EQ(readU32(4), 0x0100000cu);   // CPU_TYPE_ARM64
+        const uint32_t ncmds = readU32(16);
+        size_t cursor = 32;
+        bool foundBuildVersion = false;
+        bool foundDebugLine = false;
+        for (uint32_t cmd = 0; cmd < ncmds && cursor + 8 <= bytes.size(); ++cmd) {
+            const uint32_t cmdId = readU32(cursor);
+            const uint32_t cmdSize = readU32(cursor + 4);
+            if (cmdId == 0x32u && cursor + 24 <= bytes.size()) { // LC_BUILD_VERSION
+                foundBuildVersion = true;
+                EXPECT_EQ(readU32(cursor + 8), item.expectedPlatform) << item.triple;
+                EXPECT_EQ(readU32(cursor + 12), 0x00110000u) << item.triple; // 17.0.0
+            } else if (cmdId == 0x19u && cursor + 72 <= bytes.size()) { // LC_SEGMENT_64
+                const uint32_t nsects = readU32(cursor + 64);
+                size_t sect = cursor + 72;
+                for (uint32_t s = 0; s < nsects && sect + 80 <= bytes.size(); ++s, sect += 80) {
+                    const std::string_view sectName(reinterpret_cast<const char*>(&bytes[sect]), 12);
+                    if (sectName == "__debug_line") foundDebugLine = true;
+                }
+            }
+            cursor += cmdSize;
+        }
+        EXPECT_TRUE(foundBuildVersion) << item.triple;
+        EXPECT_TRUE(foundDebugLine) << item.triple << " (DWARF __debug_line must survive -O2 inlining into joyeer_main)";
+    }
+}
+#endif
 } // namespace

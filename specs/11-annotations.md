@@ -90,21 +90,25 @@ func separator(): UInt8 { return b'/' }
 
 `@platform(name, ...)` selects a top-level function by target platform. It
 takes one or more unlabelled identifiers, each a platform name or a group.
-Platform names select operating systems only; architectures are not
-selectable.
+Platform names select operating systems only; architectures and environments
+(such as the iOS Simulator) are not selectable.
 
 | Name | Selects |
 |---|---|
-| `windows`, `linux`, `macos` | that operating system |
-| `posix` | every supported platform other than `windows` |
+| `windows`, `linux`, `macos`, `ios` | that operating system (`ios` covers iOS and iPadOS, both device and simulator) |
+| `darwin` | `macos` and `ios` |
+| `posix` | every supported platform other than `windows` (`linux`, `macos`, `ios`) |
 
 A list is a union, so repeating or overlapping names within one list is
 accepted and harmless. Names are case-sensitive; `unix` is not a name.
 
 **Target platform.** A compilation has one target platform: the operating
-system it generates code for, which is the host. Code generation for any
-other target is rejected (`driver.unsupported-target-platform`); a toolchain
-client may select another target only to validate, without generating code.
+system it targets, defaulting to the host. Code generation for an unsupported
+cross-target (or linking a non-host executable) is rejected
+(`driver.unsupported-target-platform`); a toolchain client may select any
+supported platform to validate without generating code, and supported
+cross-compilation targets (such as `ios` from a macOS ARM64 host) emit target
+objects or textual IR.
 The implementation detail is in
 [the implemented surface](../docs/impl/supported-features.md).
 
@@ -121,8 +125,11 @@ one of them carries `@platform`. A `private` function belongs to the variants
 of its own file only, unless a non-private function of that name exists in the
 module. For every module, independent of the target:
 
-- Platform sets must not overlap. An unannotated function of the same name
-  selects every platform, so it overlaps every `@platform` variant.
+- Platform sets must not overlap. Group names expand to their constituent
+  platforms before overlap checking (for example, `@platform(darwin)` overlaps
+  `@platform(macos)`, `@platform(ios)`, and `@platform(posix)`). An
+  unannotated function of the same name selects every platform, so it overlaps
+  every `@platform` variant.
 - Variants must have the same signature: visibility, argument labels, `@collect`
   annotations (§3.2.8), access effects, parameter types, and result type. Types
   are compared by canonical
@@ -160,6 +167,7 @@ annotation is reported by the parser as `parser.unsupported-syntax`. A
 compilation with any `platform.*` diagnostic reports only those; name
 resolution and later stages do not run.
 
-**Design rationale.** See [decision 0002](../docs/decisions/0002-platform-annotation.md).
+**Design rationale.** See [decision 0002](../docs/decisions/0002-platform-annotation.md)
+and [decision 0048](../docs/decisions/0048-ios-target-and-object-output.md).
 
 ---

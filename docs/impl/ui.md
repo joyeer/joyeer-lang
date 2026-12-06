@@ -109,6 +109,11 @@ void joyeer_ui_window_destroy(int64_t window);
 //   [16..20) f32 dpi_scale
 int32_t joyeer_ui_window_metrics(int64_t window, uint8_t* out_metrics_20b);
 
+// Query current window safe-area insets into a 16-byte buffer (Decision 0049):
+//   [0..4)  f32 top    [4..8)  f32 right
+//   [8..12) f32 bottom [12..16) f32 left (all in logical pixels; 0 on desktop)
+int32_t joyeer_ui_window_safe_area(int64_t window, uint8_t* out_insets_16b);
+
 // Block until at least one OS event or wake-up arrives, or timeout_ms elapses.
 // timeout_ms < 0 waits indefinitely; timeout_ms == 0 pumps without blocking.
 // Returns 1 if events are queued, 0 on timeout, < 0 on fatal error.
@@ -129,7 +134,7 @@ float joyeer_ui_bits_to_f32(uint32_t bits);
 
 | Offset | Type | Field | Notes |
 |---|---|---|---|
-| `0` | `UInt32` | `kind` | `1`=CloseRequested, `2`=Resized, `3`=DpiChanged, `4`=MouseMove, `5`=MouseDown, `6`=MouseUp, `7`=MouseWheel, `8`=KeyDown, `9`=KeyUp, `10`=TextInput, `11`=WakeUp, `12`=FocusChanged |
+| `0` | `UInt32` | `kind` | `1`=CloseRequested, `2`=Resized, `3`=DpiChanged, `4`=MouseMove, `5`=MouseDown, `6`=MouseUp, `7`=MouseWheel, `8`=KeyDown, `9`=KeyUp, `10`=TextInput, `11`=WakeUp, `12`=FocusChanged, `13`=TouchBegan, `14`=TouchMoved, `15`=TouchEnded, `16`=TouchCancelled, `17`=AppLifecycle, `18`=KeyboardInsetsChanged, `19`=SafeAreaChanged |
 | `4` | `UInt32` | `modifiers` | Bitmask: `1`=Shift, `2`=Ctrl, `4`=Alt, `8`=Meta |
 | `8` | `Float` | `x` | Logical X (mouse), or `delta_x` (wheel), or `dpi_scale` (DpiChanged) |
 | `12` | `Float` | `y` | Logical Y (mouse), or `delta_y` (wheel) |

@@ -61,6 +61,8 @@ typedef struct JoyeerBackendObjectOptions {
     JoyeerBackendOptimizationLevel optimizationLevel;
     /* When set, compile this module directly; llvmIR/llvmIRSize are ignored. */
     const JoyeerBackendModule* module;
+    /* Optional NUL-terminated normalized LLVM target triple; NULL or "" selects host. */
+    const char* targetTriple;
 } JoyeerBackendObjectOptions;
 
 typedef struct JoyeerBackendModuleOptions {
@@ -73,6 +75,10 @@ typedef struct JoyeerBackendModuleOptions {
     uint32_t emitLineTables;
     uint32_t emitVariables;
     uint32_t codeView;
+    /* Optional NUL-terminated normalized LLVM target triple; NULL or "" selects host. */
+    const char* targetTriple;
+    /* 1 to emit non-exported Joyeer functions with internal linkage (for `--emit-object`). */
+    uint32_t internalizeFunctions;
 } JoyeerBackendModuleOptions;
 
 typedef struct JoyeerBackendIRDiagnostic {

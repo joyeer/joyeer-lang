@@ -99,7 +99,7 @@ private func nameTooLongCode(): Int { return 38 }
 @platform(linux)
 private func nameTooLongCode(): Int { return 36 }
 
-@platform(macos)
+@platform(darwin)
 private func nameTooLongCode(): Int { return 63 }
 
 private func legacyError(code: Int): IOError {

@@ -56,6 +56,8 @@ Result Emitter::emit(const ir::Module& module, const EmitOptions& options) const
         writer.bytes.data(), writer.bytes.size(),
         static_cast<JoyeerBackendOptimizationLevel>(options.optimizationLevel),
         options.emitLineTables, options.emitVariables, options.debugInfoFormat == DebugInfoFormat::codeView,
+        options.targetTriple.empty() ? nullptr : options.targetTriple.c_str(),
+        options.internalizeFunctions ? 1u : 0u,
     };
     JoyeerBackendModule* nativeModule = nullptr;
     CallbackState state {result};

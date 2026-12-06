@@ -21,22 +21,22 @@ private func load64(address: Int): UInt64
 @c_extern(symbol: "joyeer_intrinsic_static_slot")
 private func staticSlot(index: Int): Int
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "__error")
 private func errnoLocation(): Int
 
 // The calling thread's `errno`.
-@platform(macos)
+@platform(darwin)
 func cErrno(): Int32 {
     return load32(address: errnoLocation()) as Int32
 }
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "_NSGetEnviron")
 private func environLocation(): Int
 
 // The address of the process environment block, as `envp` for spawning.
-@platform(macos)
+@platform(darwin)
 func cEnvironment(): Int {
     return load64(address: environLocation()) as Int
 }

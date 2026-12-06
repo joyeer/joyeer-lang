@@ -9,52 +9,52 @@ private let statSize: Int = 256
 private let directoryBufferSize: Int = 2048
 private let crossDevice: Int = 18
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "joyeer_intrinsic_darwin_openat_mode", pointer: "path")
 private func openAtMode(path: inout [UInt8], descriptor: Int32, flags: Int32, mode: Int32): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "fstatat", pointer: "path", pointer: "info")
 private func statAt(descriptor: Int32, path: [UInt8], info: inout [UInt8], flags: Int32): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "fstatfs", pointer: "info")
 private func statFilesystem(descriptor: Int32, info: inout [UInt8]): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "mkdirat", pointer: "path")
 private func makeDirectoryAt(descriptor: Int32, path: [UInt8], mode: UInt16): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "unlinkat", pointer: "path")
 private func unlinkAt(descriptor: Int32, path: [UInt8], flags: Int32): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "renameatx_np", pointer: "from", pointer: "to")
 private func renameAt(sourceParent: Int32, from: [UInt8], targetParent: Int32, to: [UInt8], flags: UInt32): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "fdopendir")
 private func adoptDirectory(descriptor: Int32): Int
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "flock")
 private func flockP(descriptor: Int32, flags: Int32): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "fchmod")
 private func chmodDescriptor(descriptor: Int32, mode: UInt16): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "realpath", pointer: "path", pointer: "resolved")
 private func resolvePath(path: [UInt8], resolved: inout [UInt8]): Int
 
-@platform(macos)
+@platform(darwin)
 private func darwinStatus(status: Int32): Int {
     return if status < 0 { 0 - (cErrno() as Int) } else { status as Int }
 }
 
-@platform(macos)
+@platform(darwin)
 private func openAt(parent: Int, name: [UInt8], flags: Int32, mode: Int32): Int {
     var path = name
     var status = -4
@@ -65,19 +65,19 @@ private func openAt(parent: Int, name: [UInt8], flags: Int32, mode: Int32): Int 
     return status
 }
 
-@platform(macos)
+@platform(darwin)
 private func volume(info: [UInt8]): Int {
     return (hostWord(bytes: info, offset: 0) & 0xFFFFFFFF) as Int
 }
 
-@platform(macos)
+@platform(darwin)
 private func directoryVolume(parent: borrowing DirectoryAnchor): Int {
     var info = zeroBuffer(count: statSize)
     let status = darwinStatus(status: fstatP(descriptor: parent.handle as Int32, buffer: &info))
     return if status < 0 { status } else { volume(info: info) }
 }
 
-@platform(macos)
+@platform(darwin)
 func childMetadata(parent: borrowing DirectoryAnchor, name: [UInt8]): Int {
     let device = directoryVolume(parent: parent)
     if device < 0 { return device }
@@ -89,7 +89,7 @@ func childMetadata(parent: borrowing DirectoryAnchor, name: [UInt8]): Int {
     return darwinModeKind(mode: halfWord(bytes: info, offset: 4))
 }
 
-@platform(macos)
+@platform(darwin)
 private func openCheckedChild(parent: borrowing DirectoryAnchor, name: [UInt8],
     flags: Int32, kind: Int): Int {
     let device = directoryVolume(parent: parent)
@@ -107,7 +107,7 @@ private func openCheckedChild(parent: borrowing DirectoryAnchor, name: [UInt8],
     return status
 }
 
-@platform(macos)
+@platform(darwin)
 private func requireLocalApfs(handle: Int): Int {
     // Darwin LP64 statfs: local mount flag at 64 and filesystem name at 72.
     var info = zeroBuffer(count: 2168)
@@ -120,7 +120,7 @@ private func requireLocalApfs(handle: Int): Int {
     return 0
 }
 
-@platform(macos)
+@platform(darwin)
 public func openDirectoryAnchor(path: String): Result<DirectoryAnchor, FileSystemError> {
     let handle = openAt(parent: -2, name: encodePath(path: path)?, flags: directoryFlag, mode: 0)
     if handle < 0 { return anchor(status: handle) }
@@ -132,29 +132,29 @@ public func openDirectoryAnchor(path: String): Result<DirectoryAnchor, FileSyste
     return anchor(status: handle)
 }
 
-@platform(macos)
+@platform(darwin)
 public func openChildDirectory(parent: borrowing DirectoryAnchor, name: String): Result<DirectoryAnchor, FileSystemError> {
     return anchor(status: openCheckedChild(parent: parent, name: childName(name: name)?, flags: directoryFlag, kind: 1))
 }
 
-@platform(macos)
+@platform(darwin)
 private func makeChildDirectory(parent: borrowing DirectoryAnchor, name: String, mode: UInt16): Result<Void, FileSystemError> {
     let path = childName(name: name)?
     return transactionStatus(status: darwinStatus(status: makeDirectoryAt(descriptor: parent.handle as Int32,
         path: path, mode: mode)))
 }
 
-@platform(macos)
+@platform(darwin)
 public func createChildDirectory(parent: borrowing DirectoryAnchor, name: String): Result<Void, FileSystemError> {
     return makeChildDirectory(parent: parent, name: name, mode: 511)
 }
 
-@platform(macos)
+@platform(darwin)
 public func createPrivateChildDirectory(parent: borrowing DirectoryAnchor, name: String): Result<Void, FileSystemError> {
     return makeChildDirectory(parent: parent, name: name, mode: 448)
 }
 
-@platform(macos)
+@platform(darwin)
 public func listChildEntries(parent: borrowing DirectoryAnchor, maximum: Int): Result<[String], FileSystemError> {
     if maximum < 0 { return .Err(.Other(invalidInputCode())) }
     let fd = openAt(parent: parent.handle, name: [b'.', 0], flags: directoryFlag, mode: 0)
@@ -183,7 +183,7 @@ public func listChildEntries(parent: borrowing DirectoryAnchor, maximum: Int): R
     return .Ok(names)
 }
 
-@platform(macos)
+@platform(darwin)
 private func readChildHandle(parent: borrowing DirectoryAnchor, name: String): Result<Int, FileSystemError> {
     let path = childName(name: name)?
     let kind = childMetadata(parent: parent, name: path)
@@ -194,7 +194,7 @@ private func readChildHandle(parent: borrowing DirectoryAnchor, name: String): R
     return .Ok(handle)
 }
 
-@platform(macos)
+@platform(darwin)
 public func readChildFilePrefix(parent: borrowing DirectoryAnchor, name: String,
     maximumBytes: Int): Result<String, FileSystemError> {
     if maximumBytes < 0 { return .Err(.Other(invalidInputCode())) }
@@ -203,12 +203,12 @@ public func readChildFilePrefix(parent: borrowing DirectoryAnchor, name: String,
     return .Ok(file.contents)
 }
 
-@platform(macos)
+@platform(darwin)
 public func openChildFileRead(parent: borrowing DirectoryAnchor, name: String): Result<FileReader, FileSystemError> {
     return .Ok(FileReader(handle: readChildHandle(parent: parent, name: name)?, state: 0))
 }
 
-@platform(macos)
+@platform(darwin)
 public func openPrivateChildFileNew(parent: borrowing DirectoryAnchor, name: String,
     executable: Bool): Result<FileWriter, FileSystemError> {
     let mode: Int32 = if executable { 448 } else { 384 }
@@ -222,12 +222,12 @@ public func openPrivateChildFileNew(parent: borrowing DirectoryAnchor, name: Str
     return .Ok(FileWriter(handle: handle, state: 0))
 }
 
-@platform(macos)
+@platform(darwin)
 public func openPrivateChildExecutableNew(parent: borrowing DirectoryAnchor, name: String): Result<FileWriter, FileSystemError> {
     return openPrivateChildFileNew(parent: parent, name: name, executable: true)
 }
 
-@platform(macos)
+@platform(darwin)
 public func writeChildFileRangeNew(parent: borrowing DirectoryAnchor, name: String,
     contents: String, start: Int, length: Int): Result<Void, FileSystemError> {
     if start < 0 || length < 0 || start > contents.count || length > contents.count - start {
@@ -239,7 +239,7 @@ public func writeChildFileRangeNew(parent: borrowing DirectoryAnchor, name: Stri
     return transactionStatus(status: 0 - firstFailure(work: work, closed: nativeClose(handle: handle)))
 }
 
-@platform(macos)
+@platform(darwin)
 public func sealChildFile(parent: borrowing DirectoryAnchor, name: String): Result<Void, FileSystemError> {
     let handle = readChildHandle(parent: parent, name: name)?
     let mode = darwinStatus(status: chmodDescriptor(descriptor: handle as Int32, mode: 256))
@@ -247,24 +247,24 @@ public func sealChildFile(parent: borrowing DirectoryAnchor, name: String): Resu
     return transactionStatus(status: 0 - firstFailure(work: 0 - work, closed: nativeClose(handle: handle)))
 }
 
-@platform(macos)
+@platform(darwin)
 private func removeAt(parent: borrowing DirectoryAnchor, name: String, flags: Int32): Result<Void, FileSystemError> {
     let path = childName(name: name)?
     return transactionStatus(status: darwinStatus(status: unlinkAt(descriptor: parent.handle as Int32,
         path: path, flags: flags)))
 }
 
-@platform(macos)
+@platform(darwin)
 public func removeChildFile(parent: borrowing DirectoryAnchor, name: String): Result<Void, FileSystemError> {
     return removeAt(parent: parent, name: name, flags: 0)
 }
 
-@platform(macos)
+@platform(darwin)
 public func removeChildDirectory(parent: borrowing DirectoryAnchor, name: String): Result<Void, FileSystemError> {
     return removeAt(parent: parent, name: name, flags: 0x80) // AT_REMOVEDIR
 }
 
-@platform(macos)
+@platform(darwin)
 private func renameBetween(parent: borrowing DirectoryAnchor, source: [UInt8],
     target: borrowing DirectoryAnchor, destination: [UInt8], replace: Bool): Int {
     let flags: UInt32 = if replace { 0 } else { 4 } // RENAME_EXCL
@@ -272,13 +272,13 @@ private func renameBetween(parent: borrowing DirectoryAnchor, source: [UInt8],
         targetParent: target.handle as Int32, to: destination, flags: flags))
 }
 
-@platform(macos)
+@platform(darwin)
 func renameChild(parent: borrowing DirectoryAnchor, source: [UInt8],
     destination: [UInt8], replace: Bool): Int {
     return renameBetween(parent: parent, source: source, target: parent, destination: destination, replace: replace)
 }
 
-@platform(macos)
+@platform(darwin)
 public func moveChildDirectoryNew(parent: borrowing DirectoryAnchor, source: String,
     destination: String): Result<Void, FileSystemError> {
     let from = childName(name: source)?
@@ -289,7 +289,7 @@ public func moveChildDirectoryNew(parent: borrowing DirectoryAnchor, source: Str
     return transactionStatus(status: renameChild(parent: parent, source: from, destination: to, replace: false))
 }
 
-@platform(macos)
+@platform(darwin)
 private func moveChildFile(parent: borrowing DirectoryAnchor, source: String,
     destination: borrowing DirectoryAnchor, name: String, replace: Bool): Result<Void, FileSystemError> {
     let from = childName(name: source)?
@@ -301,19 +301,19 @@ private func moveChildFile(parent: borrowing DirectoryAnchor, source: String,
         destination: to, replace: replace))
 }
 
-@platform(macos)
+@platform(darwin)
 public func moveChildFileNew(parent: borrowing DirectoryAnchor, source: String,
     destination: borrowing DirectoryAnchor, name: String): Result<Void, FileSystemError> {
     return moveChildFile(parent: parent, source: source, destination: destination, name: name, replace: false)
 }
 
-@platform(macos)
+@platform(darwin)
 public func replaceChildFileFrom(parent: borrowing DirectoryAnchor, source: String,
     destination: borrowing DirectoryAnchor, name: String): Result<Void, FileSystemError> {
     return moveChildFile(parent: parent, source: source, destination: destination, name: name, replace: true)
 }
 
-@platform(macos)
+@platform(darwin)
 public func lockDirectoryAnchor(parent: inout DirectoryAnchor, exclusive: Bool): Result<Void, FileSystemError> {
     let flags: Int32 = if exclusive { 6 } else { 5 } // LOCK_NB | LOCK_EX or LOCK_SH
     var status = -4
@@ -323,7 +323,7 @@ public func lockDirectoryAnchor(parent: inout DirectoryAnchor, exclusive: Bool):
     return transactionStatus(status: status)
 }
 
-@platform(macos)
+@platform(darwin)
 private func syncDescriptor(handle: Int): Int {
     var status = -4
     while status == -4 {
@@ -332,19 +332,19 @@ private func syncDescriptor(handle: Int): Int {
     return status
 }
 
-@platform(macos)
+@platform(darwin)
 public func syncDirectoryAnchor(parent: borrowing DirectoryAnchor): Result<Void, FileSystemError> {
     return transactionStatus(status: syncDescriptor(handle: parent.handle))
 }
 
-@platform(macos)
+@platform(darwin)
 public func syncChildFile(parent: borrowing DirectoryAnchor, name: String): Result<Void, FileSystemError> {
     let handle = readChildHandle(parent: parent, name: name)?
     let work = syncDescriptor(handle: handle)
     return transactionStatus(status: 0 - firstFailure(work: 0 - work, closed: nativeClose(handle: handle)))
 }
 
-@platform(macos)
+@platform(darwin)
 private func canonicalDarwinPath(path: String, kind: Int): Result<String, FileSystemError> {
     let name = encodePath(path: path)?
     var resolved = zeroBuffer(count: 1024) // Darwin PATH_MAX
@@ -360,17 +360,17 @@ private func canonicalDarwinPath(path: String, kind: Int): Result<String, FileSy
     return .Ok(canonical)
 }
 
-@platform(macos)
+@platform(darwin)
 public func canonicalFilePath(path: String): Result<String, FileSystemError> {
     return canonicalDarwinPath(path: path, kind: 0)
 }
 
-@platform(macos)
+@platform(darwin)
 public func canonicalDirectoryPath(path: String): Result<String, FileSystemError> {
     return canonicalDarwinPath(path: path, kind: 1)
 }
 
-@platform(macos)
+@platform(darwin)
 public func cacheFileIdentity(path: String): Result<String, FileSystemError> {
     let canonical = canonicalFilePath(path: path)?
     let handle = openAt(parent: -2, name: encodePath(path: canonical)?, flags: readRegularFlags, mode: 0)

@@ -28,7 +28,13 @@ llvm::Attribute::AttrKind cExtension(const llvm::Triple& target, llvm::Type* typ
 }
 
 Builder::Builder(ModuleStorage& storage, const ir::Module& source, EmitOptions options)
-    : storage(storage), source(source), options(options), builder(storage.context) {
+    : storage(storage),
+      source(source),
+      options(std::move(options)),
+      targetTriple(this->options.targetTriple.empty()
+              ? llvm::sys::getDefaultTargetTriple()
+              : llvm::Triple::normalize(this->options.targetTriple)),
+      builder(storage.context) {
     storage.module = std::make_unique<llvm::Module>(source.sourceName, context());
     module().setSourceFileName(source.sourceName);
     for (const auto& value : source.types) types.emplace(value.id, &value);
@@ -56,12 +62,26 @@ std::vector<Diagnostic> Builder::build() {
         return std::move(diagnostics);
     }
     try {
-        const llvm::Triple target(llvm::sys::getDefaultTargetTriple());
-        const bool supportedLinux = target.isOSLinux() &&
+        const llvm::Triple& target = targetTriple;
+        const bool supportedLinux = target.getOS() == llvm::Triple::Linux &&
                 (target.getEnvironment() == llvm::Triple::GNU || target.getEnvironment() == llvm::Triple::Musl);
+        const bool supportedMacOS = target.getOS() == llvm::Triple::MacOSX &&
+                target.getEnvironment() == llvm::Triple::UnknownEnvironment;
+        const bool supportedHostDarwin = options.targetTriple.empty() && target.getOS() == llvm::Triple::Darwin &&
+                target.getEnvironment() == llvm::Triple::UnknownEnvironment;
+        const bool supportedIOS = target.getOS() == llvm::Triple::IOS &&
+                (target.getEnvironment() == llvm::Triple::UnknownEnvironment || target.isSimulatorEnvironment()) &&
+                target.getArch() == llvm::Triple::aarch64 &&
+                target.getOSMajorVersion() >= 16;
         const bool supportedTarget =
                 (target.getArch() == llvm::Triple::x86_64 || target.getArch() == llvm::Triple::aarch64) &&
-                (supportedLinux || target.isMacOSX() || target.isWindowsMSVCEnvironment());
+                (supportedLinux || supportedMacOS || supportedHostDarwin || target.isWindowsMSVCEnvironment() ||
+                 supportedIOS);
+        if (!options.targetTriple.empty() && !supportedTarget) {
+            report(DiagnosticId::unsupportedType, {},
+                    "target triple '" + options.targetTriple + "' is not supported");
+            return std::move(diagnostics);
+        }
         for (const auto& function : source.functions) {
             if (function.nativeBinding.has_value() && !supportedTarget) {
                 report(DiagnosticId::unsupportedType, function.nativeBinding->span,
@@ -305,7 +325,7 @@ void Builder::defineTypes() {
     }
     for (const auto& [id, aggregate] : aggregates) loweredTypes.emplace(id, aggregate);
     // The target's layout, which folds `size_of` and places every `field_addr` (the portable module has none yet).
-    const llvm::DataLayout targetLayout(llvm::Triple(llvm::sys::getDefaultTargetTriple()).computeDataLayout());
+    const llvm::DataLayout targetLayout(targetTriple.computeDataLayout());
     for (const auto& [id, aggregate] : aggregates) {
         if (const auto found = structures.find(id); found != structures.end()) {
             std::vector<llvm::Type*> fields;
@@ -379,8 +399,10 @@ llvm::Function* Builder::declareFunction(const ir::Function& function) {
         parameters.emplace_back(parameter.value.type, parameter.value.category);
     }
     auto* declared = llvm::Function::Create(signatureType(parameters, function.resultType),
-            // Authorized runtime helpers cross native boundaries only through explicit C exports or callbacks.
-            source.isRuntimeObject || function.runtimeContext || function.nativeBinding.has_value()
+            // Authorized runtime helpers and `--emit-object` definitions cross native boundaries
+            // only through explicit C exports, `joyeer_main`, or callbacks.
+            source.isRuntimeObject || options.internalizeFunctions || function.runtimeContext ||
+                    function.nativeBinding.has_value()
                     ? llvm::GlobalValue::InternalLinkage : llvm::GlobalValue::ExternalLinkage,
             "joyeer_fn_" + std::to_string(function.id), module());
     declared->setAttributes(signatureAttributes(parameters));
@@ -449,7 +471,7 @@ llvm::Function* Builder::declareCFunction(std::string_view name, llvm::Type* res
         llvm::ArrayRef<typing::TypeKind> parameterKinds, typing::TypeKind resultKind, bool variadic) {
     const llvm::StringRef symbol(name.data(), name.size());
     auto* signature = llvm::FunctionType::get(result, parameters, variadic);
-    const llvm::Triple target(llvm::sys::getDefaultTargetTriple());
+    const llvm::Triple& target = targetTriple;
     llvm::AttributeList attributes;
     if (resultKind == typing::TypeKind::never) {
         // A C function that does not return: the call site is followed by unreachable.

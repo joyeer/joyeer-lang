@@ -21,79 +21,79 @@ private let kindFile: Int = 32768
 private let kindDirectory: Int = 16384
 private let kindSymlink: Int = 40960
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "openx_np", pointer: "path")
 private func openWithSecurity(path: [UInt8], flags: Int32, security: Int): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "filesec_init")
 private func fileSecurity(): Int
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "filesec_set_property", pointer: "value")
 private func setFileSecurity(security: Int, property: UInt32, value: [UInt8]): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "filesec_free")
 private func freeFileSecurity(security: Int): Void
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "close")
 private func closeDescriptorP(descriptor: Int32): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "read", pointer: "buffer")
 private func readDescriptorP(descriptor: Int32, buffer: inout [UInt8], count: Int): Int
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "write", pointer: "buffer")
 private func writeDescriptorP(descriptor: Int32, buffer: [UInt8], count: Int): Int
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "mkdir", pointer: "path")
 private func mkdirP(path: [UInt8], mode: UInt32): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "unlink", pointer: "path")
 private func unlinkP(path: [UInt8]): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "rename", pointer: "source", pointer: "destination")
 private func renameP(source: [UInt8], destination: [UInt8]): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "rmdir", pointer: "path")
 private func rmdirP(path: [UInt8]): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "opendir", pointer: "path")
 private func opendirP(path: [UInt8]): Int
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "closedir")
 private func closedirP(directory: Int): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "readdir_r", pointer: "entry", pointer: "found")
 private func readdirP(directory: Int, entry: inout [UInt8], found: inout [UInt8]): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "lstat", pointer: "path", pointer: "buffer")
 private func lstatP(path: [UInt8], buffer: inout [UInt8]): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "fstat", pointer: "buffer")
 func fstatP(descriptor: Int32, buffer: inout [UInt8]): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "access", pointer: "path")
 private func accessP(path: [UInt8], mode: Int32): Int32
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "readlink", pointer: "path", pointer: "buffer")
 private func readlinkP(path: [UInt8], buffer: inout [UInt8], capacity: Int): Int
 
-@platform(macos)
+@platform(darwin)
 func nativeReadLink(path: [UInt8], buffer: inout [UInt8]): Int {
     let capacity = buffer.count
     let length = readlinkP(path: path, buffer: &buffer, capacity: capacity)
@@ -114,7 +114,7 @@ public func readSymbolicLink(path: String): Result<String, FileSystemError> {
     return .Ok(target)
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeExecutableAccess(path: [UInt8]): Int {
     if accessP(path: path, mode: 1) != 0 { return lastFailure() }
     return 0
@@ -124,13 +124,13 @@ func nativeExecutableAccess(path: [UInt8]): Int {
 @platform(linux)
 func encodingErrno(): Int { return 84 }
 
-@platform(macos)
+@platform(darwin)
 func encodingErrno(): Int { return 92 }
 
 @platform(linux)
 func nameTooLongErrno(): Int { return 36 }
 
-@platform(macos)
+@platform(darwin)
 func nameTooLongErrno(): Int { return 63 }
 
 @platform(posix)
@@ -182,12 +182,12 @@ func needsSeparator(base: String): Bool {
     return base[base.count - 1] != b'/'
 }
 
-@platform(macos)
+@platform(darwin)
 private func lastFailure(): Int {
     return 0 - (cErrno() as Int)
 }
 
-@platform(macos)
+@platform(darwin)
 private func openDescriptor(path: [UInt8], flags: Int32, security: Int): Int {
     var status = 0 - interrupted
     while status == 0 - interrupted {
@@ -197,12 +197,12 @@ private func openDescriptor(path: [UInt8], flags: Int32, security: Int): Int {
     return status
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeOpenRead(path: [UInt8]): Int {
     return openDescriptor(path: path, flags: closeOnExec, security: 0)
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeOpenIdentity(path: [UInt8], directory: Bool): Int {
     // O_SEARCH is O_EXEC | O_DIRECTORY on Darwin; it does not request listing access.
     if directory { return openDescriptor(path: path, flags: closeOnExec | 0x40100000, security: 0) }
@@ -210,7 +210,7 @@ func nativeOpenIdentity(path: [UInt8], directory: Bool): Int {
     return openDescriptor(path: path, flags: closeOnExec | 0x0104, security: 0)
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeFileIdentity(handle: Int, directory: Bool): Result<FileIdentity, FileSystemError> {
     var info = zeroBuffer(count: statxBufferSize)
     if fstatP(descriptor: handle as Int32, buffer: &info) != 0 {
@@ -224,7 +224,7 @@ func nativeFileIdentity(handle: Int, directory: Bool): Result<FileIdentity, File
         low: hostWord(bytes: info, offset: 8), high: 0))
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeOpenNew(path: [UInt8]): Int {
     let security = fileSecurity()
     if security == 0 { return lastFailure() }
@@ -240,7 +240,7 @@ func nativeOpenNew(path: [UInt8]): Int {
     return descriptor
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeRead(handle: Int, buffer: inout [UInt8], count: Int): Int {
     var status = 0 - interrupted
     while status == 0 - interrupted {
@@ -250,7 +250,7 @@ func nativeRead(handle: Int, buffer: inout [UInt8], count: Int): Int {
     return status
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeWrite(handle: Int, buffer: [UInt8], count: Int): Int {
     var status = 0 - interrupted
     while status == 0 - interrupted {
@@ -260,31 +260,31 @@ func nativeWrite(handle: Int, buffer: [UInt8], count: Int): Int {
     return status
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeClose(handle: Int): Int {
     if closeDescriptorP(descriptor: handle as Int32) != 0 { return lastFailure() }
     return 0
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeReplaceFile(source: [UInt8], destination: [UInt8]): Int {
     if renameP(source: source, destination: destination) != 0 { return lastFailure() }
     return 0
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeCreateDirectory(path: [UInt8]): Int {
     if mkdirP(path: path, mode: directoryMode) != 0 { return lastFailure() }
     return 0
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeRemoveFile(path: [UInt8]): Int {
     if unlinkP(path: path) != 0 { return lastFailure() }
     return 0
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeRemoveDirectory(path: [UInt8]): Int {
     let kind = nativeKind(path: path)
     if kind < 0 { return kind }
@@ -293,7 +293,7 @@ func nativeRemoveDirectory(path: [UInt8]): Int {
     return 0
 }
 
-@platform(macos)
+@platform(darwin)
 func darwinModeKind(mode: Int): Int {
     let format = mode & kindMask
     if format == kindFile { return 0 }
@@ -308,17 +308,17 @@ func halfWord(bytes: [UInt8], offset: Int): Int {
 
 // Kind tags: 0 file, 1 directory, 2 symlink, 3 other. The leaf is never followed.
 // st_mode sits at offset 4 of the 64-bit struct stat.
-@platform(macos)
+@platform(darwin)
 func nativeKind(path: [UInt8]): Int {
     var buffer = zeroBuffer(count: statxBufferSize)
     if lstatP(path: path, buffer: &buffer) != 0 { return lastFailure() }
     return darwinModeKind(mode: halfWord(bytes: buffer, offset: 4))
 }
 
-@platform(macos)
+@platform(darwin)
 func nameOffset(): Int { return 21 }
 
-@platform(macos)
+@platform(darwin)
 func nativeDirectoryNext(directory: inout DirectoryReader): Result<String?, Int> {
     let handle = directory.handle
     var found = zeroBuffer(count: 8)
@@ -331,7 +331,7 @@ func nativeDirectoryNext(directory: inout DirectoryReader): Result<String?, Int>
     return posixDirectoryName(bytes: directory.buffer, start: nameOffset(), end: direntBufferSize)
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeOpenDirectory(path: String, bytes: [UInt8]): Result<DirectoryReader, FileSystemError> {
     let handle = opendirP(path: bytes)
     if handle == 0 { return .Err(classifyError(code: 0 - lastFailure())) }
@@ -339,7 +339,7 @@ func nativeOpenDirectory(path: String, bytes: [UInt8]): Result<DirectoryReader, 
         cursor: 0, limit: 0))
 }
 
-@platform(macos)
+@platform(darwin)
 func nativeCloseDirectory(handle: Int): Int {
     if closedirP(directory: handle) != 0 { return lastFailure() }
     return 0

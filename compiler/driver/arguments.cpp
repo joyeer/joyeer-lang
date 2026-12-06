@@ -12,6 +12,10 @@
 #include <windows.h>
 #endif
 
+#ifndef JOYEER_MACOS_DEPLOYMENT_TARGET
+#define JOYEER_MACOS_DEPLOYMENT_TARGET ""
+#endif
+
 using joyeer::OutputMode;
 
 namespace {
@@ -136,7 +140,9 @@ CommandLineArguments::CommandLineArguments(
         for (int index = 0; index < argc; ++index) {
             const char* code = "source-file.read-failed";
             if (!arguments.empty()) {
-                if (arguments.back() == "-o" || arguments.back() == "--emit-llvm") {
+                if (arguments.back() == "-o" || arguments.back() == "--emit-llvm" ||
+                    arguments.back() == "--emit-object" || arguments.back() == "--emit-runtime-object" ||
+                    arguments.back() == "--emit-asan-runtime-object") {
                     code = "driver.output-file-error";
                 } else if (arguments.back() == "--module-source") {
                     code = "module.read-source";
@@ -180,6 +186,10 @@ void CommandLineArguments::parse(std::vector<std::string>& arguments) {
     }
     bool parseOptions = true;
     bool moduleNameProvided = false;
+    bool outputModeProvided = false;
+    bool targetProvided = false;
+    bool debugFormatExplicit = false;
+    std::optional<joyeer::ParsedTarget> parsedTarget;
 
     iterator++;
     for (; iterator != arguments.end(); ++iterator) {
@@ -212,10 +222,12 @@ void CommandLineArguments::parse(std::vector<std::string>& arguments) {
             debugInfo.emitVariables = true;
         } else if (parseOptions && *iterator == "-gdwarf") {
             automaticDebug = false;
+            debugFormatExplicit = true;
             debugInfo.emitLineTables = true;
             debugInfo.format = joyeer::DebugInfoFormat::dwarf;
         } else if (parseOptions && *iterator == "-gcodeview") {
             automaticDebug = false;
+            debugFormatExplicit = true;
             debugInfo.emitLineTables = true;
             debugInfo.format = joyeer::DebugInfoFormat::codeView;
         } else if (parseOptions && iterator->starts_with("-g")) {
@@ -382,7 +394,34 @@ void CommandLineArguments::parse(std::vector<std::string>& arguments) {
                     runtimeModules.push_back(*iterator);
                 }
             }
+        } else if (parseOptions && *iterator == "--target") {
+            ++iterator;
+            if (iterator == arguments.end() || iterator->empty() || iterator->starts_with('-')) {
+                diagnostics->reportDiagnostic(ErrorLevel::failure, "driver.unsupported-target-platform",
+                        "--target requires a target triple (for example arm64-apple-ios17.0 or arm64-apple-ios17.0-simulator)");
+                if (iterator == arguments.end()) break;
+                if (!iterator->empty()) --iterator;
+                continue;
+            }
+            if (targetProvided) {
+                diagnostics->reportDiagnostic(ErrorLevel::failure, "driver.unsupported-target-platform",
+                        "--target may only be specified once");
+                continue;
+            }
+            targetProvided = true;
+            const auto parsed = joyeer::parseTargetTriple(*iterator, JOYEER_MACOS_DEPLOYMENT_TARGET);
+            if (!parsed.has_value()) {
+                diagnostics->reportDiagnostic(ErrorLevel::failure, "driver.unsupported-target-platform",
+                        "unsupported or malformed target triple '" + *iterator +
+                        "'; expected e.g. arm64-apple-macos, arm64-apple-ios17.0, arm64-apple-ios17.0-simulator "
+                        "(iOS >= 16.0), x86_64-pc-windows-msvc, or aarch64-unknown-linux-gnu");
+            } else {
+                parsedTarget = *parsed;
+                targetPlatform = parsed->platform;
+                targetTriple = parsed->normalizedTriple;
+            }
         } else if (parseOptions && (*iterator == "--emit-llvm" || *iterator == "-o" ||
+                                   *iterator == "--emit-object" ||
                                    *iterator == "--emit-runtime-object" ||
                                    *iterator == "--emit-asan-runtime-object")) {
             const auto option = *iterator;
@@ -403,6 +442,12 @@ void CommandLineArguments::parse(std::vector<std::string>& arguments) {
                 --iterator;
                 continue;
             }
+            if (outputModeProvided) {
+                diagnostics->reportDiagnostic(ErrorLevel::failure, "driver.conflicting-output-modes",
+                        "conflicting output options; specify at most one of -o, --emit-llvm, --emit-object, --emit-runtime-object, or --emit-asan-runtime-object");
+                continue;
+            }
+            outputModeProvided = true;
             sanitizeRuntimeObject = option == "--emit-asan-runtime-object";
 #if !defined(JOYEER_SANITIZE_RUNTIME)
             if (sanitizeRuntimeObject) {
@@ -412,9 +457,11 @@ void CommandLineArguments::parse(std::vector<std::string>& arguments) {
 #endif
             outputMode = option == "--emit-llvm"
                     ? OutputMode::llvmIR
-                    : option == "--emit-runtime-object" || sanitizeRuntimeObject
-                            ? OutputMode::runtimeObject
-                            : OutputMode::executable;
+                    : option == "--emit-object"
+                            ? OutputMode::object
+                            : option == "--emit-runtime-object" || sanitizeRuntimeObject
+                                    ? OutputMode::runtimeObject
+                                    : OutputMode::executable;
             if (iterator->empty()) {
                 diagnostics->reportDiagnostic(
                         ErrorLevel::failure, "driver.output-file-error",
@@ -502,6 +549,24 @@ void CommandLineArguments::parse(std::vector<std::string>& arguments) {
                     "native library must be a regular file: '" + pathUtf8(library) + "'");
         }
     }
+    if (parsedTarget.has_value()) {
+        if (outputMode == OutputMode::executable && !joyeer::isHostTarget(*parsedTarget)) {
+            diagnostics->reportDiagnostic(ErrorLevel::failure, "driver.unsupported-target-platform",
+                    "executable linking (-o) is supported only for the host target; use --emit-object for '" +
+                    parsedTarget->normalizedTriple + "'");
+        } else if (outputMode != OutputMode::validate && !joyeer::supportsCodeGeneration(*parsedTarget)) {
+            diagnostics->reportDiagnostic(ErrorLevel::failure, "driver.unsupported-target-platform",
+                    "code generation for target '" + parsedTarget->normalizedTriple +
+                    "' is not supported on this host");
+        }
+    }
+    if (!debugFormatExplicit) {
+        debugInfo.format = joyeer::defaultDebugInfoFormat(targetPlatform);
+    }
+    if (outputMode == OutputMode::object && !nativeLibraries.empty()) {
+        diagnostics->reportDiagnostic(ErrorLevel::failure, "driver.native-library-error",
+                "--link-library is not supported with --emit-object");
+    }
     if (outputMode != OutputMode::executable &&
         (!nativeSearchPaths.empty() || std::any_of(nativeLinkInputs.begin(), nativeLinkInputs.end(),
                 [](const auto& input) { return std::holds_alternative<std::string>(input); }))) {
@@ -536,13 +601,13 @@ void CommandLineArguments::parse(std::vector<std::string>& arguments) {
         }
     }
 
-#if !defined(_WIN32)
-    if (debugInfo.emitLineTables && debugInfo.format == joyeer::DebugInfoFormat::codeView) {
-        diagnostics->reportError(
+    if (debugInfo.emitLineTables && debugInfo.format == joyeer::DebugInfoFormat::codeView &&
+        targetPlatform != joyeer::semantic::TargetPlatform::windows) {
+        diagnostics->reportDiagnostic(
                 ErrorLevel::failure,
-                "-gcodeview is supported only for Windows native output");
+                "driver.unsupported-debug-format",
+                "-gcodeview is supported only for Windows targets; use -gdwarf, -g, or -gfull, or select a Windows --target");
     }
-#endif
 
     inputs.insert(inputs.end(), nativeLibraries.begin(), nativeLibraries.end());
     if (!sourceReceipt.empty() && outputMode != OutputMode::validate &&
@@ -587,6 +652,8 @@ void CommandLineArguments::printUsage() {
     std::cout << "Module usage: joyeer --module-name <name> <source>... [--module-source <name=file>]... [output options]" << std::endl;
     std::cout << "Usage: joyeer [-O0|-O1|-O2|-O3] [-g0|-g|-gline-tables-only|-gfull|-gauto|-gdwarf|-gcodeview] [--emit-llvm <file>|-o <file>] <inputfile>" << std::endl;
     std::cout << "  --emit-llvm <file>  write textual LLVM IR" << std::endl;
+    std::cout << "  --emit-object <file> write a relocatable native object file without linking" << std::endl;
+    std::cout << "  --target <triple>   select target triple (e.g. arm64-apple-ios17.0, arm64-apple-ios17.0-simulator)" << std::endl;
     std::cout << "  -o <file>           write a native executable" << std::endl;
     std::cout << "  --module-name <name> name the root compilation unit of explicit source files" << std::endl;
     std::cout << "  --module-source <name=file> add a file to a dependency module (repeatable)" << std::endl;

@@ -658,6 +658,83 @@ TEST_F(PlatformTest, TypeSpellingBoundaries) {
     }
 }
 
+// spec: 11-annotations.md §11.5
+TEST_F(PlatformTest, SelectsIosAndDarwinGroupVariants) {
+    constexpr auto text = R"(
+@platform(windows)
+func label(value win: Int): Int { return 1 }
+
+@platform(linux)
+func label(value lin: Int): Int { return 2 }
+
+@platform(darwin)
+func label(value apple: Int): Int { return 3 }
+)";
+    struct Case { TargetPlatform target; const char* expected; };
+    for (const auto& item : {
+            Case {TargetPlatform::windows, "win"},
+            Case {TargetPlatform::linux, "lin"},
+            Case {TargetPlatform::macos, "apple"},
+            Case {TargetPlatform::ios, "apple"} }) {
+        const std::vector<ModuleInput> modules { module(text) };
+        ASSERT_TRUE(select(modules, item.target).empty()) << joyeer::semantic::platformName(item.target);
+        EXPECT_EQ(chosen(modules.front()), item.expected);
+    }
+
+    constexpr auto appleSplit = R"(
+@platform(macos)
+func hostKind(value mac: Int): Int { return 1 }
+
+@platform(ios)
+func hostKind(value mobile: Int): Int { return 2 }
+)";
+    {
+        const std::vector<ModuleInput> mac { module(appleSplit) };
+        ASSERT_TRUE(select(mac, TargetPlatform::macos).empty());
+        EXPECT_EQ(chosen(mac.front()), "mac");
+    }
+    {
+        const std::vector<ModuleInput> mobile { module(appleSplit) };
+        ASSERT_TRUE(select(mobile, TargetPlatform::ios).empty());
+        EXPECT_EQ(chosen(mobile.front()), "mobile");
+    }
+    {
+        const std::vector<ModuleInput> unix { module(splitSource) };
+        ASSERT_TRUE(select(unix, TargetPlatform::ios).empty());
+        EXPECT_EQ(chosen(unix.front()), "unix");
+    }
+}
+
+// spec: 11-annotations.md §11.5
+TEST_F(PlatformTest, RejectsDarwinAndIosOverlapsAndUnknownNames) {
+    for (const char* text : {
+            "@platform(darwin)\nfunc f(): Int { return 1 }\n@platform(macos)\nfunc f(): Int { return 2 }\n",
+            "@platform(darwin)\nfunc f(): Int { return 1 }\n@platform(ios)\nfunc f(): Int { return 2 }\n",
+            "@platform(darwin)\nfunc f(): Int { return 1 }\n@platform(posix)\nfunc f(): Int { return 2 }\n",
+            "@platform(posix)\nfunc f(): Int { return 1 }\n@platform(ios)\nfunc f(): Int { return 2 }\n",
+            "func f(): Int { return 1 }\n@platform(darwin)\nfunc f(): Int { return 2 }\n",
+            "func f(): Int { return 1 }\n@platform(ios)\nfunc f(): Int { return 2 }\n" }) {
+        const std::vector<ModuleInput> modules { module(text) };
+        EXPECT_TRUE(has(select(modules, TargetPlatform::windows), PlatformDiagnosticId::overlappingVariants)) << text;
+    }
+
+    for (const char* list : {"darwin, ios", "darwin, macos", "posix, darwin", "macos, ios, darwin"}) {
+        const std::vector<ModuleInput> modules {
+            module(std::string("@platform(") + list + ")\nfunc f(): Int { return 1 }\n") };
+        EXPECT_TRUE(select(modules, TargetPlatform::ios).empty()) << list;
+    }
+
+    for (const char* bogus : {"ipados", "iossimulator", "ios_simulator", "Darwin", "iOS"}) {
+        const std::vector<ModuleInput> modules {
+            module(std::string("@platform(") + bogus + ")\nfunc f(): Int { return 1 }\n") };
+        const auto diagnostics = select(modules, TargetPlatform::ios);
+        ASSERT_EQ(diagnostics.size(), 1u) << bogus;
+        EXPECT_EQ(diagnostics[0].id, PlatformDiagnosticId::unknownName) << bogus;
+        EXPECT_NE(diagnostics[0].help.find("ios"), std::string::npos);
+        EXPECT_NE(diagnostics[0].help.find("darwin"), std::string::npos);
+    }
+}
+
 TEST_F(PlatformTest, AVariableNamedLikeAVariantIsReportedAsAVariable) {
     const std::vector<ModuleInput> modules { module(
             "@platform(windows)\nfunc total(): Int { return 1 }\nvar total: Int = 0\n") };

@@ -10,6 +10,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/NoFolder.h"
+#include "llvm/TargetParser/Triple.h"
 
 #include <map>
 #include <unordered_map>
@@ -34,6 +35,7 @@ private:
     ModuleStorage& storage;
     const ir::Module& source;
     EmitOptions options;
+    llvm::Triple targetTriple;
     llvm::IRBuilder<llvm::NoFolder> builder;
     std::unique_ptr<llvm::DIBuilder> debug;
     const ir::Function* currentFunction = nullptr;
@@ -169,6 +171,7 @@ private:
     llvm::DILocation* location(const std::optional<ir::DebugLocation>& location);
     void functionDebug(const ir::Function& function);
     void ownershipDebug(ir::TypeId type);
+    void artificialWrapperDebug(llvm::Function* wrapper, uint32_t sourceId);
     void implicitCallLocation(llvm::CallInst* call);
     bool bindDebug(const ir::DebugVariableBinding& binding);
 };

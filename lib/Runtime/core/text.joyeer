@@ -32,7 +32,7 @@ private func prefersPairedCopies(): Bool {
     return targetArchitecture() == 2
 }
 
-@platform(linux, macos)
+@platform(posix)
 private func prefersPairedCopies(): Bool {
     return false
 }

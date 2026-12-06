@@ -10,6 +10,9 @@ private func nativeWindowDestroy(window: Int): Void
 @c_extern(symbol: "joyeer_ui_window_metrics", pointer: "outMetrics")
 private func nativeWindowMetrics(window: Int, outMetrics: inout [UInt8]): Int32
 
+@c_extern(symbol: "joyeer_ui_window_safe_area", pointer: "outInsets")
+private func nativeWindowSafeArea(window: Int, outInsets: inout [UInt8]): Int32
+
 @c_extern(symbol: "joyeer_ui_window_wait_events")
 private func nativeWindowWaitEvents(window: Int, timeoutMs: Int32): Int32
 
@@ -65,6 +68,13 @@ public struct HalWindowMetrics {
     public let dpiScale: Float
 }
 
+public struct HalSafeArea {
+    public let top: Float
+    public let right: Float
+    public let bottom: Float
+    public let left: Float
+}
+
 public struct HalRawEvent {
     public let kind: UInt32
     public let modifiers: UInt32
@@ -108,6 +118,17 @@ public func decodeMetricsBuffer(bytes: [UInt8]): Result<HalWindowMetrics, HalErr
         physicalWidth: readU32LE(buffer: bytes, offset: 8),
         physicalHeight: readU32LE(buffer: bytes, offset: 12),
         dpiScale: readF32LE(buffer: bytes, offset: 16)))
+}
+
+public func decodeSafeAreaBuffer(bytes: [UInt8]): Result<HalSafeArea, HalError> {
+    if bytes.count < 16 {
+        return .Err(.InvalidArgument)
+    }
+    return .Ok(HalSafeArea(
+        top: readF32LE(buffer: bytes, offset: 0),
+        right: readF32LE(buffer: bytes, offset: 4),
+        bottom: readF32LE(buffer: bytes, offset: 8),
+        left: readF32LE(buffer: bytes, offset: 12)))
 }
 
 public func decodeEventBuffer(bytes: [UInt8]): Result<HalRawEvent, HalError> {
@@ -155,6 +176,16 @@ public struct NativeWindow {
             return .Err(halErrorFromStatus(status: status))
         }
         return decodeMetricsBuffer(bytes: buf)
+    }
+
+    public func safeArea(): Result<HalSafeArea, HalError> {
+        if self.handle == 0 { return .Err(.InvalidHandle) }
+        var buf = zeroBuffer(length: 16)
+        let status = nativeWindowSafeArea(window: self.handle, outInsets: &buf)
+        if status != 0 {
+            return .Err(halErrorFromStatus(status: status))
+        }
+        return decodeSafeAreaBuffer(bytes: buf)
     }
 
     public func waitEvents(timeoutMs: Int32): Result<Bool, HalError> {

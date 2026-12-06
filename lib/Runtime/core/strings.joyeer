@@ -23,7 +23,7 @@ private func prefersShortWordCompare(): Bool {
     return targetArchitecture() == 2
 }
 
-@platform(linux, macos)
+@platform(posix)
 private func prefersShortWordCompare(): Bool {
     return false
 }

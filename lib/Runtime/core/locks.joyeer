@@ -93,38 +93,38 @@ private func parkForever(): Never {
 
 // ---- macOS ----------------------------------------------------------------------------------
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "os_unfair_lock_lock")
 private func acquireSystem(lock: Int): Void
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "os_unfair_lock_unlock")
 private func releaseSystem(lock: Int): Void
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "os_unfair_lock_trylock")
 private func tryAcquireSystem(lock: Int): UInt8
 
-@platform(macos)
+@platform(darwin)
 @c_extern(symbol: "sleep")
 private func sleepSeconds(seconds: UInt32): UInt32
 
-@platform(macos)
+@platform(darwin)
 private func blockOnLock(address: Int) {
     acquireSystem(lock: address)
 }
 
-@platform(macos)
+@platform(darwin)
 private func unblockLock(address: Int) {
     releaseSystem(lock: address)
 }
 
-@platform(macos)
+@platform(darwin)
 private func tryLockOnce(address: Int): Bool {
     return tryAcquireSystem(lock: address) != 0
 }
 
-@platform(macos)
+@platform(darwin)
 private func parkForever(): Never {
     while true { sleepSeconds(seconds: 4294967295) }
     parkForever()

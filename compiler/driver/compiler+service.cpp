@@ -20,6 +20,10 @@
 #include <unordered_set>
 #include <utility>
 
+#ifndef JOYEER_MACOS_DEPLOYMENT_TARGET
+#define JOYEER_MACOS_DEPLOYMENT_TARGET ""
+#endif
+
 namespace {
 
 std::filesystem::path normalizedPath(const std::filesystem::path& path) {
@@ -130,10 +134,29 @@ void CompilerService::compile(const std::filesystem::path& inputFile) {
     parsedSourceCount = 0;
     implicitLibraries.clear();
     lastCompiledSourceFile.reset();
-    if (options.targetPlatform != joyeer::semantic::hostPlatform() &&
+    if (!options.targetTriple.empty()) {
+        const auto parsed = joyeer::parseTargetTriple(options.targetTriple, JOYEER_MACOS_DEPLOYMENT_TARGET);
+        if (!parsed.has_value() || parsed->platform != options.targetPlatform) {
+            diagnostics->reportDiagnostic(ErrorLevel::failure, "driver.unsupported-target-platform",
+                    "unsupported or inconsistent target triple '" + options.targetTriple + "'");
+            return;
+        }
+        options.targetTriple = parsed->normalizedTriple;
+        if (options.outputMode == joyeer::OutputMode::executable && !joyeer::isHostTarget(*parsed)) {
+            diagnostics->reportDiagnostic(ErrorLevel::failure, "driver.unsupported-target-platform",
+                    "executable linking (-o) is supported only for the host target; use --emit-object for '" +
+                    parsed->normalizedTriple + "'");
+            return;
+        }
+        if (options.outputMode != joyeer::OutputMode::validate && !joyeer::supportsCodeGeneration(*parsed)) {
+            diagnostics->reportDiagnostic(ErrorLevel::failure, "driver.unsupported-target-platform",
+                    "code generation for target '" + parsed->normalizedTriple +
+                    "' is not supported on this host");
+            return;
+        }
+    } else if (options.targetPlatform != joyeer::semantic::hostPlatform() &&
         options.outputMode != joyeer::OutputMode::validate) {
-        // The backend generates code for the host only; other targets would
-        // silently emit host code built from another platform's variants.
+        // Without an admitted cross-target triple, other platforms are validation-only.
         diagnostics->reportDiagnostic(ErrorLevel::failure, "driver.unsupported-target-platform",
                 std::string("target platform '") + joyeer::semantic::platformName(options.targetPlatform) +
                 "' can only be used for validation on a " +
@@ -636,6 +659,8 @@ void CompilerService::compile(const std::vector<joyeer::semantic::ModuleInput>& 
                 options.debugInfo.emitVariables,
                 options.outputMode == joyeer::OutputMode::llvmIR ||
                         options.outputMode == joyeer::OutputMode::validate,
+                options.targetTriple,
+                options.outputMode == joyeer::OutputMode::object,
             });
     sourcefile->llvmIR = llvm.text;
     sourcefile->llvmHasEntryPoint = llvm.hasEntryPoint;
