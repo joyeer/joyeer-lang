@@ -1,0 +1,9 @@
+schema-version = 1
+
+[module]
+name = "remote_desktop.client.hal"
+kind = "source"
+sources = ["client_hal.joyeer"]
+dependencies = ["System", "Foundation"]
+native-bindings = true
+native-libraries = ["native/JoyeerRemoteDesktopClientWin32.lib"]

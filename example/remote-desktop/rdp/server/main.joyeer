@@ -1,0 +1,140 @@
+// Joyeer macOS RDP Server CLI (`remote-desktop-rdp-server`).
+// Start on macOS and connect directly from Windows Remote Desktop Connection (mstsc.exe).
+
+import System
+import Foundation
+import remote_desktop.transport
+import remote_desktop.rdp.tls
+import remote_desktop.rdp.session
+
+private func parsePositiveInt(text: String): Optional<Int> {
+    if text.count == 0 { return .None }
+    var value = 0
+    var i = 0
+    while i < text.count {
+        let ch = text[i]
+        if ch < 48 || ch > 57 { return .None }
+        value = value * 10 + ((ch - 48) as Int)
+        i = i + 1
+    }
+    return .Some(value)
+}
+
+private func parseOptions(args: [String]): RdpServerOptions {
+    var bindAddress = "0.0.0.0"
+    var port = 3389
+    var fps: UInt32 = 60
+    var bitrateBps: UInt32 = 16000000
+    var keyMapMode: KeyMapMode = .Productivity
+    var hideCursor = true
+    var useVirtualDisplay = false
+    var syntheticOnly = false
+    var certPath = ""
+    var keyPath = ""
+    var maxFrames = 0
+    var singleConnection = false
+
+    var i = 1
+    while i < args.count {
+        let arg = args[i]
+        if arg == "--bind" && i + 1 < args.count {
+            bindAddress = args[i + 1]
+            i = i + 2
+        } else if arg == "--port" && i + 1 < args.count {
+            match parsePositiveInt(text: args[i + 1]) {
+                .Some(v) => { port = v },
+                .None => { },
+            }
+            i = i + 2
+        } else if arg == "--fps" && i + 1 < args.count {
+            match parsePositiveInt(text: args[i + 1]) {
+                .Some(v) => { fps = v as UInt32 },
+                .None => { },
+            }
+            i = i + 2
+        } else if arg == "--bitrate" && i + 1 < args.count {
+            match parsePositiveInt(text: args[i + 1]) {
+                .Some(v) => { bitrateBps = v as UInt32 },
+                .None => { },
+            }
+            i = i + 2
+        } else if arg == "--keymap" && i + 1 < args.count {
+            if args[i + 1] == "direct" { keyMapMode = .Direct } else { keyMapMode = .Productivity }
+            i = i + 2
+        } else if arg == "--cert" && i + 1 < args.count {
+            certPath = args[i + 1]
+            i = i + 2
+        } else if arg == "--key" && i + 1 < args.count {
+            keyPath = args[i + 1]
+            i = i + 2
+        } else if arg == "--show-cursor" {
+            hideCursor = false
+            i = i + 1
+        } else if arg == "--virtual-display" {
+            useVirtualDisplay = true
+            i = i + 1
+        } else if arg == "--synthetic" {
+            syntheticOnly = true
+            i = i + 1
+        } else if arg == "--once" {
+            singleConnection = true
+            i = i + 1
+        } else if arg == "--max-frames" && i + 1 < args.count {
+            match parsePositiveInt(text: args[i + 1]) {
+                .Some(v) => { maxFrames = v },
+                .None => { },
+            }
+            i = i + 2
+        } else {
+            i = i + 1
+        }
+    }
+
+    return RdpServerOptions(
+        bindAddress: bindAddress,
+        port: port,
+        fps: fps,
+        bitrateBps: bitrateBps,
+        keyMapMode: keyMapMode,
+        hideCursor: hideCursor,
+        useVirtualDisplay: useVirtualDisplay,
+        syntheticOnly: syntheticOnly,
+        certPath: certPath,
+        keyPath: keyPath,
+        maxFrames: maxFrames,
+        singleConnection: singleConnection)
+}
+
+func main(args: [String]): Int {
+    let options = parseOptions(args: args)
+    match listenRdpTcp(bindAddress: options.bindAddress, port: options.port) {
+        .Ok(listener) => {
+            let boundPort = match listener.localPort() { .Ok(p) => p, .Err(_) => options.port }
+            print(value: "Joyeer macOS RDP Server listening on \(options.bindAddress):\(decimalString(value: boundPort))")
+            print(value: "Connect from Windows Remote Desktop Connection (mstsc.exe) to <mac-ip>:\(decimalString(value: boundPort))")
+            while true {
+                match listener.accept(timeoutMillis: 1000) {
+                    .Ok(optConn) => match consume optConn {
+                        .Some(conn) => {
+                            print(value: "rdp-server: client connected")
+                            let stats = serveRdpSession(conn: consume conn, options: options)
+                            print(value: "rdp-server: session ended (handshake=\(if stats.handshakeOk { "ok" } else { "fail" }), egfx=\(if stats.egfxActive { "avc420" } else { "none" }), frames=\(decimalString(value: stats.framesSent)), input=\(decimalString(value: stats.inputEventsHandled)))")
+                            if options.singleConnection { break }
+                        },
+                        .None => { },
+                    },
+                    .Err(_) => {
+                        print(value: "rdp-server: accept error")
+                        break
+                    },
+                }
+            }
+            consume listener.close()
+            return 0
+        },
+        .Err(_) => {
+            print(value: "rdp-server: failed to listen on \(options.bindAddress):\(decimalString(value: options.port))")
+            return 1
+        },
+    }
+}

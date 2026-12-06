@@ -26,6 +26,7 @@ public let packetKindRequestIdr: UInt8 = 6
 public let packetKindControlData: UInt8 = 7
 public let packetKindControlAck: UInt8 = 8
 public let packetKindGoodbye: UInt8 = 9
+public let packetKindVideoNack: UInt8 = 10
 
 // Packet flags.
 public let flagVideoKeyframe: UInt8 = 1
@@ -123,6 +124,14 @@ public struct ControlAckPayload {
 
 extension ControlAckPayload: Equatable {}
 
+public struct VideoNackPayload {
+    public let frameId: UInt32
+    public let firstSliceIndex: UInt16
+    public let missingMask: UInt32
+}
+
+extension VideoNackPayload: Equatable {}
+
 public enum PacketBody {
     Hello(HelloPayload),
     HelloAck(HelloPayload),
@@ -133,6 +142,7 @@ public enum PacketBody {
     ControlData(ControlDataPayload),
     ControlAck(ControlAckPayload),
     Goodbye(UInt8),
+    VideoNack(VideoNackPayload),
 }
 
 extension PacketBody: Equatable {}
@@ -358,6 +368,17 @@ public func encodePacket(packet: Packet): Result<[UInt8], ProtocolError> {
                 sessionId: packet.sessionId, payloadLength: 1)
             &out.append(element: reason)
         },
+        .VideoNack(nack) => {
+            if nack.frameId == 0 || nack.missingMask == 0 ||
+                (nack.firstSliceIndex as Int) >= maxSlicesPerFrame {
+                return .Err(.InvalidPayload)
+            }
+            appendHeader(out: &out, kind: packetKindVideoNack, flags: 0,
+                sessionId: packet.sessionId, payloadLength: 10)
+            appendU32Be(out: &out, value: nack.frameId)
+            appendU16Be(out: &out, value: nack.firstSliceIndex)
+            appendU32Be(out: &out, value: nack.missingMask)
+        },
     }
     if out.count > maxPacketBytes {
         return .Err(.PacketTooLarge)
@@ -457,6 +478,20 @@ public func decodePacket(bytes: [UInt8]): Result<Packet, ProtocolError> {
     if kind == packetKindGoodbye {
         if payloadLength != 1 { return .Err(.InvalidPayload) }
         return .Ok(Packet(sessionId: sessionId, body: .Goodbye(bytes[16])))
+    }
+
+    if kind == packetKindVideoNack {
+        if payloadLength != 10 { return .Err(.InvalidPayload) }
+        let frameId = readU32Be(bytes: bytes, offset: 16)
+        let firstSliceIndex = readU16Be(bytes: bytes, offset: 20)
+        let missingMask = readU32Be(bytes: bytes, offset: 22)
+        if frameId == 0 || missingMask == 0 || (firstSliceIndex as Int) >= maxSlicesPerFrame {
+            return .Err(.InvalidPayload)
+        }
+        return .Ok(Packet(sessionId: sessionId, body: .VideoNack(VideoNackPayload(
+            frameId: frameId,
+            firstSliceIndex: firstSliceIndex,
+            missingMask: missingMask))))
     }
 
     return .Err(.UnknownPacketKind(kind))

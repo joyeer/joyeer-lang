@@ -843,6 +843,218 @@ private func testRealUdpLoopback(): Result<Int, NetworkError> {
     return .Ok(failures)
 }
 
+private func testVideoNackAndRetransmitCache(): Int {
+    var failures = 0
+
+    // Wire codec round-trip and validation for VideoNack.
+    let nack = VideoNackPayload(frameId: 42, firstSliceIndex: 2, missingMask: 0x05)
+    match encodePacket(packet: Packet(sessionId: 7, body: .VideoNack(nack))) {
+        .Ok(encoded) => {
+            match decodePacket(bytes: encoded) {
+                .Ok(decoded) => {
+                    failures = failures + check(name: "VideoNack roundtrip",
+                        ok: decoded == Packet(sessionId: 7, body: .VideoNack(nack)))
+                },
+                .Err(_) => { failures = failures + check(name: "decode VideoNack", ok: false) },
+            }
+        },
+        .Err(_) => { failures = failures + check(name: "encode VideoNack", ok: false) },
+    }
+    match encodePacket(packet: Packet(sessionId: 7,
+        body: .VideoNack(VideoNackPayload(frameId: 0, firstSliceIndex: 0, missingMask: 1)))) {
+        .Ok(_) => { failures = failures + check(name: "reject frameId 0 NACK", ok: false) },
+        .Err(err) => { failures = failures + check(name: "reject frameId 0 NACK", ok: err == .InvalidPayload) },
+    }
+    match encodePacket(packet: Packet(sessionId: 7,
+        body: .VideoNack(VideoNackPayload(frameId: 1, firstSliceIndex: 0, missingMask: 0)))) {
+        .Ok(_) => { failures = failures + check(name: "reject empty mask NACK", ok: false) },
+        .Err(err) => { failures = failures + check(name: "reject empty mask NACK", ok: err == .InvalidPayload) },
+    }
+
+    // End-to-end 1-RTT NACK recovery: drop slice 1 and slice 3 of a 5-slice keyframe,
+    // let VideoReassembler emit a NACK, serve missing slices from SliceRetransmitCache,
+    // and verify the frame completes without triggering REQUEST_IDR.
+    let frameBytes = makeBytes(count: maxVideoSlicePayloadBytes * 4 + 321, seed: 55)
+    let packets: [[UInt8]] = match fragmentVideoFrame(sessionId: 9, frameId: 1, keyframe: true,
+        captureTimestampNs: 1000, encodedBytes: frameBytes) {
+        .Ok(ps) => ps,
+        .Err(_) => [],
+    }
+    failures = failures + check(name: "5-slice frame for NACK recovery", ok: packets.count == 5)
+
+    var cache = createSliceRetransmitCache(capacity: 64)
+    &cache.recordFramePackets(frameId: 1, packets: packets)
+
+    var reassembler = createVideoReassembler()
+    // Deliver slices 0, 2, 4 (dropping 1 and 3).
+    let indices = [0, 2, 4]
+    var i = 0
+    while i < indices.count {
+        let idx = indices[i]
+        match decodePacket(bytes: packets[idx]) {
+            .Ok(pkt) => match pkt.body {
+                .VideoSlice(slice) => {
+                    let out = &reassembler.pushSlice(slice: slice, nowNs: 1000000)
+                    failures = failures + check(name: "partial slice pending", ok: out == .Pending)
+                },
+                _ => { failures = failures + check(name: "slice decode", ok: false) },
+            },
+            .Err(_) => { failures = failures + check(name: "slice decode", ok: false) },
+        }
+        i = i + 1
+    }
+
+    let nacks = &reassembler.pollNacks(nowNs: 1000000)
+    failures = failures + check(name: "interior gap triggers immediate NACK",
+        ok: nacks.count == 1 && nacks[0].frameId == 1 && nacks[0].firstSliceIndex == 1 &&
+            nacks[0].missingMask == 5)
+
+    // Cooldown suppresses immediate duplicate NACK.
+    let suppressed = &reassembler.pollNacks(nowNs: 2000000)
+    failures = failures + check(name: "NACK cooldown suppresses spam", ok: suppressed.count == 0)
+
+    // Replay cached packets into the reassembler and expect complete frame without IDR.
+    let resent = &cache.resolveNack(nack: nacks[0])
+    failures = failures + check(name: "retransmit cache serves 2 slices",
+        ok: resent.count == 2 && cache.retransmitsServed == 2 && cache.retransmitMisses == 0)
+
+    var recovered = false
+    var r = 0
+    while r < resent.count {
+        match decodePacket(bytes: resent[r]) {
+            .Ok(pkt) => match pkt.body {
+                .VideoSlice(slice) => {
+                    match &reassembler.pushSlice(slice: slice, nowNs: 3000000) {
+                        .Frame(frame) => {
+                            failures = failures + check(name: "NACK-recovered frame bytes exact",
+                                ok: frame.frameId == 1 && frame.keyframe && frame.bytes == frameBytes)
+                            recovered = true
+                        },
+                        .Pending => { },
+                        _ => { failures = failures + check(name: "unexpected outcome during NACK replay", ok: false) },
+                    }
+                },
+                _ => { },
+            },
+            .Err(_) => { },
+        }
+        r = r + 1
+    }
+    failures = failures + check(name: "frame recovered via 1-RTT NACK with zero IDRs",
+        ok: recovered && reassembler.idrRequests == 0 && reassembler.nackRequests == 1)
+
+    return failures
+}
+
+private func testAdaptiveBitrateController(): Int {
+    var failures = 0
+    var controller = createBitrateController(
+        initialBitrateBps: 12000000,
+        minBitrateBps: 2000000,
+        maxBitrateBps: 30000000,
+        adjustIntervalNs: 500000000,
+        rampHoldoffNs: 1000000000)
+    var rtt = createRttTracker()
+    &rtt.record(rttNs: 4000000)  // 4 ms baseline LAN RTT
+
+    // First evaluate initializes timer.
+    let initRes = &controller.evaluate(rtt: rtt, nowNs: 1000000000)
+    failures = failures + check(name: "initial bitrate evaluate defers", ok: initRes == .None)
+
+    // Severe loss (IDR request) cuts bitrate by 25% (12M -> 9M).
+    &controller.onIdrRequested(nowNs: 1200000000)
+    match &controller.evaluate(rtt: rtt, nowNs: 1600000000) {
+        .Some(bps) => {
+            failures = failures + check(name: "IDR cuts bitrate to 9 Mbps", ok: bps == 9000000)
+        },
+        .None => { failures = failures + check(name: "expected bitrate cut on IDR", ok: false) },
+    }
+
+    // During holdoff, clean window does not increase yet.
+    let holdoffRes = &controller.evaluate(rtt: rtt, nowNs: 2100000000)
+    failures = failures + check(name: "ramp holdoff blocks premature increase", ok: holdoffRes == .None)
+
+    // After holdoff, clean window ramps bitrate up.
+    match &controller.evaluate(rtt: rtt, nowNs: 2700000000) {
+        .Some(bps) => {
+            failures = failures + check(name: "clean window increases bitrate", ok: bps > 9000000)
+        },
+        .None => { failures = failures + check(name: "expected bitrate ramp after holdoff", ok: false) },
+    }
+
+    // RTT spike (>15ms above min) causes congestion backoff even without explicit loss.
+    let beforeSpike = controller.targetBitrateBps
+    &rtt.record(rttNs: 35000000)
+    &rtt.record(rttNs: 40000000)
+    &rtt.record(rttNs: 45000000)
+    &rtt.record(rttNs: 50000000)
+    match &controller.evaluate(rtt: rtt, nowNs: 3300000000) {
+        .Some(bps) => {
+            failures = failures + check(name: "RTT inflation backs off bitrate", ok: bps < beforeSpike)
+        },
+        .None => { failures = failures + check(name: "expected bitrate backoff on RTT inflation", ok: false) },
+    }
+
+    return failures
+}
+
+private func testKeyMappingAndErgonomics(): Int {
+    var failures = 0
+
+    // Productivity mode: Windows Ctrl+C -> macOS Cmd+C (kVK_ANSI_C = 0x08, modFlagMeta).
+    let copyProd = mapWindowsKeyToMac(winVk: 0x43, winModifiers: modFlagCtrl, mode: .Productivity)
+    failures = failures + check(name: "Productivity Ctrl+C -> Cmd+C",
+        ok: copyProd.valid && copyProd.keyCode == 0x08 && copyProd.modifiers == modFlagMeta)
+
+    // Productivity mode: Win key -> macOS Ctrl keycode (0x3B) + Ctrl modifier.
+    let winProd = mapWindowsKeyToMac(winVk: 0x5B, winModifiers: modFlagMeta, mode: .Productivity)
+    failures = failures + check(name: "Productivity Win -> macOS Ctrl",
+        ok: winProd.valid && winProd.keyCode == 0x3B && winProd.modifiers == modFlagCtrl)
+
+    // Direct mode: Windows Ctrl+C -> macOS Ctrl+C.
+    let copyDirect = mapWindowsKeyToMac(winVk: 0x43, winModifiers: modFlagCtrl, mode: .Direct)
+    failures = failures + check(name: "Direct Ctrl+C -> Ctrl+C",
+        ok: copyDirect.valid && copyDirect.keyCode == 0x08 && copyDirect.modifiers == modFlagCtrl)
+
+    // Unknown VK returns valid=false.
+    let unknown = mapWindowsKeyToMac(winVk: 0xFF, winModifiers: 0, mode: .Productivity)
+    failures = failures + check(name: "unknown VK marked invalid", ok: !unknown.valid)
+
+    // Clipboard sync echo-loop suppression.
+    var clip = createClipboardSyncState()
+    let c1 = &clip.onLocalChange(text: "hello")
+    failures = failures + check(name: "first local clipboard emits", ok: c1 == .Some("hello"))
+    let c2 = &clip.onLocalChange(text: "hello")
+    failures = failures + check(name: "same local clipboard suppressed", ok: c2 == .None)
+    let c3 = &clip.onRemoteUpdate(text: "from-peer")
+    failures = failures + check(name: "remote clipboard update applies", ok: c3 == .Some("from-peer"))
+    let c4 = &clip.onLocalChange(text: "from-peer")
+    failures = failures + check(name: "local poll after remote apply does not echo back", ok: c4 == .None)
+    let c5 = &clip.onLocalChange(text: "updated")
+    failures = failures + check(name: "subsequent distinct local change emits", ok: c5 == .Some("updated"))
+
+    // Resize controller: clamps odd dimensions to even & debounces rapid drags.
+    var resize = createResizeController(initialWidth: 1920, initialHeight: 1080,
+        initialDpiScaleMilli: 2000, debounceNs: 100000000)
+    &resize.request(logicalWidth: 1921, logicalHeight: 1081, dpiScaleMilli: 2000, nowNs: 100000000)
+    // Clamped 1920x1080 matches initial, so no pending resize.
+    let r1 = &resize.pollReady(nowNs: 500000000)
+    failures = failures + check(name: "redundant odd-to-even resize ignored", ok: r1 == .None)
+
+    &resize.request(logicalWidth: 2561, logicalHeight: 1441, dpiScaleMilli: 2000, nowNs: 500000000)
+    let r2 = &resize.pollReady(nowNs: 550000000)
+    failures = failures + check(name: "resize debounced before deadline", ok: r2 == .None)
+    match &resize.pollReady(nowNs: 650000000) {
+        .Some(msg) => {
+            failures = failures + check(name: "debounced resize emits clamped even dimensions",
+                ok: msg.logicalWidth == 2560 && msg.logicalHeight == 1440 && msg.dpiScaleMilli == 2000)
+        },
+        .None => { failures = failures + check(name: "expected debounced resize", ok: false) },
+    }
+
+    return failures
+}
+
 func main(args: [String]): Int {
     var failures = 0
     failures = failures + testPacketCodec()
@@ -850,6 +1062,9 @@ func main(args: [String]): Int {
     failures = failures + testVideoReassemblyAndIdr()
     failures = failures + testReliableControlChannel()
     failures = failures + testSessionAndRtt()
+    failures = failures + testVideoNackAndRetransmitCache()
+    failures = failures + testAdaptiveBitrateController()
+    failures = failures + testKeyMappingAndErgonomics()
     failures = failures + match testRealUdpLoopback() {
         .Ok(f) => f,
         .Err(_) => {

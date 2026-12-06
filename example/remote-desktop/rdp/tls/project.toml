@@ -1,0 +1,9 @@
+schema-version = 1
+
+[module]
+name = "remote_desktop.rdp.tls"
+kind = "source"
+sources = ["tls.joyeer"]
+dependencies = ["System", "Foundation"]
+native-bindings = true
+native-libraries = ["native/libJoyeerRemoteDesktopTls.a"]

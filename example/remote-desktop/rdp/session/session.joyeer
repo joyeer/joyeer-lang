@@ -1,0 +1,751 @@
+// Live macOS RDP server session ([MS-RDPBCGR] + TLS + [MS-RDPEDYC] + [MS-RDPEGFX] AVC420).
+// Accepts Windows Remote Desktop Connection (mstsc.exe), negotiates TLS 1.2/1.3
+// (PROTOCOL_SSL), establishes MCS/GCC/Capabilities, opens the EGFX H.264 hardware
+// graphics pipeline using Apple Silicon VideoToolbox + ScreenCaptureKit, renders
+// native hardware cursors (PTR_NEW), and injects mouse/keyboard via CGEventPost.
+
+import System
+import Foundation
+import remote_desktop.transport
+import remote_desktop.host.hal
+import remote_desktop.rdp.tls
+import remote_desktop.rdp.wire
+
+public struct RdpServerOptions {
+    public let bindAddress: String
+    public let port: Int
+    public let fps: UInt32
+    public let bitrateBps: UInt32
+    public let keyMapMode: KeyMapMode
+    public let hideCursor: Bool
+    public let useVirtualDisplay: Bool
+    public let syntheticOnly: Bool
+    public let certPath: String
+    public let keyPath: String
+    public let maxFrames: Int
+    public let singleConnection: Bool
+}
+
+public struct RdpSessionStats {
+    public let handshakeOk: Bool
+    public let egfxActive: Bool
+    public let framesSent: Int
+    public let framesAcked: Int
+    public let inputEventsHandled: Int
+}
+
+private enum IncomingRdpPacket {
+    Tpkt([UInt8]),
+    FastPathInput(Int, [UInt8]),
+    TimedOut,
+    Closed,
+}
+
+private enum RdpCaptureEvent {
+    Frame(HostEncodedFrame),
+    IdleTick,
+}
+
+private struct RdpCaptureInput {
+    var control: MacHostControlHandle
+    var output: ChannelSender<RdpCaptureEvent>
+    var syntheticOnly: Bool
+    var maxFrames: Int
+}
+
+private func nowNs(): Int {
+    return match monotonicNanoseconds() {
+        .Ok(ns) => ns,
+        .Err(_) => 0,
+    }
+}
+
+private func writeAllBatch(conn: RdpTlsConnection, packets: [[UInt8]]): Bool {
+    var i = 0
+    while i < packets.count {
+        match conn.writeAll(bytes: packets[i]) {
+            .Ok(_) => { },
+            .Err(_) => { return false },
+        }
+        i = i + 1
+    }
+    return true
+}
+
+private func readNextRdpPacket(conn: RdpTlsConnection, timeoutMillis: Int32): IncomingRdpPacket {
+    match conn.readByte(timeoutMillis: timeoutMillis) {
+        .Ok(optB0) => match optB0 {
+            .None => { return .TimedOut },
+            .Some(b0) => {
+                if b0 == 0x03 {
+                    // TPKT: read remaining 3 header bytes.
+                    match conn.readExact(count: 3, timeoutMillis: 5000) {
+                        .Ok(hdr) => {
+                            let totalLen = (((hdr[1] as Int) << 8) | (hdr[2] as Int))
+                            if totalLen < 4 { return .Closed }
+                            match conn.readExact(count: totalLen - 4, timeoutMillis: 5000) {
+                                .Ok(body) => { return .Tpkt(body) },
+                                .Err(_) => { return .Closed },
+                            }
+                        },
+                        .Err(_) => { return .Closed },
+                    }
+                }
+                // Fast-Path Input PDU ([MS-RDPBCGR] §2.2.8.1.2).
+                var numEvents = ((b0 >> 2) & 0x0F) as Int
+                match conn.readExact(count: 1, timeoutMillis: 5000) {
+                    .Ok(l1) => {
+                        var totalLen = 0
+                        var hdrBytes = 2
+                        if (l1[0] & 0x80) != 0 {
+                            match conn.readExact(count: 1, timeoutMillis: 5000) {
+                                .Ok(l2) => {
+                                    totalLen = (((l1[0] & 0x7F) as Int) << 8) | (l2[0] as Int)
+                                    hdrBytes = 3
+                                },
+                                .Err(_) => { return .Closed },
+                            }
+                        } else {
+                            totalLen = l1[0] as Int
+                        }
+                        if totalLen < hdrBytes { return .Closed }
+                        let rem = totalLen - hdrBytes
+                        if rem == 0 { return .FastPathInput(0, []) }
+                        match conn.readExact(count: rem, timeoutMillis: 5000) {
+                            .Ok(rest) => {
+                                if numEvents == 0 && rest.count >= 1 {
+                                    numEvents = rest[0] as Int
+                                    return .FastPathInput(numEvents,
+                                        rdpSliceBytes(bytes: rest, start: 1, count: rest.count - 1))
+                                }
+                                return .FastPathInput(numEvents, rest)
+                            },
+                            .Err(_) => { return .Closed },
+                        }
+                    },
+                    .Err(_) => { return .Closed },
+                }
+            },
+        },
+        .Err(err) => {
+            if err == .TimedOut { return .TimedOut }
+            return .Closed
+        },
+    }
+}
+
+private func rdpCaptureWorker(input: consuming RdpCaptureInput): Int {
+    var produced = 0
+    var frameIndex: UInt32 = 1
+    while true {
+        if input.syntheticOnly {
+            let ts = nowNs() &as UInt64
+            let _enc = input.control.encodeSyntheticFrame(frameIndex: frameIndex,
+                captureTsNs: ts, forceKeyframe: frameIndex == 1)
+            frameIndex = frameIndex + 1
+        }
+        match input.control.pollEncodedFrame(timeoutMillis: 4) {
+            .Ok(optFrame) => match optFrame {
+                .Some(frame) => {
+                    match input.output.send(value: consume .Frame(frame)) {
+                        .Ok(_) => { produced = produced + 1 },
+                        .Err(_) => { return produced },
+                    }
+                },
+                .None => {
+                    match input.output.send(value: consume .IdleTick) {
+                        .Ok(_) => { },
+                        .Err(_) => { return produced },
+                    }
+                },
+            },
+            .Err(err) => {
+                if err == .InvalidHandle { return produced }
+            },
+        }
+    }
+    return produced
+}
+
+private func injectRdpInputEvents(
+    events: [RdpInputEvent],
+    control: MacHostControlHandle,
+    keyMapMode: KeyMapMode,
+    modTracker: inout RdpModifierTracker,
+    deskW: UInt16,
+    deskH: UInt16,
+    syntheticOnly: Bool): Int {
+    var handled = 0
+    var i = 0
+    while i < events.count {
+        match events[i] {
+            .Scancode(code, extended, _, pressed) => {
+                let mapped = &modTracker.applyScancode(code: code, extended: extended,
+                    pressed: pressed, mode: keyMapMode)
+                if mapped.valid && !syntheticOnly {
+                    let _r = control.injectKeyEvent(macKeycode: mapped.keyCode,
+                        modifiers: mapped.modifiers, pressed: pressed)
+                }
+                handled = handled + 1
+            },
+            .Unicode(unit, pressed) => {
+                if !syntheticOnly {
+                    let _r = control.injectUnicodeChar(utf16Unit: unit, pressed: pressed)
+                }
+                handled = handled + 1
+            },
+            .Mouse(x, y, flags) => {
+                if !syntheticOnly {
+                    if (flags & ptrFlagMove) != 0 {
+                        let _m = control.injectMouseMoveScaled(x: x, y: y,
+                            srcWidth: deskW as UInt32, srcHeight: deskH as UInt32)
+                    }
+                    let pressed = (flags & ptrFlagDown) != 0
+                    if (flags & ptrFlagButton1) != 0 {
+                        let _m = control.injectMouseMoveScaled(x: x, y: y,
+                            srcWidth: deskW as UInt32, srcHeight: deskH as UInt32)
+                        let _b = control.injectMouseButton(button: mouseButtonLeft, pressed: pressed)
+                    }
+                    if (flags & ptrFlagButton2) != 0 {
+                        let _m = control.injectMouseMoveScaled(x: x, y: y,
+                            srcWidth: deskW as UInt32, srcHeight: deskH as UInt32)
+                        let _b = control.injectMouseButton(button: mouseButtonRight, pressed: pressed)
+                    }
+                    if (flags & ptrFlagButton3) != 0 {
+                        let _m = control.injectMouseMoveScaled(x: x, y: y,
+                            srcWidth: deskW as UInt32, srcHeight: deskH as UInt32)
+                        let _b = control.injectMouseButton(button: mouseButtonMiddle, pressed: pressed)
+                    }
+                    if (flags & ptrFlagWheel) != 0 {
+                        // 9-bit signed two's-complement wheel rotation ([MS-RDPBCGR] §2.2.8.1.1.3.1.1.3).
+                        let raw = (flags & 0x01FF) as Int32
+                        let delta: Int32 = if (flags & ptrFlagWheelNegative) != 0 { raw - 512 } else { raw }
+                        let _w = control.injectMouseWheel(deltaX: 0, deltaY: delta / 4)
+                    }
+                    if (flags & ptrFlagHwheel) != 0 {
+                        let raw = (flags & 0x01FF) as Int32
+                        let delta: Int32 = if (flags & ptrFlagWheelNegative) != 0 { raw - 512 } else { raw }
+                        let _w = control.injectMouseWheel(deltaX: delta / 4, deltaY: 0)
+                    }
+                }
+                handled = handled + 1
+            },
+            .MouseX(x, y, flags) => {
+                if !syntheticOnly {
+                    let pressed = (flags & ptrxFlagDown) != 0
+                    if (flags & ptrxFlagButton1) != 0 {
+                        let _m = control.injectMouseMoveScaled(x: x, y: y,
+                            srcWidth: deskW as UInt32, srcHeight: deskH as UInt32)
+                        let _b = control.injectMouseButton(button: mouseButtonBack, pressed: pressed)
+                    }
+                    if (flags & ptrxFlagButton2) != 0 {
+                        let _m = control.injectMouseMoveScaled(x: x, y: y,
+                            srcWidth: deskW as UInt32, srcHeight: deskH as UInt32)
+                        let _b = control.injectMouseButton(button: mouseButtonForward, pressed: pressed)
+                    }
+                }
+                handled = handled + 1
+            },
+            .Sync(flags) => {
+                &modTracker.capsLockOn = (flags & 0x04) != 0
+                handled = handled + 1
+            },
+        }
+        i = i + 1
+    }
+    return handled
+}
+
+// Runs one complete Windows mstsc.exe RDP session from X.224 through live streaming.
+public func serveRdpSession(conn: consuming RdpTlsConnection, options: RdpServerOptions): RdpSessionStats {
+    // --- Stage 1: X.224 Connection Request / Confirm + TLS Upgrade ---
+    let x224Req = match readNextRdpPacket(conn: conn, timeoutMillis: 10000) {
+        .Tpkt(body) => match parseX224ConnectionRequest(tpktPayload: body) {
+            .Ok(req) => req,
+            .Err(_) => {
+                consume conn.close()
+                return RdpSessionStats(handshakeOk: false, egfxActive: false,
+                    framesSent: 0, framesAcked: 0, inputEventsHandled: 0)
+            },
+        },
+        _ => {
+            consume conn.close()
+            return RdpSessionStats(handshakeOk: false, egfxActive: false,
+                framesSent: 0, framesAcked: 0, inputEventsHandled: 0)
+        },
+    }
+
+    let useTls = (x224Req.requestedProtocols & rdpProtocolSsl) != 0
+    if !useTls {
+        let _fail = conn.writeAll(bytes: buildX224NegotiationFailure(
+            failureCode: rdpNegFailSslRequiredByServer))
+        consume conn.close()
+        return RdpSessionStats(handshakeOk: false, egfxActive: false,
+            framesSent: 0, framesAcked: 0, inputEventsHandled: 0)
+    }
+    let x224Confirm = buildX224ConnectionConfirm(includeNegRsp: x224Req.hasNegReq,
+        selectedProtocol: rdpProtocolSsl, flags: rdpNegFlagExtendedClientData | rdpNegFlagDynvcGfx)
+    match conn.writeAll(bytes: x224Confirm) {
+        .Ok(_) => { },
+        .Err(_) => {
+            consume conn.close()
+            return RdpSessionStats(handshakeOk: false, egfxActive: false,
+                framesSent: 0, framesAcked: 0, inputEventsHandled: 0)
+        },
+    }
+
+    match conn.upgradeTlsServer(certPath: options.certPath, keyPath: options.keyPath) {
+        .Ok(_) => { },
+        .Err(_) => {
+            print(value: "rdp-server: TLS handshake failed")
+            consume conn.close()
+            return RdpSessionStats(handshakeOk: false, egfxActive: false,
+                framesSent: 0, framesAcked: 0, inputEventsHandled: 0)
+        },
+    }
+
+    // --- Stage 2: MCS Connect-Initial / Connect-Response ---
+    let clientSettings = match readNextRdpPacket(conn: conn, timeoutMillis: 10000) {
+        .Tpkt(body) => {
+            if body.count < 4 {
+                consume conn.close()
+                return RdpSessionStats(handshakeOk: false, egfxActive: false,
+                    framesSent: 0, framesAcked: 0, inputEventsHandled: 0)
+            }
+            let mcsBytes = rdpSliceBytes(bytes: body, start: 3, count: body.count - 3)
+            match parseMcsConnectInitial(mcsBytes: mcsBytes) {
+                .Ok(cs) => cs,
+                .Err(_) => {
+                    consume conn.close()
+                    return RdpSessionStats(handshakeOk: false, egfxActive: false,
+                        framesSent: 0, framesAcked: 0, inputEventsHandled: 0)
+                },
+            }
+        },
+        _ => {
+            consume conn.close()
+            return RdpSessionStats(handshakeOk: false, egfxActive: false,
+                framesSent: 0, framesAcked: 0, inputEventsHandled: 0)
+        },
+    }
+
+    // Assign static virtual channel IDs starting at 1004, locate drdynvc.
+    var staticChannelIds: [UInt16] = []
+    var drdynvcChannelId: UInt16 = 0
+    var chIdx = 0
+    while chIdx < clientSettings.channelNames.count {
+        let cid = (1004 + chIdx) as UInt16
+        &staticChannelIds.append(element: cid)
+        if clientSettings.channelNames[chIdx] == "drdynvc" {
+            drdynvcChannelId = cid
+        }
+        chIdx = chIdx + 1
+    }
+    let userChannelId = (1004 + staticChannelIds.count) as UInt16
+
+    let mcsResp = buildMcsConnectResponse(
+        clientRequestedProtocols: x224Req.requestedProtocols,
+        staticChannelIds: staticChannelIds)
+    match conn.writeAll(bytes: mcsResp) {
+        .Ok(_) => { },
+        .Err(_) => {
+            consume conn.close()
+            return RdpSessionStats(handshakeOk: false, egfxActive: false,
+                framesSent: 0, framesAcked: 0, inputEventsHandled: 0)
+        },
+    }
+
+    // Normalize negotiated desktop size to even dimensions for H.264 4:2:0.
+    let norm = normalizeDisplayResize(
+        logicalWidth: clientSettings.desktopWidth as UInt32,
+        logicalHeight: clientSettings.desktopHeight as UInt32,
+        dpiScaleMilli: clientSettings.desktopScaleFactor * 10)
+    let deskW = norm.logicalWidth as UInt16
+    let deskH = norm.logicalHeight as UInt16
+
+    // --- Stage 3–6: Channel Join, Client Info, Licensing, Capabilities & Finalization ---
+    var joinedCount = 0
+    let expectedJoins = 2 + staticChannelIds.count
+    var gotClientInfo = false
+    var gotConfirmActive = false
+    var finalized = false
+    var handshakeSteps = 0
+
+    while !finalized && handshakeSteps < 64 {
+        handshakeSteps = handshakeSteps + 1
+        match readNextRdpPacket(conn: conn, timeoutMillis: 10000) {
+            .Tpkt(body) => {
+                if body.count < 4 { break }
+                let mcsBytes = rdpSliceBytes(bytes: body, start: 3, count: body.count - 3)
+                match parseMcsPdu(mcsBytes: mcsBytes) {
+                    .Ok(pdu) => match pdu {
+                        .ErectDomain => { },
+                        .AttachUserRequest => {
+                            let confirm = buildAttachUserConfirm(userId: userChannelId)
+                            match conn.writeAll(bytes: confirm) { .Ok(_) => { }, .Err(_) => { break } }
+                        },
+                        .ChannelJoinRequest(_, chId) => {
+                            let confirm = buildChannelJoinConfirm(userId: userChannelId, channelId: chId)
+                            match conn.writeAll(bytes: confirm) { .Ok(_) => { }, .Err(_) => { break } }
+                            joinedCount = joinedCount + 1
+                        },
+                        .SendDataRequest(_, chId, payload) => {
+                            if chId == mcsIoChannelId {
+                                if !gotClientInfo {
+                                    // Client Info PDU (SEC_INFO_PKT = 0x0040) -> send Valid Client License + Demand Active!
+                                    gotClientInfo = true
+                                    let lic = buildLicenseValidClientPdu(userId: userChannelId)
+                                    let da = buildDemandActivePdu(userId: userChannelId, width: deskW, height: deskH)
+                                    match conn.writeAll(bytes: lic) { .Ok(_) => { }, .Err(_) => { break } }
+                                    match conn.writeAll(bytes: da) { .Ok(_) => { }, .Err(_) => { break } }
+                                } else if !gotConfirmActive {
+                                    // Expect Confirm Active PDU (pduType low 4 bits == 3 -> 0x0013).
+                                    if payload.count >= 6 {
+                                        let pduType = rdpReadU16LE(bytes: payload, offset: 2)
+                                        if (pduType & 0x000F) == 3 {
+                                            gotConfirmActive = true
+                                        }
+                                    }
+                                } else {
+                                    // Finalization Share Data PDUs: Sync (31), Control (20), FontList (39).
+                                    if payload.count >= 18 {
+                                        let pduType2 = payload[14]
+                                        if pduType2 == pduType2FontList {
+                                            let s1 = buildServerSynchronizePdu(userId: userChannelId)
+                                            let s2 = buildServerControlPdu(userId: userChannelId,
+                                                action: ctrlActionCooperate, grantId: 0, controlId: 0)
+                                            let s3 = buildServerControlPdu(userId: userChannelId,
+                                                action: ctrlActionGrantedControl,
+                                                grantId: userChannelId, controlId: 1002)
+                                            let s4 = buildServerFontMapPdu(userId: userChannelId)
+                                            match conn.writeAll(bytes: s1) { .Ok(_) => { }, .Err(_) => { break } }
+                                            match conn.writeAll(bytes: s2) { .Ok(_) => { }, .Err(_) => { break } }
+                                            match conn.writeAll(bytes: s3) { .Ok(_) => { }, .Err(_) => { break } }
+                                            match conn.writeAll(bytes: s4) { .Ok(_) => { }, .Err(_) => { break } }
+                                            finalized = true
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        .Disconnect => { break },
+                    },
+                    .Err(_) => { break },
+                }
+            },
+            .FastPathInput(_, _) => { },
+            _ => { break },
+        }
+    }
+
+    if !finalized {
+        consume conn.close()
+        return RdpSessionStats(handshakeOk: false, egfxActive: false,
+            framesSent: 0, framesAcked: 0, inputEventsHandled: 0)
+    }
+
+    let _joinedOk = joinedCount >= expectedJoins
+    print(value: "rdp-server: session finalized (\(decimalString(value: deskW as Int))x\(decimalString(value: deskH as Int)), drdynvc=\(decimalString(value: drdynvcChannelId as Int)))")
+
+    // Initiate [MS-RDPEDYC] DYNVC Capabilities + Open Microsoft::Windows::RDS::Graphics (EGFX).
+    if drdynvcChannelId != 0 {
+        let capsPkts = buildStaticVcSendPackets(userId: userChannelId,
+            channelId: drdynvcChannelId, payload: buildDynvcCapsVersion2())
+        let _ok = writeAllBatch(conn: conn, packets: capsPkts)
+    }
+
+    // --- Stage 7: Start macOS Capture + VideoToolbox H.264 Encoder ---
+    var hostFlags: UInt32 = 0
+    if options.hideCursor { hostFlags = hostFlags | hostFlagHideCursor }
+    if options.useVirtualDisplay { hostFlags = hostFlags | hostFlagUseVirtualDisplay }
+    if options.syntheticOnly { hostFlags = hostFlags | hostFlagSyntheticOnly }
+
+    match createMacHostSession(
+        width: deskW as UInt32,
+        height: deskH as UInt32,
+        dpiScaleMilli: 1000,
+        fps: options.fps,
+        bitrateBps: options.bitrateBps,
+        codec: hostCodecH264,
+        flags: hostFlags) {
+        .Ok(hostSession) => {
+            return runLiveRdpLoop(
+                conn: consume conn,
+                hostSession: consume hostSession,
+                options: options,
+                userChannelId: userChannelId,
+                drdynvcChannelId: drdynvcChannelId,
+                deskW: deskW,
+                deskH: deskH)
+        },
+        .Err(_) => {
+            print(value: "rdp-server: failed to initialize macOS capture/VideoToolbox HAL")
+            consume conn.close()
+            return RdpSessionStats(handshakeOk: true, egfxActive: false,
+                framesSent: 0, framesAcked: 0, inputEventsHandled: 0)
+        },
+    }
+}
+
+private func runLiveRdpLoop(
+    conn: consuming RdpTlsConnection,
+    hostSession: consuming MacHostSession,
+    options: RdpServerOptions,
+    userChannelId: UInt16,
+    drdynvcChannelId: UInt16,
+    deskW: UInt16,
+    deskH: UInt16): RdpSessionStats {
+    let control = hostSession.controlHandle()
+    match hostSession.startCapture() {
+        .Ok(_) => { },
+        .Err(_) => {
+            print(value: "rdp-server: ScreenCaptureKit startCapture failed (grant Screen Recording permission in System Settings)")
+            consume conn.close()
+            consume hostSession.close()
+            return RdpSessionStats(handshakeOk: true, egfxActive: false,
+                framesSent: 0, framesAcked: 0, inputEventsHandled: 0)
+        },
+    }
+
+    var capSender: ChannelSender<RdpCaptureEvent>
+    var capReceiver: ChannelReceiver<RdpCaptureEvent>
+    channel(capacity: 2, sender: &capSender, receiver: &capReceiver)
+
+    let captureTask = spawn(function: rdpCaptureWorker, input: consume RdpCaptureInput(
+        control: control,
+        output: consume capSender,
+        syntheticOnly: options.syntheticOnly,
+        maxFrames: options.maxFrames))
+
+    var vcReasm = createStaticVcReassembler()
+    var dynvcParser = createDynvcParser()
+    var modTracker = createRdpModifierTracker()
+    var gfxDynChannelId: UInt8 = 1
+    var gfxChannelOpen = false
+    var egfxReady = false
+    var egfxAvc420 = false
+    var awaitingFirstKeyframe = true
+    var nextFrameId: UInt32 = 1
+    var lastAckedFrameId: UInt32 = 0
+    var framesSent = 0
+    var framesAcked = 0
+    var inputEventsHandled = 0
+    var lastCursorSeed: UInt32 = 0
+    var lastCursorPollNs = 0
+    var running = true
+
+    while running {
+        // Wait for either a freshly encoded H.264 frame or a 4ms idle tick.
+        var readyFrame: Optional<HostEncodedFrame> = .None
+        match capReceiver.receive() {
+            .Ok(ev) => match ev {
+                .Frame(frame) => { readyFrame = .Some(frame) },
+                .IdleTick => { },
+            },
+            .Err(_) => { running = false },
+        }
+        if !running { break }
+
+        // 1. Drain incoming client RDP packets (Fast-Path input, DYNVC/EGFX caps & frame ACKs, Disconnect).
+        var drain = 0
+        while drain < 32 {
+            match readNextRdpPacket(conn: conn, timeoutMillis: 0) {
+                .TimedOut => { break },
+                .Closed => {
+                    running = false
+                    break
+                },
+                .FastPathInput(numEvents, evBytes) => {
+                    drain = drain + 1
+                    let events = parseFastPathInputEvents(numEvents: numEvents, eventBytes: evBytes)
+                    inputEventsHandled = inputEventsHandled + injectRdpInputEvents(
+                        events: events, control: control, keyMapMode: options.keyMapMode,
+                        modTracker: &modTracker, deskW: deskW, deskH: deskH,
+                        syntheticOnly: options.syntheticOnly)
+                },
+                .Tpkt(body) => {
+                    drain = drain + 1
+                    if body.count >= 4 {
+                        let mcsBytes = rdpSliceBytes(bytes: body, start: 3, count: body.count - 3)
+                        match parseMcsPdu(mcsBytes: mcsBytes) {
+                            .Ok(pdu) => match pdu {
+                                .Disconnect => { running = false },
+                                .SendDataRequest(_, chId, payload) => {
+                                    if chId == mcsIoChannelId && payload.count >= 18 {
+                                        let pduType2 = payload[14]
+                                        if pduType2 == pduType2Input {
+                                            let inpBody = rdpSliceBytes(bytes: payload, start: 18,
+                                                count: payload.count - 18)
+                                            let events = parseSlowPathInputEvents(body: inpBody)
+                                            inputEventsHandled = inputEventsHandled + injectRdpInputEvents(
+                                                events: events, control: control,
+                                                keyMapMode: options.keyMapMode,
+                                                modTracker: &modTracker,
+                                                deskW: deskW, deskH: deskH,
+                                                syntheticOnly: options.syntheticOnly)
+                                        } else if pduType2 == pduType2RefreshRect {
+                                            let _idr = control.requestIdr()
+                                        } else if pduType2 == pduType2ShutdownRequest {
+                                            running = false
+                                        }
+                                    } else if drdynvcChannelId != 0 && chId == drdynvcChannelId {
+                                        match &vcReasm.pushChunk(mcsPayload: payload) {
+                                            .Some(vcMsg) => {
+                                                match &dynvcParser.onMessage(msg: vcMsg) {
+                                                    .Some(dynEv) => match dynEv {
+                                                        .CapsResponse(_) => {
+                                                            // Open Microsoft::Windows::RDS::Graphics dynamic channel.
+                                                            let createReq = buildDynvcCreateChannelReq(
+                                                                dynChannelId: gfxDynChannelId,
+                                                                name: "Microsoft::Windows::RDS::Graphics")
+                                                            let pkts = buildStaticVcSendPackets(
+                                                                userId: userChannelId,
+                                                                channelId: drdynvcChannelId,
+                                                                payload: createReq)
+                                                            if !writeAllBatch(conn: conn, packets: pkts) {
+                                                                running = false
+                                                            }
+                                                        },
+                                                        .CreateResponse(cid, status) => {
+                                                            if cid == (gfxDynChannelId as UInt32) && status == 0 {
+                                                                gfxChannelOpen = true
+                                                            }
+                                                        },
+                                                        .Data(cid, gfxBytes) => {
+                                                            if gfxChannelOpen && cid == (gfxDynChannelId as UInt32) {
+                                                                let egfxPdus = parseEgfxClientPdus(bytes: gfxBytes)
+                                                                var ei = 0
+                                                                while ei < egfxPdus.count && running {
+                                                                    match egfxPdus[ei] {
+                                                                        .CapsAdvertise(caps) => {
+                                                                            let initZgfx = buildEgfxInitSequence(
+                                                                                caps: caps,
+                                                                                width: deskW as UInt32,
+                                                                                height: deskH as UInt32)
+                                                                            let pkts = buildDynvcDataPackets(
+                                                                                userId: userChannelId,
+                                                                                drdynvcChannelId: drdynvcChannelId,
+                                                                                dynChannelId: gfxDynChannelId,
+                                                                                payload: initZgfx)
+                                                                            if writeAllBatch(conn: conn, packets: pkts) {
+                                                                                egfxReady = true
+                                                                                egfxAvc420 = caps.avc420Supported
+                                                                                let _idr = control.requestIdr()
+                                                                                print(value: "rdp-server: EGFX active (avc420=\(if egfxAvc420 { "true" } else { "false" }))")
+                                                                            } else {
+                                                                                running = false
+                                                                            }
+                                                                        },
+                                                                        .FrameAck(ack) => {
+                                                                            if ack.frameId > lastAckedFrameId {
+                                                                                lastAckedFrameId = ack.frameId
+                                                                            }
+                                                                            framesAcked = framesAcked + 1
+                                                                        },
+                                                                        .Other(_) => { },
+                                                                    }
+                                                                    ei = ei + 1
+                                                                }
+                                                            }
+                                                        },
+                                                        .Close(_) => { gfxChannelOpen = false },
+                                                    },
+                                                    .None => { },
+                                                }
+                                            },
+                                            .None => { },
+                                        }
+                                    }
+                                },
+                                _ => { },
+                            },
+                            .Err(_) => { },
+                        }
+                    }
+                },
+            }
+            if !running { break }
+        }
+        if !running { break }
+
+        // 2. Push hardware-encoded H.264 Annex-B frame over [MS-RDPEGFX] AVC420 with in-flight pacing!
+        if egfxReady && egfxAvc420 && (options.maxFrames == 0 || framesSent < options.maxFrames) {
+            match readyFrame {
+                .Some(frame) => {
+                    // Always gate stream start on a genuine IDR keyframe (with SPS/PPS)
+                    // so Windows mstsc.exe never sees a pre-EGFX P-frame first.
+                    if awaitingFirstKeyframe && !frame.keyframe {
+                        let _idr = control.requestIdr()
+                    } else {
+                        let inFlight = (nextFrameId - 1) - lastAckedFrameId
+                        if frame.keyframe || inFlight <= 4 {
+                            awaitingFirstKeyframe = false
+                            let fid = nextFrameId
+                            nextFrameId = nextFrameId + 1
+                            let tsMs = ((frame.captureTimestampNs / 1000000) & 0xFFFFFFFF) &as UInt32
+                            let egfxZgfx = buildEgfxAvc420Frame(
+                                frameId: fid,
+                                timestampMs: tsMs,
+                                width: deskW,
+                                height: deskH,
+                                annexbH264: frame.bytes)
+                            let pkts = buildDynvcDataPackets(
+                                userId: userChannelId,
+                                drdynvcChannelId: drdynvcChannelId,
+                                dynChannelId: gfxDynChannelId,
+                                payload: egfxZgfx)
+                            if writeAllBatch(conn: conn, packets: pkts) {
+                                framesSent = framesSent + 1
+                            } else {
+                                running = false
+                            }
+                        } else {
+                            // Dropped a P-frame due to backpressure: require fresh IDR to preserve H.264 reference chain.
+                            awaitingFirstKeyframe = true
+                            let _idr = control.requestIdr()
+                        }
+                    }
+                },
+                .None => { },
+            }
+        }
+
+        // 3. Poll macOS NSCursor shape every 60ms and push native Fast-Path PTR_NEW to Windows!
+        let now = nowNs()
+        if options.hideCursor && !options.syntheticOnly && now - lastCursorPollNs >= 60000000 {
+            lastCursorPollNs = now
+            match control.pollCursorShape(lastSeed: lastCursorSeed) {
+                .Ok(optCur) => match optCur {
+                    .Some(cur) => {
+                        lastCursorSeed = cur.seed
+                        let ptrPkt = buildFastPathNewPointer(
+                            cacheIndex: 0,
+                            width: cur.width,
+                            height: cur.height,
+                            hotspotX: cur.hotspotX,
+                            hotspotY: cur.hotspotY,
+                            rgba: cur.rgba)
+                        let _w = conn.writeAll(bytes: ptrPkt)
+                    },
+                    .None => { },
+                },
+                .Err(_) => { },
+            }
+        }
+
+        if options.maxFrames > 0 && framesSent >= options.maxFrames && framesAcked >= options.maxFrames {
+            running = false
+        }
+    }
+
+    consume capReceiver.close()
+    let _produced = consume captureTask.join()
+    consume conn.close()
+    consume hostSession.close()
+    return RdpSessionStats(
+        handshakeOk: true,
+        egfxActive: egfxReady && egfxAvc420,
+        framesSent: framesSent,
+        framesAcked: framesAcked,
+        inputEventsHandled: inputEventsHandled)
+}

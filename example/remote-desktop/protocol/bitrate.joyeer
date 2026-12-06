@@ -1,0 +1,132 @@
+// RTT, jitter, and loss-driven adaptive bitrate controller (AIMD).
+// Uses monotonic nanosecond timestamps to back off quickly on packet loss
+// or RTT inflation and ramp up smoothly during clean intervals.
+
+public struct BitrateController {
+    public let minBitrateBps: UInt32
+    public let maxBitrateBps: UInt32
+    public var targetBitrateBps: UInt32
+    private var lastAppliedBitrateBps: UInt32
+    private var lastAdjustNs: Int
+    private var lastLossNs: Int
+    private var hasLoss: Bool
+    private var recentNackSlices: Int
+    private var recentIdrCount: Int
+    private var recentFramesSent: Int
+    private var recentBytesSent: Int
+    private var adjustIntervalNs: Int
+    private var rampHoldoffNs: Int
+    public var decreaseCount: Int
+    public var increaseCount: Int
+
+    public mutating func onFrameSent(bytes: Int) {
+        &self.recentFramesSent = self.recentFramesSent + 1
+        &self.recentBytesSent = self.recentBytesSent + bytes
+    }
+
+    public mutating func onNack(lostSliceCount: Int, nowNs: Int) {
+        if lostSliceCount <= 0 { return }
+        &self.recentNackSlices = self.recentNackSlices + lostSliceCount
+        &self.lastLossNs = nowNs
+        &self.hasLoss = true
+    }
+
+    public mutating func onIdrRequested(nowNs: Int) {
+        &self.recentIdrCount = self.recentIdrCount + 1
+        &self.lastLossNs = nowNs
+        &self.hasLoss = true
+    }
+
+    private func clampBitrate(bps: Int): UInt32 {
+        let minB = self.minBitrateBps as Int
+        let maxB = self.maxBitrateBps as Int
+        if bps < minB { return self.minBitrateBps }
+        if bps > maxB { return self.maxBitrateBps }
+        return bps as UInt32
+    }
+
+    // Evaluates recent loss and RTT inflation; returns Some(newBitrateBps)
+    // when the encoder target should be updated.
+    public mutating func evaluate(rtt: RttTracker, nowNs: Int): Optional<UInt32> {
+        if self.lastAdjustNs == 0 {
+            &self.lastAdjustNs = nowNs
+            return .None
+        }
+        if nowNs - self.lastAdjustNs < self.adjustIntervalNs {
+            return .None
+        }
+        &self.lastAdjustNs = nowNs
+
+        let current = self.targetBitrateBps as Int
+        var next = current
+
+        // Severe loss (IDR request or heavy NACKs): cut bitrate by 25%.
+        if self.recentIdrCount > 0 || self.recentNackSlices >= 6 {
+            next = (current * 3) / 4
+            &self.decreaseCount = self.decreaseCount + 1
+        } else if self.recentNackSlices > 0 {
+            // Isolated NACK loss: gentle 12% decrease.
+            next = (current * 88) / 100
+            &self.decreaseCount = self.decreaseCount + 1
+        } else if rtt.hasSample && rtt.minRttNs > 0 &&
+            (rtt.smoothedRttNs - rtt.minRttNs > 15000000 || rtt.jitterNs > 10000000) {
+            // Queueing delay / bufferbloat detected via RTT inflation (>15ms above min) or jitter (>10ms).
+            next = (current * 85) / 100
+            &self.decreaseCount = self.decreaseCount + 1
+        } else {
+            // Clean window: additive increase (+8% or +500 kbps, whichever is larger) after holdoff.
+            let pastHoldoff = !self.hasLoss || (nowNs - self.lastLossNs >= self.rampHoldoffNs)
+            if pastHoldoff && current < (self.maxBitrateBps as Int) {
+                var step = current / 12
+                if step < 500000 { step = 500000 }
+                next = current + step
+                &self.increaseCount = self.increaseCount + 1
+            }
+        }
+
+        &self.recentNackSlices = 0
+        &self.recentIdrCount = 0
+        &self.recentFramesSent = 0
+        &self.recentBytesSent = 0
+
+        let clamped = self.clampBitrate(bps: next)
+        &self.targetBitrateBps = clamped
+
+        // Only emit an encoder reconfiguration if target shifted by >= 5% or hit a bound.
+        let last = self.lastAppliedBitrateBps as Int
+        let nowVal = clamped as Int
+        let diff = if nowVal >= last { nowVal - last } else { last - nowVal }
+        let threshold = last / 20
+        if diff >= threshold || (nowVal != last && (clamped == self.minBitrateBps || clamped == self.maxBitrateBps)) {
+            &self.lastAppliedBitrateBps = clamped
+            return .Some(clamped)
+        }
+        return .None
+    }
+}
+
+public func createBitrateController(initialBitrateBps: UInt32 = 12000000,
+    minBitrateBps: UInt32 = 2000000,
+    maxBitrateBps: UInt32 = 35000000,
+    adjustIntervalNs: Int = 500000000,
+    rampHoldoffNs: Int = 1500000000): BitrateController {
+    var initB = initialBitrateBps
+    if initB < minBitrateBps { initB = minBitrateBps }
+    if initB > maxBitrateBps { initB = maxBitrateBps }
+    return BitrateController(
+        minBitrateBps: minBitrateBps,
+        maxBitrateBps: maxBitrateBps,
+        targetBitrateBps: initB,
+        lastAppliedBitrateBps: initB,
+        lastAdjustNs: 0,
+        lastLossNs: 0,
+        hasLoss: false,
+        recentNackSlices: 0,
+        recentIdrCount: 0,
+        recentFramesSent: 0,
+        recentBytesSent: 0,
+        adjustIntervalNs: adjustIntervalNs,
+        rampHoldoffNs: rampHoldoffNs,
+        decreaseCount: 0,
+        increaseCount: 0)
+}

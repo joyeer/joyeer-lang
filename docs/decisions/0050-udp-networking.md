@@ -140,3 +140,14 @@ Add provisional IPv4 UDP networking to `System` as
   implemented and validated across all three platforms.
 - `lib/Compression` and `lib/Foundation/sha256.joyeer` establish `[UInt8]` as
   the standard binary buffer type in Joyeer libraries.
+- **Windows x64 (2026-12-06):** Debug and Release passed `SystemTests` (full
+  UDP loopback suite), `E2EUdpO0`, `E2EUdpO2`,
+  `RuntimeSystemProgramHasNoCRuntime_udp`, and
+  `ModuleServiceTest.TheSystemLibraryChecksForEveryTargetPlatform`.
+- **macOS ARM64 (2026-12-06, Apple Silicon, Darwin 27.2.0, MacOSX26.5.sdk,
+  LLVM/LLD 22.1.8):** Debug (`macos-debug`) and Release (`macos-release`)
+  passed `E2EUdpO0`, `E2EUdpO2`,
+  `ModuleServiceTest.TheSystemLibraryChecksForEveryTargetPlatform`, root
+  `fern test` 7/7 (including `SystemTests` UDP suite), and
+  `remote_desktop.transport.tests` 1/1.
+- **Linux:** native execution validation pending.

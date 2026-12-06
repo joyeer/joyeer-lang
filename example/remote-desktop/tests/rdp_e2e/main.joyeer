@@ -1,0 +1,440 @@
+// End-to-end macOS RDP Server test simulating a real Windows mstsc.exe client over
+// loopback TCP + OpenSSL TLS 1.2/1.3:
+//   X.224 (PROTOCOL_SSL | HYBRID) -> TLS upgrade -> MCS Connect-Initial/Response ->
+//   ErectDomain/AttachUser/ChannelJoin (1003, drdynvc, user) -> ClientInfo ->
+//   License STATUS_VALID_CLIENT -> DemandActive/ConfirmActive -> Finalization ->
+//   DYNVC Caps + Create Microsoft::Windows::RDS::Graphics -> EGFX CapsAdvertise (AVC420) ->
+//   EGFX CapsConfirm + ResetGraphics + CreateSurface + MapSurfaceToOutput ->
+//   Hardware VideoToolbox H.264 Annex-B frames inside RDPGFX_WIRE_TO_SURFACE_PDU_1 (AVC420) ->
+//   Hardware VideoToolbox decode verification -> EGFX FrameAck + Fast-Path Mouse & Keyboard!
+
+import System
+import Foundation
+import remote_desktop.transport
+import remote_desktop.host.hal
+import remote_desktop.rdp.tls
+import remote_desktop.rdp.wire
+import remote_desktop.rdp.session
+
+private func check(name: String, ok: Bool): Int {
+    if !ok {
+        print(value: "FAIL: " + name)
+        return 1
+    }
+    return 0
+}
+
+private struct ServerWorkerInput {
+    var listener: RdpTcpListener
+    var options: RdpServerOptions
+}
+
+private func runServerWorker(input: consuming ServerWorkerInput): RdpSessionStats {
+    var stats = RdpSessionStats(handshakeOk: false, egfxActive: false,
+        framesSent: 0, framesAcked: 0, inputEventsHandled: 0)
+    match input.listener.accept(timeoutMillis: 10000) {
+        .Ok(optConn) => match consume optConn {
+            .Some(conn) => {
+                stats = serveRdpSession(conn: consume conn, options: input.options)
+            },
+            .None => { },
+        },
+        .Err(_) => { },
+    }
+    consume input.listener.close()
+    return stats
+}
+
+private func readClientTpkt(conn: RdpTlsConnection, timeoutMillis: Int32): Result<[UInt8], RdpTlsError> {
+    let hdr = conn.readExact(count: 4, timeoutMillis: timeoutMillis)?
+    if hdr[0] != 0x03 { return .Err(.IoError) }
+    let totalLen = (((hdr[2] as Int) << 8) | (hdr[3] as Int))
+    if totalLen < 4 { return .Err(.IoError) }
+    return conn.readExact(count: totalLen - 4, timeoutMillis: timeoutMillis)
+}
+
+private func buildClientSendData(userId: UInt16, channelId: UInt16, payload: [UInt8]): [UInt8] {
+    var mcs: [UInt8] = [0x64]
+    rdpAppendU16BE(out: &mcs, value: (userId - 1001) as UInt16)
+    rdpAppendU16BE(out: &mcs, value: channelId)
+    &mcs.append(element: 0x70)
+    if payload.count < 128 {
+        &mcs.append(element: payload.count &as UInt8)
+    } else {
+        &mcs.append(element: (0x80 | ((payload.count >> 8) & 0x3F)) &as UInt8)
+        &mcs.append(element: (payload.count & 0xFF) &as UInt8)
+    }
+    rdpAppendBytes(out: &mcs, bytes: payload)
+    return wrapX224Data(mcsPayload: mcs)
+}
+
+private func buildClientStaticVcPacket(userId: UInt16, channelId: UInt16, data: [UInt8]): [UInt8] {
+    var vc: [UInt8] = []
+    rdpAppendU32LE(out: &vc, value: data.count as UInt32)
+    rdpAppendU32LE(out: &vc, value: channelFlagFirst | channelFlagLast)
+    rdpAppendBytes(out: &vc, bytes: data)
+    return buildClientSendData(userId: userId, channelId: channelId, payload: vc)
+}
+
+private func buildClientShareData(userId: UInt16, pduType2: UInt8, body: [UInt8]): [UInt8] {
+    var pdu: [UInt8] = []
+    rdpAppendU16LE(out: &pdu, value: (18 + body.count) as UInt16)
+    rdpAppendU16LE(out: &pdu, value: pduTypeData)
+    rdpAppendU16LE(out: &pdu, value: userId)
+    rdpAppendU32LE(out: &pdu, value: rdpShareId)
+    &pdu.append(element: 0)
+    &pdu.append(element: 1)
+    rdpAppendU16LE(out: &pdu, value: (4 + body.count) as UInt16)
+    &pdu.append(element: pduType2)
+    &pdu.append(element: 0)
+    rdpAppendU16LE(out: &pdu, value: 0)
+    rdpAppendBytes(out: &pdu, bytes: body)
+    return buildClientSendData(userId: userId, channelId: mcsIoChannelId, payload: pdu)
+}
+
+private struct ServerMcsData {
+    let valid: Bool
+    let channelId: UInt16
+    let payload: [UInt8]
+}
+
+private func decodeServerSendDataIndication(tpktBody: [UInt8]): ServerMcsData {
+    if tpktBody.count < 10 { return ServerMcsData(valid: false, channelId: 0, payload: []) }
+    let mcs = rdpSliceBytes(bytes: tpktBody, start: 3, count: tpktBody.count - 3)
+    if mcs.count < 7 || ((mcs[0] >> 2) & 0x3F) != 26 {
+        return ServerMcsData(valid: false, channelId: 0, payload: [])
+    }
+    let chId = rdpReadU16BE(bytes: mcs, offset: 3)
+    var off = 6
+    var len = 0
+    if (mcs[off] & 0x80) != 0 {
+        len = (((mcs[off] & 0x3F) as Int) << 8) | (mcs[off + 1] as Int)
+        off = off + 2
+    } else {
+        len = mcs[off] as Int
+        off = off + 1
+    }
+    return ServerMcsData(valid: true, channelId: chId, payload: rdpSliceBytes(bytes: mcs, start: off, count: len))
+}
+
+private func testScancodeAndWireUnits(): Int {
+    var failures = 0
+    var tracker = createRdpModifierTracker()
+    let ctrlDown = &tracker.applyScancode(code: 0x1D, extended: false, pressed: true, mode: .Productivity)
+    failures = failures + check(name: "XT Left Ctrl -> macOS Command in Productivity mode",
+        ok: ctrlDown.valid && ctrlDown.keyCode == 0x37 && ctrlDown.modifiers == modFlagMeta)
+    let cKey = &tracker.applyScancode(code: 0x2E, extended: false, pressed: true, mode: .Productivity)
+    failures = failures + check(name: "XT Ctrl+C -> macOS Cmd+C",
+        ok: cKey.valid && cKey.keyCode == 0x08 && cKey.modifiers == modFlagMeta)
+    let arrowRight = &tracker.applyScancode(code: 0x4D, extended: true, pressed: true, mode: .Direct)
+    failures = failures + check(name: "XT E0 0x4D -> macOS Right Arrow",
+        ok: arrowRight.valid && arrowRight.keyCode == 0x7C)
+
+    // Fast-Path pointer update builds without error.
+    var rgba: [UInt8] = []
+    var i = 0
+    while i < 16 * 16 * 4 {
+        &rgba.append(element: 255)
+        i = i + 1
+    }
+    let ptrPkt = buildFastPathNewPointer(cacheIndex: 0, width: 16, height: 16,
+        hotspotX: 2, hotspotY: 2, rgba: rgba)
+    failures = failures + check(name: "FastPath NewPointer packet valid", ok: ptrPkt.count > 1024 && ptrPkt[0] == 0x00)
+    return failures
+}
+
+private func driveMstscLoopbackClient(port: Int, targetFrames: Int): Result<Int, RdpTlsError> {
+    var failures = 0
+    let conn = connectRdpTcp(hostAddress: "127.0.0.1", port: port)?
+
+    // 1. Send X.224 Connection Request offering SSL | HYBRID (just like Windows 11 mstsc.exe).
+    conn.writeAll(bytes: buildX224ConnectionRequest(requestedProtocols: rdpProtocolSsl | rdpProtocolHybrid))?
+    let x224Resp = readClientTpkt(conn: conn, timeoutMillis: 5000)?
+    failures = failures + check(name: "X.224 CC selects PROTOCOL_SSL",
+        ok: x224Resp.count >= 15 && x224Resp[1] == 0xD0 &&
+            rdpReadU32LE(bytes: x224Resp, offset: x224Resp.count - 4) == rdpProtocolSsl)
+
+    // 2. Upgrade TCP to real TLS 1.2/1.3!
+    conn.upgradeTlsClient()?
+
+    // 3. Send MCS Connect-Initial (1280x720 + drdynvc).
+    conn.writeAll(bytes: buildMcsConnectInitialForTest(width: 1280, height: 720, channelNames: ["drdynvc"]))?
+    let mcsResp = readClientTpkt(conn: conn, timeoutMillis: 5000)?
+    // Verify BER 0x7F 0x66 + T.124 GCC Conference Create Response "McDn" (and no stray 0x2A!).
+    failures = failures + check(name: "MCS Connect-Response valid BER 0x7F 0x66",
+        ok: mcsResp.count > 40 && mcsResp[3] == 0x7F && mcsResp[4] == 0x66)
+
+    // 4. Send ErectDomain + AttachUserRequest.
+    conn.writeAll(bytes: wrapX224Data(mcsPayload: [0x04, 0x01, 0x00, 0x01, 0x00]))?
+    conn.writeAll(bytes: wrapX224Data(mcsPayload: [0x28]))?
+    let attachConfirm = readClientTpkt(conn: conn, timeoutMillis: 5000)?
+    let userId = (rdpReadU16BE(bytes: attachConfirm, offset: 5) + 1001) as UInt16
+    failures = failures + check(name: "AttachUserConfirm assigns userId >= 1004", ok: userId >= 1004)
+
+    // 5. ChannelJoin for userId, 1003 (I/O), and 1004 (drdynvc).
+    let joinChans: [UInt16] = [userId, 1003, 1004]
+    var j = 0
+    while j < joinChans.count {
+        var req: [UInt8] = [0x38]
+        rdpAppendU16BE(out: &req, value: (userId - 1001) as UInt16)
+        rdpAppendU16BE(out: &req, value: joinChans[j])
+        conn.writeAll(bytes: wrapX224Data(mcsPayload: req))?
+        let cjConfirm = readClientTpkt(conn: conn, timeoutMillis: 5000)?
+        failures = failures + check(name: "ChannelJoinConfirm received", ok: cjConfirm.count >= 10 && cjConfirm[3] == 0x3E)
+        j = j + 1
+    }
+
+    // 6. Send Client Info PDU -> expect Server License ValidClient + DemandActive.
+    var clientInfo: [UInt8] = [0x40, 0x00, 0x00, 0x00]
+    rdpAppendZeros(out: &clientInfo, count: 32)
+    conn.writeAll(bytes: buildClientSendData(userId: userId, channelId: mcsIoChannelId, payload: clientInfo))?
+
+    let licResp = readClientTpkt(conn: conn, timeoutMillis: 5000)?
+    let licData = decodeServerSendDataIndication(tpktBody: licResp)
+    failures = failures + check(name: "License STATUS_VALID_CLIENT received",
+        ok: licData.valid && licData.payload.count >= 20 &&
+            rdpReadU32LE(bytes: licData.payload, offset: 8) == 0x00000007)
+
+    let daResp = readClientTpkt(conn: conn, timeoutMillis: 5000)?
+    let daData = decodeServerSendDataIndication(tpktBody: daResp)
+    failures = failures + check(name: "DemandActive PDU received",
+        ok: daData.valid && daData.payload.count > 100 &&
+            rdpReadU16LE(bytes: daData.payload, offset: 2) == pduTypeDemandActive)
+
+    // 7. Send ConfirmActive + Synchronize + Control + FontList.
+    var ca: [UInt8] = []
+    rdpAppendU16LE(out: &ca, value: 18)
+    rdpAppendU16LE(out: &ca, value: pduTypeConfirmActive)
+    rdpAppendU16LE(out: &ca, value: userId)
+    rdpAppendU32LE(out: &ca, value: rdpShareId)
+    rdpAppendZeros(out: &ca, count: 8)
+    conn.writeAll(bytes: buildClientSendData(userId: userId, channelId: mcsIoChannelId, payload: ca))?
+    conn.writeAll(bytes: buildClientShareData(userId: userId, pduType2: pduType2Synchronize, body: [1, 0, 0, 0]))?
+    conn.writeAll(bytes: buildClientShareData(userId: userId, pduType2: pduType2Control, body: [4, 0, 0, 0, 0, 0, 0, 0]))?
+    conn.writeAll(bytes: buildClientShareData(userId: userId, pduType2: pduType2FontList, body: [0, 0, 0, 0, 3, 0, 4, 0]))?
+
+    // Expect Server Synchronize, Control(Cooperate), Control(GrantedControl), FontMap.
+    var finCount = 0
+    while finCount < 4 {
+        let finPkt = readClientTpkt(conn: conn, timeoutMillis: 5000)?
+        let fd = decodeServerSendDataIndication(tpktBody: finPkt)
+        failures = failures + check(name: "Server finalization PDU received", ok: fd.valid && fd.channelId == mcsIoChannelId)
+        finCount = finCount + 1
+    }
+
+    // 8. Negotiate DYNVC + Microsoft::Windows::RDS::Graphics (EGFX AVC420) and decode real VideoToolbox H.264 frames!
+    match createMacVideoDecoder(codec: hostCodecH264) {
+        .Ok(decoder) => {
+            return runMstscEgfxLoop(conn: consume conn, decoder: consume decoder,
+                userId: userId, targetFrames: targetFrames, initialFailures: failures)
+        },
+        .Err(_) => {
+            consume conn.close()
+            return .Ok(failures + 1)
+        },
+    }
+}
+
+private func runMstscEgfxLoop(conn: consuming RdpTlsConnection, decoder: consuming MacVideoDecoder,
+    userId: UInt16, targetFrames: Int, initialFailures: Int): Result<Int, RdpTlsError> {
+    var failures = initialFailures
+    var vcReasm = createStaticVcReassembler()
+    var dynParser = createDynvcParser()
+    var gfxChannelId: UInt8 = 0
+    var capsSent = false
+    var egfxInited = false
+    var decodedFrames = 0
+    var sentInput = false
+    var step = 0
+
+    while step < 2000 && decodedFrames < targetFrames {
+        step = step + 1
+        let tpkt = readClientTpkt(conn: conn, timeoutMillis: 5000)?
+        let sd = decodeServerSendDataIndication(tpktBody: tpkt)
+        if sd.valid && sd.channelId == 1004 {
+            match &vcReasm.pushChunk(mcsPayload: sd.payload) {
+                .Some(vcMsg) => {
+                    if vcMsg.count >= 2 {
+                        let cmd = (vcMsg[0] >> 4) & 0x0F
+                        if cmd == 5 {
+                            // Server sent DYNVC_CAPS_VERSION2 -> reply with DYNVC_CAPS_VERSION2.
+                            conn.writeAll(bytes: buildClientStaticVcPacket(userId: userId,
+                                channelId: 1004, data: [0x50, 0x00, 0x02, 0x00]))?
+                        } else if cmd == 1 {
+                            // Server sent DYNVC_CREATE_REQ for Microsoft::Windows::RDS::Graphics -> accept!
+                            gfxChannelId = vcMsg[1]
+                            var rsp: [UInt8] = [0x10, gfxChannelId]
+                            rdpAppendU32LE(out: &rsp, value: 0) // status = S_OK
+                            conn.writeAll(bytes: buildClientStaticVcPacket(userId: userId,
+                                channelId: 1004, data: rsp))?
+
+                            // Send RDPGFX_CAPS_ADVERTISE_PDU advertising RDPGFX_CAPVERSION_107 (AVC420 enabled!).
+                            if !capsSent {
+                                capsSent = true
+                                var adv: [UInt8] = []
+                                rdpAppendU16LE(out: &adv, value: rdpgfxCmdCapsAdvertise)
+                                rdpAppendU16LE(out: &adv, value: 0)
+                                rdpAppendU32LE(out: &adv, value: 22) // 8B hdr + 2B count(1) + 12B capset
+                                rdpAppendU16LE(out: &adv, value: 1)  // capsSetCount = 1
+                                rdpAppendU32LE(out: &adv, value: rdpgfxCapVersion107)
+                                rdpAppendU32LE(out: &adv, value: 4)
+                                rdpAppendU32LE(out: &adv, value: 0)  // flags = 0 (AVC enabled!)
+                                var ddata: [UInt8] = [0x30, gfxChannelId]
+                                rdpAppendBytes(out: &ddata, bytes: adv)
+                                conn.writeAll(bytes: buildClientStaticVcPacket(userId: userId,
+                                    channelId: 1004, data: ddata))?
+                            }
+                        } else {
+                            match &dynParser.onMessage(msg: vcMsg) {
+                                .Some(ev) => match ev {
+                                    .Data(_, zgfxBytes) => {
+                                        match unwrapZgfxUncompressed(zgfx: zgfxBytes) {
+                                            .Some(gfxStream) => {
+                                                // Walk bundled RDPGFX PDUs inside gfxStream!
+                                                var pos = 0
+                                                while pos + 8 <= gfxStream.count {
+                                                    let cid = rdpReadU16LE(bytes: gfxStream, offset: pos)
+                                                    let plen = rdpReadU32LE(bytes: gfxStream, offset: pos + 4) as Int
+                                                    if plen < 8 || pos + plen > gfxStream.count { break }
+                                                    if cid == rdpgfxCmdCapsConfirm {
+                                                        egfxInited = true
+                                                    } else if cid == rdpgfxCmdWireToSurface1 {
+                                                        let codecId = rdpReadU16LE(bytes: gfxStream, offset: pos + 10)
+                                                        let bLen = rdpReadU32LE(bytes: gfxStream, offset: pos + 21) as Int
+                                                        if codecId == rdpgfxCodecAvc420 && bLen > 14 {
+                                                            // Skip 14-byte RDPGFX_AVC420_METABLOCK to extract raw Annex-B H.264!
+                                                            let h264 = rdpSliceBytes(bytes: gfxStream,
+                                                                start: pos + 25 + 14, count: bLen - 14)
+                                                            match decoder.decodeAnnexB(bytes: h264) {
+                                                                .Ok(info) => {
+                                                                    failures = failures + check(
+                                                                        name: "RDPGFX AVC420 H.264 decoded 1280x720",
+                                                                        ok: info.width == 1280 && info.height == 720 &&
+                                                                            info.centerLumaAvg >= 40 && info.centerLumaAvg <= 230)
+                                                                    decodedFrames = decodedFrames + 1
+                                                                },
+                                                                .Err(_) => {
+                                                                    failures = failures + check(
+                                                                        name: "RDPGFX AVC420 H.264 decode failed", ok: false)
+                                                                },
+                                                            }
+                                                        }
+                                                    } else if cid == rdpgfxCmdEndFrame {
+                                                        let fid = rdpReadU32LE(bytes: gfxStream, offset: pos + 8)
+                                                        // Send RDPGFX_FRAME_ACKNOWLEDGE_PDU back to server!
+                                                        var ack: [UInt8] = []
+                                                        rdpAppendU16LE(out: &ack, value: rdpgfxCmdFrameAck)
+                                                        rdpAppendU16LE(out: &ack, value: 0)
+                                                        rdpAppendU32LE(out: &ack, value: 20)
+                                                        rdpAppendU32LE(out: &ack, value: 0) // queueDepth
+                                                        rdpAppendU32LE(out: &ack, value: fid)
+                                                        rdpAppendU32LE(out: &ack, value: decodedFrames as UInt32)
+                                                        var dack: [UInt8] = [0x30, gfxChannelId]
+                                                        rdpAppendBytes(out: &dack, bytes: ack)
+                                                        conn.writeAll(bytes: buildClientStaticVcPacket(userId: userId,
+                                                            channelId: 1004, data: dack))?
+                                                    }
+                                                    pos = pos + plen
+                                                }
+                                            },
+                                            .None => { },
+                                        }
+                                    },
+                                    _ => { },
+                                },
+                                .None => { },
+                            }
+                        }
+                    }
+                },
+                .None => { },
+            }
+        }
+
+        // Send Fast-Path Mouse + Keyboard events once streaming starts!
+        if egfxInited && decodedFrames >= 2 && !sentInput {
+            sentInput = true
+            // Fast-Path Input PDU with 2 events: Mouse Move (640,360) + Scancode 'C' pressed.
+            // Byte 0: action=0 | numEvents=2 (0x08), Byte 1: length=11 (2 + 7 + 2).
+            var fp: [UInt8] = [0x08, 11]
+            // Event 1: Mouse (code=1 -> 0x20), ptrFlags=PTRFLAGS_MOVE (0x0800), x=640, y=360.
+            &fp.append(element: 0x20)
+            rdpAppendU16LE(out: &fp, value: ptrFlagMove)
+            rdpAppendU16LE(out: &fp, value: 640)
+            rdpAppendU16LE(out: &fp, value: 360)
+            // Event 2: Scancode (code=0, flags=0 pressed -> 0x00), scancode=0x2E ('C').
+            &fp.append(element: 0x00)
+            &fp.append(element: 0x2E)
+            conn.writeAll(bytes: fp)?
+        }
+    }
+
+    failures = failures + check(name: "EGFX initialized with CapsConfirm", ok: egfxInited)
+    failures = failures + check(name: "Decoded all target RDPGFX AVC420 frames", ok: decodedFrames == targetFrames)
+
+    consume conn.close()
+    return .Ok(failures)
+}
+
+private func testFullTlsRdpServerLoopback(): Int {
+    var failures = 0
+    match listenRdpTcp(bindAddress: "127.0.0.1", port: 0) {
+        .Ok(listener) => {
+            let port = match listener.localPort() { .Ok(p) => p, .Err(_) => 0 }
+            let targetFrames = 12
+            let opts = RdpServerOptions(
+                bindAddress: "127.0.0.1",
+                port: port,
+                fps: 60,
+                bitrateBps: 8000000,
+                keyMapMode: .Productivity,
+                hideCursor: true,
+                useVirtualDisplay: false,
+                syntheticOnly: true,
+                certPath: "",
+                keyPath: "",
+                maxFrames: targetFrames,
+                singleConnection: true)
+
+            let serverHandle = spawn(function: runServerWorker, input: consume ServerWorkerInput(
+                listener: consume listener, options: opts))
+
+            let clientFailures = match driveMstscLoopbackClient(port: port, targetFrames: targetFrames) {
+                .Ok(f) => f,
+                .Err(_) => {
+                    print(value: "FAIL: RDP loopback client raised RdpTlsError")
+                    1
+                },
+            }
+            let stats = consume serverHandle.join()
+
+            print(value: "rdp_e2e_loopback: handshake=" + (if stats.handshakeOk { "ok" } else { "fail" }) +
+                " egfx=" + (if stats.egfxActive { "avc420" } else { "none" }) +
+                " sent=" + decimalString(value: stats.framesSent) +
+                " acked=" + decimalString(value: stats.framesAcked) +
+                " input=" + decimalString(value: stats.inputEventsHandled))
+
+            failures = failures + clientFailures
+            failures = failures + check(name: "server handshake succeeded", ok: stats.handshakeOk)
+            failures = failures + check(name: "server EGFX AVC420 active", ok: stats.egfxActive)
+            failures = failures + check(name: "server streamed & received ACKs for 12 H.264 frames",
+                ok: stats.framesSent >= targetFrames && stats.framesAcked >= targetFrames)
+            failures = failures + check(name: "server received Fast-Path mouse & keyboard input",
+                ok: stats.inputEventsHandled >= 2)
+        },
+        .Err(_) => {
+            failures = failures + check(name: "listen RDP loopback TCP", ok: false)
+        },
+    }
+    return failures
+}
+
+func main(args: [String]): Int {
+    var failures = 0
+    failures = failures + testScancodeAndWireUnits()
+    failures = failures + testFullTlsRdpServerLoopback()
+    if failures == 0 {
+        print(value: "remote_desktop.rdp.e2e tests passed")
+    }
+    return failures
+}

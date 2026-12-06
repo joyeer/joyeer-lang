@@ -1,0 +1,197 @@
+// [MS-RDPBCGR] TPKT (RFC 1006), X.224 (ISO 8073) Connection Request/Confirm,
+// and byte-order helpers for the Joyeer macOS RDP server.
+
+public let rdpProtocolRdp: UInt32 = 0
+public let rdpProtocolSsl: UInt32 = 1
+public let rdpProtocolHybrid: UInt32 = 2
+public let rdpProtocolHybridEx: UInt32 = 8
+
+public let rdpNegFlagExtendedClientData: UInt8 = 1
+public let rdpNegFlagDynvcGfx: UInt8 = 2
+
+public enum RdpProtocolError {
+    Truncated,
+    InvalidHeader,
+    UnsupportedPdu,
+    InvalidPayload,
+}
+
+extension RdpProtocolError: Equatable {}
+
+// Shared little-endian / big-endian binary helpers.
+
+public func rdpAppendU16BE(out: inout [UInt8], value: UInt16) {
+    &out.append(element: ((value >> 8) & 0xFF) &as UInt8)
+    &out.append(element: (value & 0xFF) &as UInt8)
+}
+
+public func rdpAppendU16LE(out: inout [UInt8], value: UInt16) {
+    &out.append(element: (value & 0xFF) &as UInt8)
+    &out.append(element: ((value >> 8) & 0xFF) &as UInt8)
+}
+
+public func rdpAppendU32LE(out: inout [UInt8], value: UInt32) {
+    &out.append(element: (value & 0xFF) &as UInt8)
+    &out.append(element: ((value >> 8) & 0xFF) &as UInt8)
+    &out.append(element: ((value >> 16) & 0xFF) &as UInt8)
+    &out.append(element: ((value >> 24) & 0xFF) &as UInt8)
+}
+
+public func rdpAppendI32LE(out: inout [UInt8], value: Int32) {
+    rdpAppendU32LE(out: &out, value: value &as UInt32)
+}
+
+public func rdpAppendBytes(out: inout [UInt8], bytes: [UInt8]) {
+    var i = 0
+    while i < bytes.count {
+        &out.append(element: bytes[i])
+        i = i + 1
+    }
+}
+
+public func rdpAppendZeros(out: inout [UInt8], count: Int) {
+    var i = 0
+    while i < count {
+        &out.append(element: 0)
+        i = i + 1
+    }
+}
+
+public func rdpReadU16BE(bytes: [UInt8], offset: Int): UInt16 {
+    let b0 = (bytes[offset] as UInt16) << 8
+    let b1 = bytes[offset + 1] as UInt16
+    return b0 | b1
+}
+
+public func rdpReadU16LE(bytes: [UInt8], offset: Int): UInt16 {
+    let b0 = bytes[offset] as UInt16
+    let b1 = (bytes[offset + 1] as UInt16) << 8
+    return b0 | b1
+}
+
+public func rdpReadU32LE(bytes: [UInt8], offset: Int): UInt32 {
+    let b0 = bytes[offset] as UInt32
+    let b1 = (bytes[offset + 1] as UInt32) << 8
+    let b2 = (bytes[offset + 2] as UInt32) << 16
+    let b3 = (bytes[offset + 3] as UInt32) << 24
+    return b0 | b1 | b2 | b3
+}
+
+public func rdpSliceBytes(bytes: [UInt8], start: Int, count: Int): [UInt8] {
+    var out: [UInt8] = []
+    var i = 0
+    while i < count && start + i < bytes.count {
+        &out.append(element: bytes[start + i])
+        i = i + 1
+    }
+    return out
+}
+
+// Wraps payload in a 4-byte TPKT header (version 3, reserved 0, big-endian total length).
+public func wrapTpkt(payload: [UInt8]): [UInt8] {
+    let total = 4 + payload.count
+    var out: [UInt8] = [0x03, 0x00]
+    rdpAppendU16BE(out: &out, value: total as UInt16)
+    rdpAppendBytes(out: &out, bytes: payload)
+    return out
+}
+
+// Wraps an MCS PDU in X.224 Data TPDU (02 F0 80) + TPKT.
+public func wrapX224Data(mcsPayload: [UInt8]): [UInt8] {
+    let total = 7 + mcsPayload.count
+    var out: [UInt8] = [0x03, 0x00]
+    rdpAppendU16BE(out: &out, value: total as UInt16)
+    &out.append(element: 0x02)
+    &out.append(element: 0xF0)
+    &out.append(element: 0x80)
+    rdpAppendBytes(out: &out, bytes: mcsPayload)
+    return out
+}
+
+public struct X224ConnectionRequest {
+    public let hasNegReq: Bool
+    public let requestedProtocols: UInt32
+    public let negFlags: UInt8
+}
+
+extension X224ConnectionRequest: Equatable {}
+
+public let rdpNegFailSslRequiredByServer: UInt32 = 1
+
+// Parses the TPKT payload of an X.224 Connection Request (TPDU code 0xE0),
+// skipping any Cookie/mstshash routing token and supporting trailing RDP_CORRELATION_INFO.
+public func parseX224ConnectionRequest(tpktPayload: [UInt8]): Result<X224ConnectionRequest, RdpProtocolError> {
+    if tpktPayload.count < 7 { return .Err(.Truncated) }
+    if tpktPayload[1] != 0xE0 { return .Err(.InvalidHeader) }
+
+    var off = 7
+    // Optional Cookie / routingToken ends with CR LF (0x0D 0x0A).
+    if off + 7 <= tpktPayload.count && tpktPayload[off] == 0x43 && tpktPayload[off + 1] == 0x6F {
+        var scan = off
+        while scan + 1 < tpktPayload.count {
+            if tpktPayload[scan] == 0x0D && tpktPayload[scan + 1] == 0x0A {
+                off = scan + 2
+                break
+            }
+            scan = scan + 1
+        }
+    }
+
+    if off + 8 <= tpktPayload.count &&
+        tpktPayload[off] == 0x01 && tpktPayload[off + 2] == 0x08 && tpktPayload[off + 3] == 0x00 {
+        let flags = tpktPayload[off + 1]
+        let protos = rdpReadU32LE(bytes: tpktPayload, offset: off + 4)
+        return .Ok(X224ConnectionRequest(hasNegReq: true, requestedProtocols: protos, negFlags: flags))
+    }
+    return .Ok(X224ConnectionRequest(hasNegReq: false, requestedProtocols: rdpProtocolRdp, negFlags: 0))
+}
+
+// Builds a TPKT + X.224 Connection Confirm (0xD0) with RDP_NEG_FAILURE (type 0x03).
+public func buildX224NegotiationFailure(failureCode: UInt32): [UInt8] {
+    var payload: [UInt8] = [14, 0xD0, 0x00, 0x00, 0x12, 0x34, 0x00]
+    &payload.append(element: 0x03) // TYPE_RDP_NEG_FAILURE
+    &payload.append(element: 0x00)
+    rdpAppendU16LE(out: &payload, value: 8)
+    rdpAppendU32LE(out: &payload, value: failureCode)
+    return wrapTpkt(payload: payload)
+}
+
+// Builds a TPKT + X.224 Connection Confirm (0xD0) with optional RDP_NEG_RSP.
+public func buildX224ConnectionConfirm(includeNegRsp: Bool, selectedProtocol: UInt32,
+    flags: UInt8 = 3): [UInt8] {
+    var payload: [UInt8] = []
+    if includeNegRsp {
+        // LI = 14 (6 fixed X.224 CC bytes after LI + 8-byte RDP_NEG_RSP)
+        &payload.append(element: 14)
+        &payload.append(element: 0xD0)
+        &payload.append(element: 0x00)
+        &payload.append(element: 0x00)
+        &payload.append(element: 0x12)
+        &payload.append(element: 0x34)
+        &payload.append(element: 0x00)
+        // RDP_NEG_RSP: type=0x02, flags, length=8, selectedProtocol
+        &payload.append(element: 0x02)
+        &payload.append(element: flags)
+        rdpAppendU16LE(out: &payload, value: 8)
+        rdpAppendU32LE(out: &payload, value: selectedProtocol)
+    } else {
+        &payload.append(element: 6)
+        &payload.append(element: 0xD0)
+        &payload.append(element: 0x00)
+        &payload.append(element: 0x00)
+        &payload.append(element: 0x12)
+        &payload.append(element: 0x34)
+        &payload.append(element: 0x00)
+    }
+    return wrapTpkt(payload: payload)
+}
+
+// Builds a client X.224 Connection Request (used by automated loopback tests).
+public func buildX224ConnectionRequest(requestedProtocols: UInt32): [UInt8] {
+    var payload: [UInt8] = [14, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x00]
+    &payload.append(element: 0x01)
+    &payload.append(element: 0x00)
+    rdpAppendU16LE(out: &payload, value: 8)
+    rdpAppendU32LE(out: &payload, value: requestedProtocols)
+    return wrapTpkt(payload: payload)
+}

@@ -1,0 +1,400 @@
+// Authorized C ABI wrapper for the macOS Host HAL (ScreenCaptureKit,
+// VideoToolbox low-latency H.264/HEVC, CGVirtualDisplay, CGEventPost,
+// NSCursor shape polling, NSPasteboard clipboard, and VideoToolbox decoder).
+
+import System
+import Foundation
+
+@c_extern(symbol: "joyeer_rd_host_create")
+private func nativeHostCreate(width: UInt32, height: UInt32, dpiScaleMilli: UInt32,
+    fps: UInt32, bitrateBps: UInt32, codec: UInt32, flags: UInt32): Int
+
+@c_extern(symbol: "joyeer_rd_host_destroy")
+private func nativeHostDestroy(handle: Int): Void
+
+@c_extern(symbol: "joyeer_rd_host_start_capture")
+private func nativeHostStartCapture(handle: Int): Int32
+
+@c_extern(symbol: "joyeer_rd_host_stop_capture")
+private func nativeHostStopCapture(handle: Int): Int32
+
+@c_extern(symbol: "joyeer_rd_host_encode_synthetic_frame")
+private func nativeHostEncodeSyntheticFrame(handle: Int, frameIndex: UInt32,
+    captureTsNs: UInt64, forceKeyframe: Bool): Int32
+
+@c_extern(symbol: "joyeer_rd_host_poll_encoded_frame", pointer: "outMeta", pointer: "outBytes")
+private func nativeHostPollEncodedFrame(handle: Int, timeoutMs: Int32,
+    outMeta: inout [UInt8], outBytes: inout [UInt8], outCap: Int32): Int32
+
+@c_extern(symbol: "joyeer_rd_host_request_idr")
+private func nativeHostRequestIdr(handle: Int): Int32
+
+@c_extern(symbol: "joyeer_rd_host_set_bitrate")
+private func nativeHostSetBitrate(handle: Int, bitrateBps: UInt32): Int32
+
+@c_extern(symbol: "joyeer_rd_host_reconfigure_display")
+private func nativeHostReconfigureDisplay(handle: Int, logicalWidth: UInt32,
+    logicalHeight: UInt32, dpiScaleMilli: UInt32): Int32
+
+@c_extern(symbol: "joyeer_rd_host_inject_mouse_move")
+private func nativeHostInjectMouseMove(handle: Int, x: Int32, y: Int32, relative: Bool): Int32
+
+@c_extern(symbol: "joyeer_rd_host_inject_mouse_move_scaled")
+private func nativeHostInjectMouseMoveScaled(handle: Int, x: Int32, y: Int32,
+    srcWidth: UInt32, srcHeight: UInt32): Int32
+
+@c_extern(symbol: "joyeer_rd_host_inject_mouse_button")
+private func nativeHostInjectMouseButton(handle: Int, button: UInt32, pressed: Bool): Int32
+
+@c_extern(symbol: "joyeer_rd_host_inject_mouse_wheel")
+private func nativeHostInjectMouseWheel(handle: Int, deltaX: Int32, deltaY: Int32): Int32
+
+@c_extern(symbol: "joyeer_rd_host_inject_key_event")
+private func nativeHostInjectKeyEvent(handle: Int, macKeycode: UInt32,
+    modifiers: UInt32, pressed: Bool): Int32
+
+@c_extern(symbol: "joyeer_rd_host_inject_unicode_char")
+private func nativeHostInjectUnicodeChar(handle: Int, utf16Unit: UInt16, pressed: Bool): Int32
+
+@c_extern(symbol: "joyeer_rd_host_poll_cursor_shape", pointer: "outHeader", pointer: "outRgba")
+private func nativeHostPollCursorShape(handle: Int, lastSeed: UInt32,
+    outHeader: inout [UInt8], outRgba: inout [UInt8], outRgbaCap: Int32): Int32
+
+@c_extern(symbol: "joyeer_rd_host_poll_clipboard_utf8", pointer: "outChangeCount", pointer: "outUtf8")
+private func nativeHostPollClipboardUtf8(handle: Int, lastChangeCount: Int,
+    outChangeCount: inout [UInt8], outUtf8: inout [UInt8], outCap: Int32): Int32
+
+@c_extern(symbol: "joyeer_rd_host_set_clipboard_utf8")
+private func nativeHostSetClipboardUtf8(handle: Int, utf8: [UInt8]): Int32
+
+@c_extern(symbol: "joyeer_rd_decoder_create")
+private func nativeDecoderCreate(codec: UInt32): Int
+
+@c_extern(symbol: "joyeer_rd_decoder_destroy")
+private func nativeDecoderDestroy(handle: Int): Void
+
+@c_extern(symbol: "joyeer_rd_decoder_decode_annexb", pointer: "outInfo")
+private func nativeDecoderDecodeAnnexb(handle: Int, annexb: [UInt8], outInfo: inout [UInt8]): Int32
+
+public let hostCodecH264: UInt32 = 1
+public let hostCodecHevc: UInt32 = 2
+
+public let hostFlagHideCursor: UInt32 = 1
+public let hostFlagUseVirtualDisplay: UInt32 = 2
+public let hostFlagSyntheticOnly: UInt32 = 4
+
+public enum HostHalError {
+    InvalidArgument,
+    InvalidHandle,
+    PlatformFailure,
+    Unsupported,
+    BufferTooSmall,
+    PermissionDenied,
+    Unknown(Int32),
+}
+
+extension HostHalError: Equatable {}
+
+private func mapHostError(code: Int32): HostHalError {
+    if code == -1 { return .InvalidArgument }
+    if code == -2 { return .InvalidHandle }
+    if code == -3 { return .PlatformFailure }
+    if code == -4 { return .Unsupported }
+    if code == -5 { return .BufferTooSmall }
+    if code == -6 { return .PermissionDenied }
+    return .Unknown(code)
+}
+
+private func makeZeroBuffer(count: Int): [UInt8] {
+    var out: [UInt8] = []
+    var i = 0
+    while i < count {
+        &out.append(element: 0)
+        i = i + 1
+    }
+    return out
+}
+
+private func readU16LE(buf: [UInt8], offset: Int): UInt16 {
+    let b0 = buf[offset] as UInt16
+    let b1 = (buf[offset + 1] as UInt16) << 8
+    return b0 | b1
+}
+
+private func readU32LE(buf: [UInt8], offset: Int): UInt32 {
+    let b0 = buf[offset] as UInt32
+    let b1 = (buf[offset + 1] as UInt32) << 8
+    let b2 = (buf[offset + 2] as UInt32) << 16
+    let b3 = (buf[offset + 3] as UInt32) << 24
+    return b0 | b1 | b2 | b3
+}
+
+private func readU64LE(buf: [UInt8], offset: Int): UInt64 {
+    let low = readU32LE(buf: buf, offset: offset) as UInt64
+    let high = (readU32LE(buf: buf, offset: offset + 4) as UInt64) << 32
+    return low | high
+}
+
+private func copyPrefix(buf: [UInt8], count: Int): [UInt8] {
+    var out: [UInt8] = []
+    var i = 0
+    while i < count {
+        &out.append(element: buf[i])
+        i = i + 1
+    }
+    return out
+}
+
+public struct HostEncodedFrame {
+    public let width: UInt32
+    public let height: UInt32
+    public let keyframe: Bool
+    public let codec: UInt32
+    public let captureTimestampNs: UInt64
+    public let bytes: [UInt8]
+}
+
+public struct HostCursorSnapshot {
+    public let seed: UInt32
+    public let width: UInt16
+    public let height: UInt16
+    public let hotspotX: UInt16
+    public let hotspotY: UInt16
+    public let visible: Bool
+    public let rgba: [UInt8]
+}
+
+public struct HostClipboardPoll {
+    public let changeCount: Int
+    public let changed: Bool
+    public let text: String
+}
+
+// Copyable generational handle safe to share across spawn tasks while the
+// owning MacHostSession controls deterministic teardown.
+public struct MacHostControlHandle {
+    let handle: Int
+
+    public borrowing func requestIdr(): Result<Void, HostHalError> {
+        let rc = nativeHostRequestIdr(handle: self.handle)
+        if rc != 0 { return .Err(mapHostError(code: rc)) }
+        return .Ok(())
+    }
+
+    public borrowing func setBitrate(bitrateBps: UInt32): Result<Void, HostHalError> {
+        let rc = nativeHostSetBitrate(handle: self.handle, bitrateBps: bitrateBps)
+        if rc != 0 { return .Err(mapHostError(code: rc)) }
+        return .Ok(())
+    }
+
+    public borrowing func reconfigureDisplay(logicalWidth: UInt32, logicalHeight: UInt32,
+        dpiScaleMilli: UInt32): Result<Void, HostHalError> {
+        let rc = nativeHostReconfigureDisplay(handle: self.handle,
+            logicalWidth: logicalWidth, logicalHeight: logicalHeight,
+            dpiScaleMilli: dpiScaleMilli)
+        if rc != 0 { return .Err(mapHostError(code: rc)) }
+        return .Ok(())
+    }
+
+    public borrowing func encodeSyntheticFrame(frameIndex: UInt32, captureTsNs: UInt64,
+        forceKeyframe: Bool): Result<Void, HostHalError> {
+        let rc = nativeHostEncodeSyntheticFrame(handle: self.handle,
+            frameIndex: frameIndex, captureTsNs: captureTsNs, forceKeyframe: forceKeyframe)
+        if rc != 0 { return .Err(mapHostError(code: rc)) }
+        return .Ok(())
+    }
+
+    public borrowing func pollEncodedFrame(timeoutMillis: Int32,
+        maxFrameBytes: Int = 524288): Result<Optional<HostEncodedFrame>, HostHalError> {
+        var meta = makeZeroBuffer(count: 24)
+        var bytes = makeZeroBuffer(count: maxFrameBytes)
+        let rc = nativeHostPollEncodedFrame(handle: self.handle, timeoutMs: timeoutMillis,
+            outMeta: &meta, outBytes: &bytes, outCap: maxFrameBytes as Int32)
+        if rc == 0 { return .Ok(.None) }
+        if rc < 0 { return .Err(mapHostError(code: rc)) }
+        let width = readU32LE(buf: meta, offset: 0)
+        let height = readU32LE(buf: meta, offset: 4)
+        let flags = readU32LE(buf: meta, offset: 8)
+        let codec = readU32LE(buf: meta, offset: 12)
+        let ts = readU64LE(buf: meta, offset: 16)
+        return .Ok(.Some(HostEncodedFrame(
+            width: width,
+            height: height,
+            keyframe: (flags & 1) != 0,
+            codec: codec,
+            captureTimestampNs: ts,
+            bytes: copyPrefix(buf: bytes, count: rc as Int))))
+    }
+
+    public borrowing func injectMouseMove(x: Int32, y: Int32, relative: Bool): Result<Void, HostHalError> {
+        let rc = nativeHostInjectMouseMove(handle: self.handle, x: x, y: y, relative: relative)
+        if rc != 0 { return .Err(mapHostError(code: rc)) }
+        return .Ok(())
+    }
+
+    public borrowing func injectMouseMoveScaled(x: Int32, y: Int32, srcWidth: UInt32,
+        srcHeight: UInt32): Result<Void, HostHalError> {
+        let rc = nativeHostInjectMouseMoveScaled(handle: self.handle, x: x, y: y,
+            srcWidth: srcWidth, srcHeight: srcHeight)
+        if rc != 0 { return .Err(mapHostError(code: rc)) }
+        return .Ok(())
+    }
+
+    public borrowing func injectMouseButton(button: UInt8, pressed: Bool): Result<Void, HostHalError> {
+        let rc = nativeHostInjectMouseButton(handle: self.handle, button: button as UInt32, pressed: pressed)
+        if rc != 0 { return .Err(mapHostError(code: rc)) }
+        return .Ok(())
+    }
+
+    public borrowing func injectMouseWheel(deltaX: Int32, deltaY: Int32): Result<Void, HostHalError> {
+        let rc = nativeHostInjectMouseWheel(handle: self.handle, deltaX: deltaX, deltaY: deltaY)
+        if rc != 0 { return .Err(mapHostError(code: rc)) }
+        return .Ok(())
+    }
+
+    public borrowing func injectKeyEvent(macKeycode: UInt16, modifiers: UInt32,
+        pressed: Bool): Result<Void, HostHalError> {
+        let rc = nativeHostInjectKeyEvent(handle: self.handle,
+            macKeycode: macKeycode as UInt32, modifiers: modifiers, pressed: pressed)
+        if rc != 0 { return .Err(mapHostError(code: rc)) }
+        return .Ok(())
+    }
+
+    public borrowing func injectUnicodeChar(utf16Unit: UInt16, pressed: Bool): Result<Void, HostHalError> {
+        let rc = nativeHostInjectUnicodeChar(handle: self.handle, utf16Unit: utf16Unit, pressed: pressed)
+        if rc != 0 { return .Err(mapHostError(code: rc)) }
+        return .Ok(())
+    }
+
+    public borrowing func pollCursorShape(lastSeed: UInt32): Result<Optional<HostCursorSnapshot>, HostHalError> {
+        var header = makeZeroBuffer(count: 16)
+        var rgba = makeZeroBuffer(count: 64 * 64 * 4)
+        let rc = nativeHostPollCursorShape(handle: self.handle, lastSeed: lastSeed,
+            outHeader: &header, outRgba: &rgba, outRgbaCap: (64 * 64 * 4) as Int32)
+        if rc == 0 { return .Ok(.None) }
+        if rc < 0 { return .Err(mapHostError(code: rc)) }
+        let seed = readU32LE(buf: header, offset: 0)
+        let w = readU16LE(buf: header, offset: 4)
+        let h = readU16LE(buf: header, offset: 6)
+        let hx = readU16LE(buf: header, offset: 8)
+        let hy = readU16LE(buf: header, offset: 10)
+        let flags = readU32LE(buf: header, offset: 12)
+        return .Ok(.Some(HostCursorSnapshot(
+            seed: seed,
+            width: w,
+            height: h,
+            hotspotX: hx,
+            hotspotY: hy,
+            visible: (flags & 1) != 0,
+            rgba: copyPrefix(buf: rgba, count: rc as Int))))
+    }
+
+    public borrowing func pollClipboardUtf8(lastChangeCount: Int,
+        maxBytes: Int = 32768): Result<HostClipboardPoll, HostHalError> {
+        var countBuf = makeZeroBuffer(count: 8)
+        var textBuf = makeZeroBuffer(count: maxBytes)
+        let rc = nativeHostPollClipboardUtf8(handle: self.handle, lastChangeCount: lastChangeCount,
+            outChangeCount: &countBuf, outUtf8: &textBuf, outCap: maxBytes as Int32)
+        let newCount = readU64LE(buf: countBuf, offset: 0) &as Int
+        if rc == -100 {
+            return .Ok(HostClipboardPoll(changeCount: newCount, changed: false, text: ""))
+        }
+        if rc < 0 { return .Err(mapHostError(code: rc)) }
+        let slice = copyPrefix(buf: textBuf, count: rc as Int)
+        let text = byteString(bytes: slice)
+        return .Ok(HostClipboardPoll(changeCount: newCount, changed: true, text: text))
+    }
+
+    public borrowing func setClipboardUtf8(text: String): Result<Void, HostHalError> {
+        let bytes = text.utf8()
+        let rc = nativeHostSetClipboardUtf8(handle: self.handle, utf8: bytes)
+        if rc != 0 { return .Err(mapHostError(code: rc)) }
+        return .Ok(())
+    }
+}
+
+// Noncopyable owner of a macOS capture + VideoToolbox session.
+public struct MacHostSession {
+    private var handle: Int
+
+    deinit() {
+        if self.handle > 0 {
+            nativeHostDestroy(handle: self.handle)
+            &self.handle = 0
+        }
+    }
+
+    public borrowing func controlHandle(): MacHostControlHandle {
+        return MacHostControlHandle(handle: self.handle)
+    }
+
+    public borrowing func startCapture(): Result<Void, HostHalError> {
+        let rc = nativeHostStartCapture(handle: self.handle)
+        if rc != 0 { return .Err(mapHostError(code: rc)) }
+        return .Ok(())
+    }
+
+    public borrowing func stopCapture(): Result<Void, HostHalError> {
+        let rc = nativeHostStopCapture(handle: self.handle)
+        if rc != 0 { return .Err(mapHostError(code: rc)) }
+        return .Ok(())
+    }
+
+    public consuming func close() {
+        if self.handle > 0 {
+            nativeHostDestroy(handle: self.handle)
+            &self.handle = 0
+        }
+    }
+}
+
+public func createMacHostSession(width: UInt32, height: UInt32,
+    dpiScaleMilli: UInt32 = 1000, fps: UInt32 = 60, bitrateBps: UInt32 = 12000000,
+    codec: UInt32 = hostCodecH264, flags: UInt32 = 0): Result<MacHostSession, HostHalError> {
+    let h = nativeHostCreate(width: width, height: height, dpiScaleMilli: dpiScaleMilli,
+        fps: fps, bitrateBps: bitrateBps, codec: codec, flags: flags)
+    if h <= 0 {
+        return .Err(mapHostError(code: h as Int32))
+    }
+    return .Ok(MacHostSession(handle: h))
+}
+
+public struct DecodedFrameInfo {
+    public let width: UInt32
+    public let height: UInt32
+    public let centerLumaAvg: UInt32
+    public let checksum: UInt32
+}
+
+extension DecodedFrameInfo: Equatable {}
+
+// Noncopyable owner of a macOS hardware VideoToolbox Annex-B decoder.
+public struct MacVideoDecoder {
+    private var handle: Int
+
+    deinit() {
+        if self.handle > 0 {
+            nativeDecoderDestroy(handle: self.handle)
+            &self.handle = 0
+        }
+    }
+
+    public borrowing func decodeAnnexB(bytes: [UInt8]): Result<DecodedFrameInfo, HostHalError> {
+        var info = makeZeroBuffer(count: 16)
+        let rc = nativeDecoderDecodeAnnexb(handle: self.handle, annexb: bytes, outInfo: &info)
+        if rc != 0 { return .Err(mapHostError(code: rc)) }
+        return .Ok(DecodedFrameInfo(
+            width: readU32LE(buf: info, offset: 0),
+            height: readU32LE(buf: info, offset: 4),
+            centerLumaAvg: readU32LE(buf: info, offset: 8),
+            checksum: readU32LE(buf: info, offset: 12)))
+    }
+}
+
+public func createMacVideoDecoder(codec: UInt32 = hostCodecH264): Result<MacVideoDecoder, HostHalError> {
+    let h = nativeDecoderCreate(codec: codec)
+    if h <= 0 {
+        return .Err(mapHostError(code: h as Int32))
+    }
+    return .Ok(MacVideoDecoder(handle: h))
+}

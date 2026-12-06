@@ -120,33 +120,56 @@ macOS Host                                          Windows Client
 
 ## Current state
 
-- **Implemented and verified on Windows x64:**
+- **Implemented and verified on Windows x64 and macOS ARM64:**
   - Provisional IPv4 UDP in `System`
     (`UdpSocket`, `UdpDatagram`, `udpBind`, `udpLocalPort`, `udpSendTo`,
     `udpReceiveFrom`, `udpPoll`, `udpSetReceiveBufferSize`,
     `udpSetSendBufferSize`, `udpClose`, and `NetworkError.MessageTooLong`),
     documented in [§18.10](../../specs/18-host.md#1810-udp-networking) and
-    [decision 0050](../decisions/0050-udp-networking.md). Native Windows x64
-    Debug/Release tests pass (`SystemTests`, `E2EUdpO0`, `E2EUdpO2`,
-    `RuntimeSystemProgramHasNoCRuntime_udp`), and frontend compilation checks
-    pass for Windows, Linux, and macOS targets.
-  - Pure-Joyeer transport library `remote_desktop.transport` under
-    `example/remote-desktop/` (`JRDP` v1 binary codec, 1,200-byte MTU video
-    fragmentation and out-of-order reassembly with `REQUEST_IDR` and keyframe
-    gating, reliable ordered control channel with 32-bit SACK and automatic
-    multi-chunk framing, session handshake/heartbeat/RTT tracker, and
-    `UdpEndpoint`), verified by `remote_desktop.transport.tests` in Debug and
-    Release.
+    [decision 0050](../decisions/0050-udp-networking.md). Native Debug/Release
+    tests pass on Windows x64 and macOS ARM64 (`SystemTests`, `E2EUdpO0`,
+    `E2EUdpO2`, `ModuleServiceTest.TheSystemLibraryChecksForEveryTargetPlatform`).
+  - Pure-Joyeer transport & ergonomics library `remote_desktop.transport` under
+    `example/remote-desktop/protocol/` (`JRDP` v1 binary codec including
+    `VideoNack`, 1,200-byte MTU video fragmentation/reassembly, 1-RTT NACK
+    retransmit cache, `REQUEST_IDR` and keyframe gating, RTT/jitter/loss AIMD
+    bitrate controller, reliable ordered SACK control channel, configurable
+    Windows-to-macOS VK/modifier key mapping, echo-suppressed bidirectional
+    clipboard sync, even-dimension display resize debouncer, session/RTT
+    tracker, and `UdpEndpoint`), verified by `remote_desktop.transport.tests`
+    in Debug and Release.
+  - **macOS Host HAL + Host executable (`example/remote-desktop/host/`):**
+    thin Objective-C HAL (`rd_host_native.h`, `rd_host_macos.m`,
+    `rd_decoder_macos.m`) compiled with `-fmodules -fno-objc-arc` covering
+    `ScreenCaptureKit` zero-copy capture, `VideoToolbox` low-latency H.264 and
+    HEVC Annex-B encoding with forced IDR and live bitrate control, runtime
+    `CGVirtualDisplay` HiDPI reconfiguration, `CGEventPost` input injection,
+    `NSCursor` shape polling, and `NSPasteboard` UTF-8 clipboard sync, paired
+    with noncopyable `deinit` Joyeer wrappers (`remote_desktop.host.hal`) and
+    the `spawn` + bounded `channel` host binary (`remote-desktop-host`).
+    Verified end-to-end on macOS ARM64 (`remote_desktop.macos.e2e` Debug and
+    Release: real Apple Silicon hardware H.264 & HEVC encode/decode, dynamic
+    1280×720→1600×900 resize, 1-RTT NACK recovery, hardware IDR recovery, and
+    reliable control channel over real loopback UDP).
+  - **Windows Client HAL + Client executable (`example/remote-desktop/client/`):**
+    thin C++20 Win32/D3D11/Media Foundation HAL (`rd_client_native.h`,
+    `rd_client_win32.cpp`) implementing Win32 + Raw Input capture, Per-Monitor
+    v2 DPI resize events, D3D11VA/Media Foundation zero-copy decode to DXGI
+    swap chain, `CreateIconIndirect` native hardware cursor rendering, and
+    Win32 UTF-8 clipboard sync, paired with noncopyable `deinit` Joyeer
+    wrappers (`remote_desktop.client.hal`) and the deadlock-free `spawn` +
+    bounded `channel` client binary (`remote-desktop-client`). The Joyeer
+    client modules pass full compiler frontend/IR lowering and LLVM IR
+    emission; native Windows C++ compilation and two-machine live Windows↔macOS
+    LAN/Tailscale testing remain pending on a Windows host.
   - Synthetic 60 fps UDP loopback benchmark
     (`benchmark/workloads/udp_remote_desktop.joyeer`), sustaining 1,221–1,273
     Mbps (~7.5 µs/packet, 0.4 ms per 62.5 KiB frame) on Windows x64 `-O2` with
-    zero packet loss — confirming per-datagram allocation overhead is not a
-    bottleneck at 10–30 Mbps.
-- **Already available in Joyeer:** `spawn`, `JoinHandle<R>`, bounded `channel`,
-  `System.monotonicNanoseconds()`, noncopyable `deinit` types, `@platform`
-  selection, and the `lib/UI/PlatformHAL/` C ABI pattern.
-- **Missing:** native Linux and macOS UDP execution validation, and the
-  macOS/Windows media, display, and input HAL shims (Phases 2–4).
+    zero packet loss.
+- **Missing:** native Linux UDP execution validation, native Windows C++ HAL
+  build + live two-machine Windows-to-macOS LAN/Tailscale streaming acceptance,
+  and remaining Phase 4 items (4:4:4 mode, Opus audio, optional X25519 +
+  ChaCha20-Poly1305 encryption).
 
 ## Todo
 
@@ -165,7 +188,9 @@ macOS Host                                          Windows Client
       recorded).
 - [ ] Run native loopback UDP tests (`SystemTests`, `E2EUdpO0`, `E2EUdpO2`) on
       macOS ARM64 and Linux (x86-64 or AArch64) and record results in
-      [decision 0050](../decisions/0050-udp-networking.md).
+      [decision 0050](../decisions/0050-udp-networking.md). *(macOS ARM64
+      Debug & Release verified 2026-12-06 and recorded in decision 0050; Linux
+      pending.)*
 - [x] Profile per-datagram allocation overhead at 60 fps / 30 Mbps; if receive
       allocations become a bottleneck, design and add a reusable-buffer receive
       API (e.g., `udpReceiveInto`) via a decision record and spec update.
@@ -205,33 +230,63 @@ macOS Host                                          Windows Client
 
 ### Phase 2: Minimal native HAL shims & end-to-end 60 fps MVP
 
-- [ ] Define the macOS Host media/input C ABI contract and implement the thin
-      ObjC++ HAL (`ScreenCaptureKit` capture -> `VideoToolbox` low-latency
+- [x] Define the macOS Host media/input C ABI contract and implement the thin
+      ObjC HAL (`ScreenCaptureKit` capture -> `VideoToolbox` low-latency
       H.264/HEVC encoder with on-demand IDR and dynamic bitrate + `CGEventPost`
-      input injection).
+      input injection). Evidence: `example/remote-desktop/host/hal/native/rd_host_native.h`,
+      `rd_host_macos.m`, `rd_decoder_macos.m`, `host/hal/host_hal.joyeer`, and
+      `example/remote-desktop/CMakeLists.txt`; compiled warning-free (`-Wall -Wextra`)
+      and verified end-to-end on macOS ARM64 Debug and Release via
+      `remote_desktop.macos.e2e` (real VideoToolbox H.264 & HEVC encode/decode,
+      forced hardware IDR, dynamic bitrate, and loopback UDP streaming).
 - [ ] Define the Windows Client decode/display/input C ABI contract and implement
       the thin C++ HAL (`Media Foundation` / `D3D11VA` hardware decode directly
       to `IDXGISwapChain` + Win32 window and Raw Input mouse/keyboard capture).
+      *(Contract `rd_client_native.h`, C++20 HAL `rd_client_win32.cpp`, and
+      Joyeer wrapper `client/hal/client_hal.joyeer` implemented and Joyeer IR
+      emission verified 2026-12-06; native Windows MSVC build and runtime test
+      pending on Windows.)*
 - [ ] Wire host and client `spawn` + `channel` pipelines in Joyeer and verify
       live 60 fps Windows-to-macOS desktop streaming with mouse and keyboard
-      control over LAN/Tailscale.
+      control over LAN/Tailscale. *(Both `host/main.joyeer` and
+      `client/main.joyeer` pipelines implemented; `remote-desktop-host` builds
+      and `remote_desktop.macos.e2e` passes macOS loopback streaming; live
+      two-machine Windows-to-macOS LAN/Tailscale run pending.)*
 
 ### Phase 3: Windows-RDP-grade desktop ergonomics
 
 - [ ] Implement local hardware cursor separation (hide cursor in
       `ScreenCaptureKit`, poll `NSCursor` bitmap/hotspot changes, transmit via
-      reliable control channel, render native Win32 hardware cursor).
+      reliable control channel, render native Win32 hardware cursor). *(macOS
+      `showsCursor = NO` + `NSCursor` polling, Windows `CreateIconIndirect` /
+      `WM_SETCURSOR` HAL, and control-channel wiring implemented; live
+      two-machine verification pending.)*
 - [ ] Implement dynamic resolution and HiDPI synchronization using macOS
       `CGVirtualDisplay` driven by Windows client window resize and DPI events.
+      *(`ResizeController`, runtime `CGVirtualDisplay` + `SCStreamConfiguration`
+      + `VideoToolbox` reconfigure, and Win32 `WM_SIZE`/`WM_DPICHANGED` hooks
+      implemented; 1280×720→1600×900 live encoder/decoder resize verified in
+      `remote_desktop.macos.e2e`; live Windows HiDPI end-to-end verification
+      pending.)*
 - [ ] Implement configurable Windows-to-macOS modifier key mapping
       (`Ctrl`/`Win`/`Alt` <-> `Cmd`/`Ctrl`/`Opt`) and bidirectional UTF-8
-      clipboard synchronization.
+      clipboard synchronization. *(`KeyMapMode` / `mapWindowsKeyToMac`,
+      `ClipboardSyncState`, `NSPasteboard` host HAL, and Win32 `CF_UNICODETEXT`
+      client HAL implemented and unit-tested in `remote_desktop.transport.tests`
+      and `remote_desktop.macos.e2e`; live two-machine verification pending.)*
 
 ### Phase 4: Weak-network resilience, 4:4:4 text quality, audio & security
 
-- [ ] Add 1-RTT NACK retransmission (and optional lightweight XOR FEC) plus
+- [x] Add 1-RTT NACK retransmission (and optional lightweight XOR FEC) plus
       RTT/jitter/loss-driven adaptive bitrate control using
-      `System.monotonicNanoseconds()`.
+      `System.monotonicNanoseconds()`. Evidence: `VideoNack` wire codec
+      (`protocol/wire.joyeer`), `VideoReassembler.pollNacks`
+      (`protocol/reassembler.joyeer`), `SliceRetransmitCache`
+      (`protocol/nack.joyeer`), and `BitrateController` (`protocol/bitrate.joyeer`)
+      wired into `host/main.joyeer` and `client/main.joyeer`; verified by
+      `remote_desktop.transport.tests` and `remote_desktop.macos.e2e` (real
+      loopback 1-RTT NACK recovery with 0 IDRs triggered). *(Optional XOR FEC
+      deferred unless WAN loss profiling requires it.)*
 - [ ] Add crisp-text 4:4:4 encoding/decoding mode (Apple Silicon HEVC 4:4:4 or
       dual-stream AVC444) and verify IDE/text readability at 100% and HiDPI
       scales.
@@ -253,14 +308,36 @@ macOS Host                                          Windows Client
 
 ## Out of scope
 
-- Replacing macOS's built-in VNC server or implementing a full Microsoft RDP
-  server (`[MS-RDPBCGR]` / `mstsc` compatibility).
+- Replacing macOS's built-in VNC server or full enterprise RDP features
+  (Active Directory CredSSP/Kerberos NLA, smart-card/printer/drive redirection,
+  RD Gateway). *(Note: v1 adds a macOS `[MS-RDPBCGR]` + TLS + `[MS-RDPEGFX]`
+  AVC420 RDP server `remote-desktop-rdp-server` so Windows `mstsc.exe` can
+  connect directly to macOS without installing a custom Windows client first.)*
 - Browser/WebRTC clients, TURN/STUN public relay infrastructure, or multi-user
   remote session management.
 - Linux host capture or mobile clients in the initial milestone.
 
 ## Progress log
 
+- 2026-12-06: Added v1 macOS RDP Server (`example/remote-desktop/rdp/`:
+  OpenSSL 3 STARTTLS transport `remote_desktop.rdp.tls`, pure-Joyeer
+  `[MS-RDPBCGR]` + `[MS-RDPEDYC]` + `[MS-RDPEGFX]` AVC420 wire stack
+  `remote_desktop.rdp.wire`, session runner `remote_desktop.rdp.session`, and
+  CLI binary `remote-desktop-rdp-server`) so Windows built-in Remote Desktop
+  Connection (`mstsc.exe`) can connect directly to macOS over TCP 3389 with
+  hardware VideoToolbox H.264 streaming, native Fast-Path cursor updates, and
+  XT scancode / scaled mouse `CGEventPost` input. Verified end-to-end on macOS
+  ARM64 Debug & Release via `remote_desktop.rdp.e2e`.
+- 2026-12-06: Verified macOS ARM64 native UDP (`E2EUdpO0`, `E2EUdpO2`,
+  `SystemTests`, `remote_desktop.transport.tests`) in Debug & Release and
+  recorded evidence in decision 0050. Implemented Phase 2–3 macOS Host HAL
+  (`ScreenCaptureKit`, `VideoToolbox` H.264/HEVC, `CGVirtualDisplay`,
+  `CGEventPost`, `NSCursor`, `NSPasteboard`) + `remote-desktop-host` binary,
+  Windows Client C++20 HAL (Win32/Raw Input/D3D11/Media Foundation/HW cursor/
+  clipboard) + `remote-desktop-client` Joyeer pipeline, Phase 3 pure-Joyeer
+  ergonomics (key mapping, echo-suppressed clipboard, resize debouncer), and
+  Phase 4.1 1-RTT NACK + AIMD adaptive bitrate control. Verified end-to-end on
+  macOS ARM64 with `remote_desktop.macos.e2e` (Debug & Release).
 - 2026-12-06: Moved the remote desktop workspace from `tools/remote-desktop/`
   to `example/remote-desktop/` and indexed it in `example/README.md`.
 - 2026-12-06: Completed Phase 1 (`example/remote-desktop/` workspace, pure-Joyeer

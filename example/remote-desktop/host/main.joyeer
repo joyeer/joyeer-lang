@@ -1,0 +1,547 @@
+// Joyeer macOS Remote Desktop Host (Plan 0019 Phases 2–4).
+// Architecture:
+//   - Capture/Encode `spawn` task: polls Annex-B frames from VideoToolbox/ScreenCaptureKit
+//     and pushes them into a bounded ChannelSender<HostEncodedFrame> (capacity 2).
+//   - Network/Control main loop: serves JRDP v1 over System.UdpSocket with
+//     1,200B MTU fragmentation, 1-RTT NACK slice retransmit cache, RTT/loss
+//     adaptive bitrate control, reliable SACK control channel (CGEventPost
+//     input with Windows-to-macOS key mapping, CGVirtualDisplay resize/HiDPI,
+//     NSCursor bitmap polling, and bidirectional NSPasteboard UTF-8 clipboard).
+
+import System
+import Foundation
+import remote_desktop.transport
+import remote_desktop.host.hal
+
+private struct HostConfig {
+    let bindAddress: String
+    let port: Int
+    let width: UInt32
+    let height: UInt32
+    let dpiScaleMilli: UInt32
+    let fps: UInt32
+    let bitrateBps: UInt32
+    let codec: UInt32
+    let keyMapMode: KeyMapMode
+    let hideCursor: Bool
+    let useVirtualDisplay: Bool
+    let syntheticOnly: Bool
+    let maxFrames: Int
+}
+
+private enum CaptureMessage {
+    Frame(HostEncodedFrame),
+    IdleTick,
+}
+
+private struct CaptureWorkerInput {
+    var control: MacHostControlHandle
+    var output: ChannelSender<CaptureMessage>
+    var syntheticOnly: Bool
+    var fps: UInt32
+    var maxFrames: Int
+}
+
+private func nowNs(): Int {
+    return match monotonicNanoseconds() {
+        .Ok(ns) => ns,
+        .Err(_) => 0,
+    }
+}
+
+private func parseDecimalPositive(text: String): Optional<Int> {
+    if text.count == 0 { return .None }
+    var value = 0
+    var i = 0
+    while i < text.count {
+        let ch = text[i]
+        if ch < 48 || ch > 57 { return .None }
+        value = value * 10 + ((ch - 48) as Int)
+        i = i + 1
+    }
+    return .Some(value)
+}
+
+private func parseHostConfig(args: [String]): HostConfig {
+    var bindAddress = "0.0.0.0"
+    var port = 47990
+    var width: UInt32 = 1920
+    var height: UInt32 = 1080
+    var dpiScaleMilli: UInt32 = 1000
+    var fps: UInt32 = 60
+    var bitrateBps: UInt32 = 16000000
+    var codec: UInt32 = hostCodecH264
+    var keyMapMode: KeyMapMode = .Productivity
+    var hideCursor = true
+    var useVirtualDisplay = false
+    var syntheticOnly = false
+    var maxFrames = 0
+
+    var i = 1
+    while i < args.count {
+        let arg = args[i]
+        if arg == "--bind" && i + 1 < args.count {
+            bindAddress = args[i + 1]
+            i = i + 2
+        } else if arg == "--port" && i + 1 < args.count {
+            match parseDecimalPositive(text: args[i + 1]) {
+                .Some(v) => { port = v },
+                .None => { },
+            }
+            i = i + 2
+        } else if arg == "--width" && i + 1 < args.count {
+            match parseDecimalPositive(text: args[i + 1]) {
+                .Some(v) => { width = v as UInt32 },
+                .None => { },
+            }
+            i = i + 2
+        } else if arg == "--height" && i + 1 < args.count {
+            match parseDecimalPositive(text: args[i + 1]) {
+                .Some(v) => { height = v as UInt32 },
+                .None => { },
+            }
+            i = i + 2
+        } else if arg == "--dpi" && i + 1 < args.count {
+            match parseDecimalPositive(text: args[i + 1]) {
+                .Some(v) => { dpiScaleMilli = v as UInt32 },
+                .None => { },
+            }
+            i = i + 2
+        } else if arg == "--fps" && i + 1 < args.count {
+            match parseDecimalPositive(text: args[i + 1]) {
+                .Some(v) => { fps = v as UInt32 },
+                .None => { },
+            }
+            i = i + 2
+        } else if arg == "--bitrate" && i + 1 < args.count {
+            match parseDecimalPositive(text: args[i + 1]) {
+                .Some(v) => { bitrateBps = v as UInt32 },
+                .None => { },
+            }
+            i = i + 2
+        } else if arg == "--codec" && i + 1 < args.count {
+            if args[i + 1] == "hevc" { codec = hostCodecHevc } else { codec = hostCodecH264 }
+            i = i + 2
+        } else if arg == "--keymap" && i + 1 < args.count {
+            if args[i + 1] == "direct" { keyMapMode = .Direct } else { keyMapMode = .Productivity }
+            i = i + 2
+        } else if arg == "--show-cursor" {
+            hideCursor = false
+            i = i + 1
+        } else if arg == "--virtual-display" {
+            useVirtualDisplay = true
+            i = i + 1
+        } else if arg == "--synthetic" {
+            syntheticOnly = true
+            i = i + 1
+        } else if arg == "--max-frames" && i + 1 < args.count {
+            match parseDecimalPositive(text: args[i + 1]) {
+                .Some(v) => { maxFrames = v },
+                .None => { },
+            }
+            i = i + 2
+        } else {
+            i = i + 1
+        }
+    }
+
+    return HostConfig(
+        bindAddress: bindAddress,
+        port: port,
+        width: width,
+        height: height,
+        dpiScaleMilli: dpiScaleMilli,
+        fps: fps,
+        bitrateBps: bitrateBps,
+        codec: codec,
+        keyMapMode: keyMapMode,
+        hideCursor: hideCursor,
+        useVirtualDisplay: useVirtualDisplay,
+        syntheticOnly: syntheticOnly,
+        maxFrames: maxFrames)
+}
+
+private func captureWorker(input: consuming CaptureWorkerInput): Int {
+    var produced = 0
+    var frameIndex: UInt32 = 1
+    while input.maxFrames == 0 || produced < input.maxFrames {
+        if input.syntheticOnly {
+            let ts = nowNs() &as UInt64
+            let _enc = input.control.encodeSyntheticFrame(frameIndex: frameIndex,
+                captureTsNs: ts, forceKeyframe: frameIndex == 1)
+            frameIndex = frameIndex + 1
+        }
+        match input.control.pollEncodedFrame(timeoutMillis: 2) {
+            .Ok(optFrame) => match optFrame {
+                .Some(frame) => {
+                    match input.output.send(value: consume .Frame(frame)) {
+                        .Ok(_) => { produced = produced + 1 },
+                        .Err(_) => { return produced },
+                    }
+                },
+                .None => {
+                    match input.output.send(value: consume .IdleTick) {
+                        .Ok(_) => { },
+                        .Err(_) => { return produced },
+                    }
+                },
+            },
+            .Err(err) => {
+                if err == .InvalidHandle { return produced }
+            },
+        }
+    }
+    return produced
+}
+
+private func sendAll(endpoint: UdpEndpoint, packets: [[UInt8]], address: String, port: Int) {
+    var i = 0
+    while i < packets.count {
+        let _sent = endpoint.sendRaw(bytes: packets[i], address: address, port: port)
+        i = i + 1
+    }
+}
+
+private func applyControlMessages(
+    messages: [ControlMessage],
+    control: MacHostControlHandle,
+    keyMapMode: KeyMapMode,
+    clipboard: inout ClipboardSyncState) {
+    var i = 0
+    while i < messages.count {
+        match messages[i] {
+            .MouseMove(m) => {
+                let _r = control.injectMouseMove(x: m.x, y: m.y, relative: m.relative)
+            },
+            .MouseButton(m) => {
+                let _r = control.injectMouseButton(button: m.button, pressed: m.pressed)
+            },
+            .MouseWheel(m) => {
+                let _r = control.injectMouseWheel(deltaX: m.deltaX, deltaY: m.deltaY)
+            },
+            .KeyEvent(m) => {
+                let mapped = mapWindowsKeyToMac(winVk: m.keyCode, winModifiers: m.modifiers, mode: keyMapMode)
+                if mapped.valid {
+                    let _r = control.injectKeyEvent(macKeycode: mapped.keyCode,
+                        modifiers: mapped.modifiers, pressed: m.pressed)
+                }
+            },
+            .DisplayResize(m) => {
+                let norm = normalizeDisplayResize(logicalWidth: m.logicalWidth,
+                    logicalHeight: m.logicalHeight, dpiScaleMilli: m.dpiScaleMilli)
+                let _r = control.reconfigureDisplay(logicalWidth: norm.logicalWidth,
+                    logicalHeight: norm.logicalHeight, dpiScaleMilli: norm.dpiScaleMilli)
+            },
+            .ClipboardUtf8(text) => {
+                match &clipboard.onRemoteUpdate(text: text) {
+                    .Some(applied) => { let _r = control.setClipboardUtf8(text: applied) },
+                    .None => { },
+                }
+            },
+            .CursorShape(_) => { },
+        }
+        i = i + 1
+    }
+}
+
+private func runHostInner(config: HostConfig, hostSession: consuming MacHostSession,
+    endpoint: consuming UdpEndpoint): Int {
+    let control = hostSession.controlHandle()
+
+    match hostSession.startCapture() {
+        .Ok(_) => { },
+        .Err(_) => {
+            print(value: "remote-desktop-host: failed to start ScreenCaptureKit capture (check Screen Recording permission)")
+            return 1
+        },
+    }
+
+    let boundPort = match endpoint.localPort() { .Ok(p) => p, .Err(_) => config.port }
+    print(value: "remote-desktop-host: listening on \(config.bindAddress):\(decimalString(value: boundPort))")
+
+    var frameSender: ChannelSender<CaptureMessage>
+    var frameReceiver: ChannelReceiver<CaptureMessage>
+    channel(capacity: 2, sender: &frameSender, receiver: &frameReceiver)
+
+    let captureHandle = spawn(function: captureWorker, input: consume CaptureWorkerInput(
+        control: control,
+        output: consume frameSender,
+        syntheticOnly: config.syntheticOnly,
+        fps: config.fps,
+        maxFrames: config.maxFrames))
+
+    var session = createSessionState()
+    var controlChan = createControlChannel()
+    var retransmitCache = createSliceRetransmitCache(capacity: 512)
+    var bitrateCtrl = createBitrateController(initialBitrateBps: config.bitrateBps)
+    var clipboard = createClipboardSyncState()
+
+    var peerAddress = ""
+    var peerPort = 0
+    var nextSessionId: UInt32 = 1
+    var nextFrameId: UInt32 = 1
+    var lastCursorSeed: UInt32 = 0
+    var lastClipboardChange = -1
+    var lastCursorPollNs = 0
+    var lastClipboardPollNs = 0
+    var framesSent = 0
+    var running = true
+
+    while running {
+        // Wait at most ~2ms for either a freshly encoded video frame or an idle wake tick.
+        var readyFrame: Optional<HostEncodedFrame> = .None
+        match frameReceiver.receive() {
+            .Ok(msg) => match msg {
+                .Frame(frame) => { readyFrame = .Some(frame) },
+                .IdleTick => { },
+            },
+            .Err(_) => { running = false },
+        }
+        if !running { break }
+
+        let now = nowNs()
+
+        // 1. Non-blocking drain of all pending incoming UDP packets.
+        var drained = 0
+        while drained < 32 {
+            match endpoint.receiveRaw(timeoutMillis: 0) {
+                .Ok(dg) => {
+                    drained = drained + 1
+                    match decodePacket(bytes: dg.bytes) {
+                        .Ok(pkt) => match pkt.body {
+                            .Hello(req) => {
+                                peerAddress = dg.address
+                                peerPort = dg.port
+                                let assigned = nextSessionId
+                                nextSessionId = nextSessionId + 1
+                                let negotiatedCodec = config.codec
+                                let norm = normalizeDisplayResize(logicalWidth: req.width,
+                                    logicalHeight: req.height, dpiScaleMilli: req.dpiScaleMilli)
+                                let _re = control.reconfigureDisplay(logicalWidth: norm.logicalWidth,
+                                    logicalHeight: norm.logicalHeight, dpiScaleMilli: norm.dpiScaleMilli)
+                                let ackPayload = HelloPayload(
+                                    width: norm.logicalWidth,
+                                    height: norm.logicalHeight,
+                                    dpiScaleMilli: norm.dpiScaleMilli,
+                                    codecMask: negotiatedCodec)
+                                match &session.acceptHostHandshake(assignedSessionId: assigned,
+                                    response: ackPayload, nowNs: now) {
+                                    .Ok(encoded) => {
+                                        let _s = endpoint.sendRaw(bytes: encoded, address: peerAddress, port: peerPort)
+                                    },
+                                    .Err(_) => { },
+                                }
+                                let _idr = control.requestIdr()
+                                &retransmitCache.clear()
+                                controlChan = createControlChannel()
+                            },
+                            .Ping(ping) => {
+                                if pkt.sessionId == session.sessionId && session.phase == .Connected {
+                                    match &session.buildPong(ping: ping, nowNs: now) {
+                                        .Ok(encoded) => {
+                                            let _s = endpoint.sendRaw(bytes: encoded, address: peerAddress, port: peerPort)
+                                        },
+                                        .Err(_) => { },
+                                    }
+                                }
+                            },
+                            .Pong(pong) => {
+                                if pkt.sessionId == session.sessionId && session.phase == .Connected {
+                                    &session.onPong(pong: pong, nowNs: now)
+                                }
+                            },
+                            .RequestIdr(_) => {
+                                if pkt.sessionId == session.sessionId && session.phase == .Connected {
+                                    &session.markHeard(nowNs: now)
+                                    let _idr = control.requestIdr()
+                                    &bitrateCtrl.onIdrRequested(nowNs: now)
+                                }
+                            },
+                            .VideoNack(nack) => {
+                                if pkt.sessionId == session.sessionId && session.phase == .Connected {
+                                    &session.markHeard(nowNs: now)
+                                    let replay = &retransmitCache.resolveNack(nack: nack)
+                                    if replay.count > 0 {
+                                        sendAll(endpoint: endpoint, packets: replay,
+                                            address: peerAddress, port: peerPort)
+                                        &bitrateCtrl.onNack(lostSliceCount: replay.count, nowNs: now)
+                                    } else {
+                                        let _idr = control.requestIdr()
+                                        &bitrateCtrl.onIdrRequested(nowNs: now)
+                                    }
+                                }
+                            },
+                            .ControlData(ctrl) => {
+                                if pkt.sessionId == session.sessionId && session.phase == .Connected {
+                                    &session.markHeard(nowNs: now)
+                                    match &controlChan.onData(packet: ctrl) {
+                                        .Ok(delivery) => {
+                                            applyControlMessages(messages: delivery.messages,
+                                                control: control, keyMapMode: config.keyMapMode,
+                                                clipboard: &clipboard)
+                                        },
+                                        .Err(_) => { },
+                                    }
+                                }
+                            },
+                            .ControlAck(ack) => {
+                                if pkt.sessionId == session.sessionId && session.phase == .Connected {
+                                    &session.markHeard(nowNs: now)
+                                    &controlChan.onAck(ack: ack.ack, ackMask: ack.ackMask)
+                                }
+                            },
+                            .Goodbye(_) => {
+                                if pkt.sessionId == session.sessionId {
+                                    &session.onGoodbye()
+                                    if config.maxFrames > 0 { running = false }
+                                }
+                            },
+                            _ => { },
+                        },
+                        .Err(_) => { },
+                    }
+                },
+                .Err(_) => { break },
+            }
+        }
+
+        // 2. If connected, send ready video frames, heartbeats, cursor/clipboard updates, and adapt bitrate.
+        if session.phase == .Connected {
+            if session.isTimedOut(nowNs: now) {
+                &session.onGoodbye()
+                continue
+            }
+
+            match readyFrame {
+                .Some(frame) => {
+                    let fid = nextFrameId
+                    nextFrameId = nextFrameId + 1
+                    match fragmentVideoFrame(sessionId: session.sessionId, frameId: fid,
+                        keyframe: frame.keyframe, captureTimestampNs: frame.captureTimestampNs,
+                        encodedBytes: frame.bytes) {
+                        .Ok(slices) => {
+                            &retransmitCache.recordFramePackets(frameId: fid, packets: slices)
+                            sendAll(endpoint: endpoint, packets: slices,
+                                address: peerAddress, port: peerPort)
+                            &bitrateCtrl.onFrameSent(bytes: frame.bytes.count)
+                            framesSent = framesSent + 1
+                        },
+                        .Err(_) => { },
+                    }
+                },
+                .None => { },
+            }
+
+            // Poll cursor shape every 50 ms when cursor separation is active.
+            if config.hideCursor && now - lastCursorPollNs >= 50000000 {
+                lastCursorPollNs = now
+                match control.pollCursorShape(lastSeed: lastCursorSeed) {
+                    .Ok(optCursor) => match optCursor {
+                        .Some(cur) => {
+                            lastCursorSeed = cur.seed
+                            let _q = &controlChan.enqueueMessage(message: .CursorShape(CursorShapeMessage(
+                                width: cur.width,
+                                height: cur.height,
+                                hotspotX: cur.hotspotX,
+                                hotspotY: cur.hotspotY,
+                                visible: cur.visible,
+                                rgba: cur.rgba)))
+                        },
+                        .None => { },
+                    },
+                    .Err(_) => { },
+                }
+            }
+
+            // Poll macOS pasteboard every 200 ms for bidirectional clipboard sync.
+            if now - lastClipboardPollNs >= 200000000 {
+                lastClipboardPollNs = now
+                match control.pollClipboardUtf8(lastChangeCount: lastClipboardChange) {
+                    .Ok(poll) => {
+                        lastClipboardChange = poll.changeCount
+                        if poll.changed {
+                            match &clipboard.onLocalChange(text: poll.text) {
+                                .Some(outgoingText) => {
+                                    let _q = &controlChan.enqueueMessage(message: .ClipboardUtf8(outgoingText))
+                                },
+                                .None => { },
+                            }
+                        }
+                    },
+                    .Err(_) => { },
+                }
+            }
+
+            // Flush reliable control packets / standalone ACKs.
+            let ctrlOut = &controlChan.pollOutgoing(sessionId: session.sessionId, nowNs: now)
+            sendAll(endpoint: endpoint, packets: ctrlOut, address: peerAddress, port: peerPort)
+            match &controlChan.takeAckPacket(sessionId: session.sessionId) {
+                .Some(ackPkt) => {
+                    let _s = endpoint.sendRaw(bytes: ackPkt, address: peerAddress, port: peerPort)
+                },
+                .None => { },
+            }
+
+            // Periodic heartbeat Ping for RTT/jitter measurement.
+            match &session.maybeBuildPing(nowNs: now) {
+                .Some(pingPkt) => {
+                    let _s = endpoint.sendRaw(bytes: pingPkt, address: peerAddress, port: peerPort)
+                },
+                .None => { },
+            }
+
+            // RTT/loss-driven adaptive bitrate update.
+            match &bitrateCtrl.evaluate(rtt: session.rtt, nowNs: now) {
+                .Some(newBps) => { let _b = control.setBitrate(bitrateBps: newBps) },
+                .None => { },
+            }
+
+            if config.maxFrames > 0 && framesSent >= config.maxFrames {
+                running = false
+            }
+        }
+    }
+
+    consume frameReceiver.close()
+    let _produced = consume captureHandle.join()
+    let _closed = consume endpoint.close()
+    consume hostSession.close()
+    return 0
+}
+
+private func runHost(config: HostConfig): Int {
+    var flags: UInt32 = 0
+    if config.hideCursor { flags = flags | hostFlagHideCursor }
+    if config.useVirtualDisplay { flags = flags | hostFlagUseVirtualDisplay }
+    if config.syntheticOnly { flags = flags | hostFlagSyntheticOnly }
+
+    match createMacHostSession(
+        width: config.width,
+        height: config.height,
+        dpiScaleMilli: config.dpiScaleMilli,
+        fps: config.fps,
+        bitrateBps: config.bitrateBps,
+        codec: config.codec,
+        flags: flags) {
+        .Ok(session) => {
+            match openUdpEndpoint(address: config.bindAddress, port: config.port) {
+                .Ok(ep) => {
+                    return runHostInner(config: config, hostSession: consume session, endpoint: consume ep)
+                },
+                .Err(_) => {
+                    print(value: "remote-desktop-host: failed to bind UDP socket")
+                    return 1
+                },
+            }
+        },
+        .Err(_) => {
+            print(value: "remote-desktop-host: failed to initialize macOS HAL")
+            return 1
+        },
+    }
+}
+
+func main(args: [String]): Int {
+    let config = parseHostConfig(args: args)
+    return runHost(config: config)
+}

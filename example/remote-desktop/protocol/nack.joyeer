@@ -1,0 +1,104 @@
+// Bounded ring buffer of recently transmitted JRDP VideoSlice UDP packets
+// enabling 1-RTT NACK slice retransmission without re-encoding or IDR reset.
+
+private struct CachedSliceEntry {
+    var valid: Bool
+    var frameId: UInt32
+    var sliceIndex: UInt16
+    var packetBytes: [UInt8]
+}
+
+private func emptyCachedSlice(): CachedSliceEntry {
+    return CachedSliceEntry(valid: false, frameId: 0, sliceIndex: 0, packetBytes: [])
+}
+
+public struct SliceRetransmitCache {
+    private var entries: [CachedSliceEntry]
+    private var writeCursor: Int
+    public var retransmitsServed: Int
+    public var retransmitMisses: Int
+
+    public mutating func clear() {
+        var index = 0
+        while index < self.entries.count {
+            &self.entries[index] = emptyCachedSlice()
+            index = index + 1
+        }
+        &self.writeCursor = 0
+    }
+
+    public mutating func recordSlice(frameId: UInt32, sliceIndex: UInt16, packetBytes: [UInt8]) {
+        if self.entries.count == 0 { return }
+        &self.entries[self.writeCursor] = CachedSliceEntry(
+            valid: true,
+            frameId: frameId,
+            sliceIndex: sliceIndex,
+            packetBytes: packetBytes)
+        &self.writeCursor = self.writeCursor + 1
+        if self.writeCursor >= self.entries.count {
+            &self.writeCursor = 0
+        }
+    }
+
+    public mutating func recordFramePackets(frameId: UInt32, packets: [[UInt8]]) {
+        var index = 0
+        while index < packets.count {
+            &self.recordSlice(frameId: frameId, sliceIndex: index as UInt16, packetBytes: packets[index])
+            index = index + 1
+        }
+    }
+
+    private borrowing func findSlice(frameId: UInt32, sliceIndex: UInt16): Optional<[UInt8]> {
+        var index = 0
+        while index < self.entries.count {
+            if self.entries[index].valid &&
+                self.entries[index].frameId == frameId &&
+                self.entries[index].sliceIndex == sliceIndex {
+                return .Some(self.entries[index].packetBytes)
+            }
+            index = index + 1
+        }
+        return .None
+    }
+
+    // Resolves a VideoNackPayload into cached raw UDP packets ready for immediate resend.
+    public mutating func resolveNack(nack: VideoNackPayload): [[UInt8]] {
+        var out: [[UInt8]] = []
+        var bit = 0
+        while bit < 32 {
+            let flag: UInt32 = (1 as UInt32) << bit
+            if (nack.missingMask & flag) != 0 {
+                let targetIdx = (nack.firstSliceIndex as Int) + bit
+                if targetIdx < maxSlicesPerFrame {
+                    match self.findSlice(frameId: nack.frameId, sliceIndex: targetIdx as UInt16) {
+                        .Some(pkt) => {
+                            &out.append(element: pkt)
+                            &self.retransmitsServed = self.retransmitsServed + 1
+                        },
+                        .None => {
+                            &self.retransmitMisses = self.retransmitMisses + 1
+                        },
+                    }
+                }
+            }
+            bit = bit + 1
+        }
+        return out
+    }
+}
+
+public func createSliceRetransmitCache(capacity: Int = 512): SliceRetransmitCache {
+    var cap = capacity
+    if cap < 32 { cap = 32 }
+    var entries: [CachedSliceEntry] = []
+    var index = 0
+    while index < cap {
+        &entries.append(element: emptyCachedSlice())
+        index = index + 1
+    }
+    return SliceRetransmitCache(
+        entries: entries,
+        writeCursor: 0,
+        retransmitsServed: 0,
+        retransmitMisses: 0)
+}

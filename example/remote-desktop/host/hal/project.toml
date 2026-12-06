@@ -1,0 +1,9 @@
+schema-version = 1
+
+[module]
+name = "remote_desktop.host.hal"
+kind = "source"
+sources = ["host_hal.joyeer"]
+dependencies = ["System", "Foundation"]
+native-bindings = true
+native-libraries = ["native/libJoyeerRemoteDesktopHostMacOS.a"]

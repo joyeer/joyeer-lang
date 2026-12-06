@@ -1,0 +1,287 @@
+// Phase 3 Windows-to-macOS desktop ergonomics in pure Joyeer:
+// - Configurable Windows VK + modifier mapping to macOS CGKeyCode + flags
+// - Bidirectional UTF-8 clipboard sync with echo-loop suppression
+// - Dynamic display resize / HiDPI debouncer with encoder-safe even dimensions
+
+// Modifier bitmask shared across JRDP KeyEventMessage and native HALs.
+public let modFlagShift: UInt32 = 1
+public let modFlagCtrl: UInt32 = 2
+public let modFlagAlt: UInt32 = 4
+public let modFlagMeta: UInt32 = 8
+public let modFlagCapsLock: UInt32 = 16
+
+// Mouse button IDs shared across JRDP MouseButtonMessage and native HALs.
+public let mouseButtonLeft: UInt8 = 0
+public let mouseButtonRight: UInt8 = 1
+public let mouseButtonMiddle: UInt8 = 2
+public let mouseButtonBack: UInt8 = 3
+public let mouseButtonForward: UInt8 = 4
+
+public enum KeyMapMode {
+    // Productivity RDP ergonomics: Windows Ctrl -> macOS Cmd, Win -> macOS Ctrl, Alt -> macOS Opt.
+    Productivity,
+    // 1:1 physical mapping: Windows Ctrl -> macOS Ctrl, Win -> macOS Cmd, Alt -> macOS Opt.
+    Direct,
+}
+
+extension KeyMapMode: Equatable {}
+
+public struct MappedMacKey {
+    public let keyCode: UInt16
+    public let modifiers: UInt32
+    public let valid: Bool
+}
+
+extension MappedMacKey: Equatable {}
+
+// Translates Windows modifier flags to macOS modifier flags according to KeyMapMode.
+public func mapWindowsModifiersToMac(winModifiers: UInt32, mode: KeyMapMode): UInt32 {
+    var out: UInt32 = 0
+    if (winModifiers & modFlagShift) != 0 { out = out | modFlagShift }
+    if (winModifiers & modFlagAlt) != 0 { out = out | modFlagAlt }
+    if (winModifiers & modFlagCapsLock) != 0 { out = out | modFlagCapsLock }
+    match mode {
+        .Productivity => {
+            if (winModifiers & modFlagCtrl) != 0 { out = out | modFlagMeta }
+            if (winModifiers & modFlagMeta) != 0 { out = out | modFlagCtrl }
+        },
+        .Direct => {
+            if (winModifiers & modFlagCtrl) != 0 { out = out | modFlagCtrl }
+            if (winModifiers & modFlagMeta) != 0 { out = out | modFlagMeta }
+        },
+    }
+    return out
+}
+
+// Translates a Windows Virtual-Key code (VK_*) and modifier mask to macOS
+// Carbon/CoreGraphics virtual keycode (kVK_*) and mapped modifier mask.
+public func mapWindowsKeyToMac(winVk: UInt32, winModifiers: UInt32, mode: KeyMapMode): MappedMacKey {
+    let mods = mapWindowsModifiersToMac(winModifiers: winModifiers, mode: mode)
+
+    // Modifier keys themselves obey KeyMapMode.
+    // VK_CONTROL (0x11), VK_LCONTROL (0xA2), VK_RCONTROL (0xA3)
+    if winVk == 0x11 || winVk == 0xA2 {
+        let code: UInt16 = match mode { .Productivity => 0x37, .Direct => 0x3B }  // kVK_Command / kVK_Control
+        return MappedMacKey(keyCode: code, modifiers: mods, valid: true)
+    }
+    if winVk == 0xA3 {
+        let code: UInt16 = match mode { .Productivity => 0x36, .Direct => 0x3E }  // kVK_RightCommand / kVK_RightControl
+        return MappedMacKey(keyCode: code, modifiers: mods, valid: true)
+    }
+    // VK_LWIN (0x5B), VK_RWIN (0x5C)
+    if winVk == 0x5B {
+        let code: UInt16 = match mode { .Productivity => 0x3B, .Direct => 0x37 }  // kVK_Control / kVK_Command
+        return MappedMacKey(keyCode: code, modifiers: mods, valid: true)
+    }
+    if winVk == 0x5C {
+        let code: UInt16 = match mode { .Productivity => 0x3E, .Direct => 0x36 }  // kVK_RightControl / kVK_RightCommand
+        return MappedMacKey(keyCode: code, modifiers: mods, valid: true)
+    }
+    // VK_SHIFT (0x10), VK_LSHIFT (0xA0), VK_RSHIFT (0xA1)
+    if winVk == 0x10 || winVk == 0xA0 { return MappedMacKey(keyCode: 0x38, modifiers: mods, valid: true) }
+    if winVk == 0xA1 { return MappedMacKey(keyCode: 0x3C, modifiers: mods, valid: true) }
+    // VK_MENU / Alt (0x12), VK_LMENU (0xA4), VK_RMENU (0xA5)
+    if winVk == 0x12 || winVk == 0xA4 { return MappedMacKey(keyCode: 0x3A, modifiers: mods, valid: true) }
+    if winVk == 0xA5 { return MappedMacKey(keyCode: 0x3D, modifiers: mods, valid: true) }
+    // VK_CAPITAL (0x14)
+    if winVk == 0x14 { return MappedMacKey(keyCode: 0x39, modifiers: mods, valid: true) }
+
+    // Letters A-Z (0x41..0x5A) -> ANSI kVK_ANSI_*
+    if winVk == 0x41 { return MappedMacKey(keyCode: 0x00, modifiers: mods, valid: true) } // A
+    if winVk == 0x42 { return MappedMacKey(keyCode: 0x0B, modifiers: mods, valid: true) } // B
+    if winVk == 0x43 { return MappedMacKey(keyCode: 0x08, modifiers: mods, valid: true) } // C
+    if winVk == 0x44 { return MappedMacKey(keyCode: 0x02, modifiers: mods, valid: true) } // D
+    if winVk == 0x45 { return MappedMacKey(keyCode: 0x0E, modifiers: mods, valid: true) } // E
+    if winVk == 0x46 { return MappedMacKey(keyCode: 0x03, modifiers: mods, valid: true) } // F
+    if winVk == 0x47 { return MappedMacKey(keyCode: 0x05, modifiers: mods, valid: true) } // G
+    if winVk == 0x48 { return MappedMacKey(keyCode: 0x04, modifiers: mods, valid: true) } // H
+    if winVk == 0x49 { return MappedMacKey(keyCode: 0x22, modifiers: mods, valid: true) } // I
+    if winVk == 0x4A { return MappedMacKey(keyCode: 0x26, modifiers: mods, valid: true) } // J
+    if winVk == 0x4B { return MappedMacKey(keyCode: 0x28, modifiers: mods, valid: true) } // K
+    if winVk == 0x4C { return MappedMacKey(keyCode: 0x25, modifiers: mods, valid: true) } // L
+    if winVk == 0x4D { return MappedMacKey(keyCode: 0x2E, modifiers: mods, valid: true) } // M
+    if winVk == 0x4E { return MappedMacKey(keyCode: 0x2D, modifiers: mods, valid: true) } // N
+    if winVk == 0x4F { return MappedMacKey(keyCode: 0x1F, modifiers: mods, valid: true) } // O
+    if winVk == 0x50 { return MappedMacKey(keyCode: 0x23, modifiers: mods, valid: true) } // P
+    if winVk == 0x51 { return MappedMacKey(keyCode: 0x0C, modifiers: mods, valid: true) } // Q
+    if winVk == 0x52 { return MappedMacKey(keyCode: 0x0F, modifiers: mods, valid: true) } // R
+    if winVk == 0x53 { return MappedMacKey(keyCode: 0x01, modifiers: mods, valid: true) } // S
+    if winVk == 0x54 { return MappedMacKey(keyCode: 0x11, modifiers: mods, valid: true) } // T
+    if winVk == 0x55 { return MappedMacKey(keyCode: 0x20, modifiers: mods, valid: true) } // U
+    if winVk == 0x56 { return MappedMacKey(keyCode: 0x09, modifiers: mods, valid: true) } // V
+    if winVk == 0x57 { return MappedMacKey(keyCode: 0x0D, modifiers: mods, valid: true) } // W
+    if winVk == 0x58 { return MappedMacKey(keyCode: 0x07, modifiers: mods, valid: true) } // X
+    if winVk == 0x59 { return MappedMacKey(keyCode: 0x10, modifiers: mods, valid: true) } // Y
+    if winVk == 0x5A { return MappedMacKey(keyCode: 0x06, modifiers: mods, valid: true) } // Z
+
+    // Digits 0-9 (0x30..0x39)
+    if winVk == 0x30 { return MappedMacKey(keyCode: 0x1D, modifiers: mods, valid: true) }
+    if winVk == 0x31 { return MappedMacKey(keyCode: 0x12, modifiers: mods, valid: true) }
+    if winVk == 0x32 { return MappedMacKey(keyCode: 0x13, modifiers: mods, valid: true) }
+    if winVk == 0x33 { return MappedMacKey(keyCode: 0x14, modifiers: mods, valid: true) }
+    if winVk == 0x34 { return MappedMacKey(keyCode: 0x15, modifiers: mods, valid: true) }
+    if winVk == 0x35 { return MappedMacKey(keyCode: 0x17, modifiers: mods, valid: true) }
+    if winVk == 0x36 { return MappedMacKey(keyCode: 0x16, modifiers: mods, valid: true) }
+    if winVk == 0x37 { return MappedMacKey(keyCode: 0x1A, modifiers: mods, valid: true) }
+    if winVk == 0x38 { return MappedMacKey(keyCode: 0x1C, modifiers: mods, valid: true) }
+    if winVk == 0x39 { return MappedMacKey(keyCode: 0x19, modifiers: mods, valid: true) }
+
+    // Control, navigation, and editing keys
+    if winVk == 0x08 { return MappedMacKey(keyCode: 0x33, modifiers: mods, valid: true) } // Backspace -> Delete
+    if winVk == 0x09 { return MappedMacKey(keyCode: 0x30, modifiers: mods, valid: true) } // Tab
+    if winVk == 0x0D { return MappedMacKey(keyCode: 0x24, modifiers: mods, valid: true) } // Return
+    if winVk == 0x1B { return MappedMacKey(keyCode: 0x35, modifiers: mods, valid: true) } // Escape
+    if winVk == 0x20 { return MappedMacKey(keyCode: 0x31, modifiers: mods, valid: true) } // Space
+    if winVk == 0x21 { return MappedMacKey(keyCode: 0x74, modifiers: mods, valid: true) } // PageUp
+    if winVk == 0x22 { return MappedMacKey(keyCode: 0x79, modifiers: mods, valid: true) } // PageDown
+    if winVk == 0x23 { return MappedMacKey(keyCode: 0x77, modifiers: mods, valid: true) } // End
+    if winVk == 0x24 { return MappedMacKey(keyCode: 0x73, modifiers: mods, valid: true) } // Home
+    if winVk == 0x25 { return MappedMacKey(keyCode: 0x7B, modifiers: mods, valid: true) } // Left
+    if winVk == 0x26 { return MappedMacKey(keyCode: 0x7E, modifiers: mods, valid: true) } // Up
+    if winVk == 0x27 { return MappedMacKey(keyCode: 0x7C, modifiers: mods, valid: true) } // Right
+    if winVk == 0x28 { return MappedMacKey(keyCode: 0x7D, modifiers: mods, valid: true) } // Down
+    if winVk == 0x2E { return MappedMacKey(keyCode: 0x75, modifiers: mods, valid: true) } // ForwardDelete
+
+    // OEM punctuation
+    if winVk == 0xBA { return MappedMacKey(keyCode: 0x29, modifiers: mods, valid: true) } // ;:
+    if winVk == 0xBB { return MappedMacKey(keyCode: 0x18, modifiers: mods, valid: true) } // =+
+    if winVk == 0xBC { return MappedMacKey(keyCode: 0x2B, modifiers: mods, valid: true) } // ,<
+    if winVk == 0xBD { return MappedMacKey(keyCode: 0x1B, modifiers: mods, valid: true) } // -_
+    if winVk == 0xBE { return MappedMacKey(keyCode: 0x2F, modifiers: mods, valid: true) } // .>
+    if winVk == 0xBF { return MappedMacKey(keyCode: 0x2C, modifiers: mods, valid: true) } // /?
+    if winVk == 0xC0 { return MappedMacKey(keyCode: 0x32, modifiers: mods, valid: true) } // `~
+    if winVk == 0xDB { return MappedMacKey(keyCode: 0x21, modifiers: mods, valid: true) } // [{
+    if winVk == 0xDC { return MappedMacKey(keyCode: 0x2A, modifiers: mods, valid: true) } // \|
+    if winVk == 0xDD { return MappedMacKey(keyCode: 0x1E, modifiers: mods, valid: true) } // ]}
+    if winVk == 0xDE { return MappedMacKey(keyCode: 0x27, modifiers: mods, valid: true) } // '"
+
+    // Function keys F1-F12 (0x70..0x7B)
+    if winVk == 0x70 { return MappedMacKey(keyCode: 0x7A, modifiers: mods, valid: true) } // F1
+    if winVk == 0x71 { return MappedMacKey(keyCode: 0x78, modifiers: mods, valid: true) } // F2
+    if winVk == 0x72 { return MappedMacKey(keyCode: 0x63, modifiers: mods, valid: true) } // F3
+    if winVk == 0x73 { return MappedMacKey(keyCode: 0x76, modifiers: mods, valid: true) } // F4
+    if winVk == 0x74 { return MappedMacKey(keyCode: 0x60, modifiers: mods, valid: true) } // F5
+    if winVk == 0x75 { return MappedMacKey(keyCode: 0x61, modifiers: mods, valid: true) } // F6
+    if winVk == 0x76 { return MappedMacKey(keyCode: 0x62, modifiers: mods, valid: true) } // F7
+    if winVk == 0x77 { return MappedMacKey(keyCode: 0x64, modifiers: mods, valid: true) } // F8
+    if winVk == 0x78 { return MappedMacKey(keyCode: 0x65, modifiers: mods, valid: true) } // F9
+    if winVk == 0x79 { return MappedMacKey(keyCode: 0x6D, modifiers: mods, valid: true) } // F10
+    if winVk == 0x7A { return MappedMacKey(keyCode: 0x67, modifiers: mods, valid: true) } // F11
+    if winVk == 0x7B { return MappedMacKey(keyCode: 0x6F, modifiers: mods, valid: true) } // F12
+
+    return MappedMacKey(keyCode: 0, modifiers: mods, valid: false)
+}
+
+// Bidirectional UTF-8 clipboard state with echo suppression so applying a
+// peer's clipboard update never bounces back over the control channel.
+public struct ClipboardSyncState {
+    private var lastSyncedText: String
+    private var hasSynced: Bool
+    public var outgoingCount: Int
+    public var incomingCount: Int
+
+    public mutating func onLocalChange(text: String): Optional<String> {
+        if self.hasSynced && text == self.lastSyncedText {
+            return .None
+        }
+        &self.lastSyncedText = text
+        &self.hasSynced = true
+        &self.outgoingCount = self.outgoingCount + 1
+        return .Some(text)
+    }
+
+    public mutating func onRemoteUpdate(text: String): Optional<String> {
+        if self.hasSynced && text == self.lastSyncedText {
+            return .None
+        }
+        &self.lastSyncedText = text
+        &self.hasSynced = true
+        &self.incomingCount = self.incomingCount + 1
+        return .Some(text)
+    }
+}
+
+public func createClipboardSyncState(): ClipboardSyncState {
+    return ClipboardSyncState(
+        lastSyncedText: "",
+        hasSynced: false,
+        outgoingCount: 0,
+        incomingCount: 0)
+}
+
+// Coalesces rapid client window resizes and clamps dimensions to valid even
+// pixel bounds required by hardware H.264/HEVC 4:2:0 encoders.
+public struct ResizeController {
+    private var pending: Bool
+    private var pendingWidth: UInt32
+    private var pendingHeight: UInt32
+    private var pendingDpiScaleMilli: UInt32
+    private var pendingSinceNs: Int
+    private var lastAppliedWidth: UInt32
+    private var lastAppliedHeight: UInt32
+    private var lastAppliedDpiScaleMilli: UInt32
+    private var debounceNs: Int
+
+    public mutating func request(logicalWidth: UInt32, logicalHeight: UInt32,
+        dpiScaleMilli: UInt32, nowNs: Int) {
+        let clamped = normalizeDisplayResize(
+            logicalWidth: logicalWidth,
+            logicalHeight: logicalHeight,
+            dpiScaleMilli: dpiScaleMilli)
+        if clamped.logicalWidth == self.lastAppliedWidth &&
+            clamped.logicalHeight == self.lastAppliedHeight &&
+            clamped.dpiScaleMilli == self.lastAppliedDpiScaleMilli {
+            &self.pending = false
+            return
+        }
+        &self.pending = true
+        &self.pendingWidth = clamped.logicalWidth
+        &self.pendingHeight = clamped.logicalHeight
+        &self.pendingDpiScaleMilli = clamped.dpiScaleMilli
+        &self.pendingSinceNs = nowNs
+    }
+
+    public mutating func pollReady(nowNs: Int): Optional<DisplayResizeMessage> {
+        if !self.pending { return .None }
+        if nowNs - self.pendingSinceNs < self.debounceNs { return .None }
+        &self.pending = false
+        &self.lastAppliedWidth = self.pendingWidth
+        &self.lastAppliedHeight = self.pendingHeight
+        &self.lastAppliedDpiScaleMilli = self.pendingDpiScaleMilli
+        return .Some(DisplayResizeMessage(
+            logicalWidth: self.pendingWidth,
+            logicalHeight: self.pendingHeight,
+            dpiScaleMilli: self.pendingDpiScaleMilli))
+    }
+}
+
+public func normalizeDisplayResize(logicalWidth: UInt32, logicalHeight: UInt32,
+    dpiScaleMilli: UInt32): DisplayResizeMessage {
+    var w = logicalWidth
+    var h = logicalHeight
+    var dpi = dpiScaleMilli
+    if w < 320 { w = 320 }
+    if w > 7680 { w = 7680 }
+    if h < 240 { h = 240 }
+    if h > 4320 { h = 4320 }
+    // Align to even pixel dimensions for YUV 4:2:0 hardware encoders.
+    w = w & 0xFFFFFFFE
+    h = h & 0xFFFFFFFE
+    if dpi < 500 { dpi = 1000 }
+    if dpi > 4000 { dpi = 4000 }
+    return DisplayResizeMessage(logicalWidth: w, logicalHeight: h, dpiScaleMilli: dpi)
+}
+
+public func createResizeController(initialWidth: UInt32 = 0, initialHeight: UInt32 = 0,
+    initialDpiScaleMilli: UInt32 = 1000, debounceNs: Int = 150000000): ResizeController {
+    return ResizeController(
+        pending: false,
+        pendingWidth: initialWidth,
+        pendingHeight: initialHeight,
+        pendingDpiScaleMilli: initialDpiScaleMilli,
+        pendingSinceNs: 0,
+        lastAppliedWidth: initialWidth,
+        lastAppliedHeight: initialHeight,
+        lastAppliedDpiScaleMilli: initialDpiScaleMilli,
+        debounceNs: debounceNs)
+}

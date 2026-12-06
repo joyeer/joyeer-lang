@@ -52,6 +52,9 @@ private struct FrameSlot {
     var keyframe: Bool
     var captureTimestampNs: UInt64
     var firstReceivedNs: Int
+    var lastNackSentNs: Int
+    var hasSentNack: Bool
+    var highestSliceIndex: Int
     var sliceCount: Int
     var receivedCount: Int
     var receivedFlags: [Bool]
@@ -65,6 +68,9 @@ private func emptyFrameSlot(): FrameSlot {
         keyframe: false,
         captureTimestampNs: 0,
         firstReceivedNs: 0,
+        lastNackSentNs: 0,
+        hasSentNack: false,
+        highestSliceIndex: 0,
         sliceCount: 0,
         receivedCount: 0,
         receivedFlags: [],
@@ -90,6 +96,9 @@ private func newFrameSlot(slice: VideoSlicePayload, nowNs: Int): FrameSlot {
         keyframe: slice.keyframe,
         captureTimestampNs: slice.captureTimestampNs,
         firstReceivedNs: nowNs,
+        lastNackSentNs: 0,
+        hasSentNack: false,
+        highestSliceIndex: pos,
         sliceCount: count,
         receivedCount: 1,
         receivedFlags: flags,
@@ -108,6 +117,7 @@ public struct VideoReassembler {
     public var droppedFrames: Int
     public var duplicateSlices: Int
     public var idrRequests: Int
+    public var nackRequests: Int
 
     public borrowing func isAwaitingKeyframe(): Bool {
         return self.awaitingKeyframe
@@ -235,6 +245,60 @@ public struct VideoReassembler {
         return &self.maybeRequestIdr(failedFrameId: expiredFrame, reason: idrReasonFrameExpired, nowNs: nowNs)
     }
 
+    // Scans active incomplete frames for missing slices and emits 1-RTT NACKs.
+    // Triggers immediately when a higher slice arrives past a gap, or after
+    // minAgeNs for missing tail slices, bounded by per-slot cooldownNs.
+    public mutating func pollNacks(nowNs: Int, minAgeNs: Int = 4000000,
+        cooldownNs: Int = 15000000): [VideoNackPayload] {
+        var nacks: [VideoNackPayload] = []
+        var slotIdx = 0
+        while slotIdx < self.slots.count {
+            if self.slots[slotIdx].active &&
+                self.slots[slotIdx].receivedCount < self.slots[slotIdx].sliceCount {
+                let canUse = !self.awaitingKeyframe || self.slots[slotIdx].keyframe
+                let cooldownReady = !self.slots[slotIdx].hasSentNack ||
+                    (nowNs - self.slots[slotIdx].lastNackSentNs >= cooldownNs)
+                if canUse && cooldownReady {
+                    let count = self.slots[slotIdx].sliceCount
+                    let aged = nowNs - self.slots[slotIdx].firstReceivedNs >= minAgeNs
+                    var firstMissing = -1
+                    var hasInteriorGap = false
+                    var s = 0
+                    while s < count {
+                        if !self.slots[slotIdx].receivedFlags[s] {
+                            if firstMissing < 0 { firstMissing = s }
+                            if s < self.slots[slotIdx].highestSliceIndex {
+                                hasInteriorGap = true
+                            }
+                        }
+                        s = s + 1
+                    }
+                    if firstMissing >= 0 && (hasInteriorGap || aged) {
+                        var mask: UInt32 = 0
+                        var bit = 0
+                        while bit < 32 && firstMissing + bit < count {
+                            if !self.slots[slotIdx].receivedFlags[firstMissing + bit] {
+                                mask = mask | ((1 as UInt32) << bit)
+                            }
+                            bit = bit + 1
+                        }
+                        if mask != 0 {
+                            &nacks.append(element: VideoNackPayload(
+                                frameId: self.slots[slotIdx].frameId,
+                                firstSliceIndex: firstMissing as UInt16,
+                                missingMask: mask))
+                            &self.slots[slotIdx].hasSentNack = true
+                            &self.slots[slotIdx].lastNackSentNs = nowNs
+                            &self.nackRequests = self.nackRequests + 1
+                        }
+                    }
+                }
+            }
+            slotIdx = slotIdx + 1
+        }
+        return nacks
+    }
+
     // Feeds one decoded VideoSlice into the reassembler.
     public mutating func pushSlice(slice: VideoSlicePayload, nowNs: Int): ReassemblyOutcome {
         if slice.frameId == 0 || slice.frameId <= self.lastDeliveredFrameId {
@@ -273,6 +337,9 @@ public struct VideoReassembler {
             &self.slots[slotIndex].receivedFlags[pos] = true
             &self.slots[slotIndex].slices[pos] = slice.bytes
             &self.slots[slotIndex].receivedCount = self.slots[slotIndex].receivedCount + 1
+            if pos > self.slots[slotIndex].highestSliceIndex {
+                &self.slots[slotIndex].highestSliceIndex = pos
+            }
         }
 
         if self.slots[slotIndex].receivedCount == self.slots[slotIndex].sliceCount {
@@ -332,5 +399,6 @@ public func createVideoReassembler(maxFrameAgeNs: Int = 50000000,
         completedFrames: 0,
         droppedFrames: 0,
         duplicateSlices: 0,
-        idrRequests: 0)
+        idrRequests: 0,
+        nackRequests: 0)
 }

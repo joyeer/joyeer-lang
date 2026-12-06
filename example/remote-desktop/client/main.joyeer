@@ -1,0 +1,483 @@
+// Joyeer Windows Remote Desktop Client (Plan 0019 Phases 2–4).
+// Architecture (deadlock-free DAG):
+//   - Main UI thread: owns WinClientSession (Win32 + Raw Input + ResizeController),
+//     pumps OS events at <= 2ms latency, and pushes input/resize/clipboard commands
+//     into a bounded ChannelSender<ClientToNetCmd>.
+//   - Network + Decode/Present `spawn` task: owns UdpEndpoint, SessionState,
+//     VideoReassembler (1-RTT NACK + REQUEST_IDR), ControlChannel, and
+//     ClipboardSyncState. Wakes immediately on UI commands or <= 2ms poll ticks,
+//     drains UDP packets, forwards complete Annex-B frames straight to D3D11VA /
+//     Media Foundation -> DXGI SwapChain, applies native Win32 hardware cursors,
+//     and synchronizes UTF-8 clipboards.
+
+import System
+import Foundation
+import remote_desktop.transport
+import remote_desktop.client.hal
+
+private struct ClientConfig {
+    let hostAddress: String
+    let hostPort: Int
+    let width: UInt32
+    let height: UInt32
+    let codec: UInt32
+    let relativeMouse: Bool
+}
+
+private enum ClientToNetCmd {
+    SendControl(ControlMessage),
+    LocalClipboard(String),
+    PollTick,
+    Shutdown,
+}
+
+private struct NetWorkerInput {
+    var endpoint: UdpEndpoint
+    var control: WinClientControlHandle
+    var hostAddress: String
+    var hostPort: Int
+    var width: UInt32
+    var height: UInt32
+    var codecMask: UInt32
+    var inbound: ChannelReceiver<ClientToNetCmd>
+}
+
+private func nowNs(): Int {
+    return match monotonicNanoseconds() {
+        .Ok(ns) => ns,
+        .Err(_) => 0,
+    }
+}
+
+private func parseDecimalPositive(text: String): Optional<Int> {
+    if text.count == 0 { return .None }
+    var value = 0
+    var i = 0
+    while i < text.count {
+        let ch = text[i]
+        if ch < 48 || ch > 57 { return .None }
+        value = value * 10 + ((ch - 48) as Int)
+        i = i + 1
+    }
+    return .Some(value)
+}
+
+private func parseClientConfig(args: [String]): ClientConfig {
+    var hostAddress = "127.0.0.1"
+    var hostPort = 47990
+    var width: UInt32 = 1920
+    var height: UInt32 = 1080
+    var codec: UInt32 = clientCodecH264
+    var relativeMouse = false
+
+    var i = 1
+    while i < args.count {
+        let arg = args[i]
+        if arg == "--host" && i + 1 < args.count {
+            hostAddress = args[i + 1]
+            i = i + 2
+        } else if arg == "--port" && i + 1 < args.count {
+            match parseDecimalPositive(text: args[i + 1]) {
+                .Some(v) => { hostPort = v },
+                .None => { },
+            }
+            i = i + 2
+        } else if arg == "--width" && i + 1 < args.count {
+            match parseDecimalPositive(text: args[i + 1]) {
+                .Some(v) => { width = v as UInt32 },
+                .None => { },
+            }
+            i = i + 2
+        } else if arg == "--height" && i + 1 < args.count {
+            match parseDecimalPositive(text: args[i + 1]) {
+                .Some(v) => { height = v as UInt32 },
+                .None => { },
+            }
+            i = i + 2
+        } else if arg == "--codec" && i + 1 < args.count {
+            if args[i + 1] == "hevc" { codec = clientCodecHevc } else { codec = clientCodecH264 }
+            i = i + 2
+        } else if arg == "--relative-mouse" {
+            relativeMouse = true
+            i = i + 1
+        } else {
+            i = i + 1
+        }
+    }
+
+    return ClientConfig(
+        hostAddress: hostAddress,
+        hostPort: hostPort,
+        width: width,
+        height: height,
+        codec: codec,
+        relativeMouse: relativeMouse)
+}
+
+private func sendAllPackets(endpoint: UdpEndpoint, packets: [[UInt8]], address: String, port: Int) {
+    var i = 0
+    while i < packets.count {
+        let _r = endpoint.sendRaw(bytes: packets[i], address: address, port: port)
+        i = i + 1
+    }
+}
+
+private func networkWorker(input: consuming NetWorkerInput): Int {
+    var session = createSessionState()
+    var reassembler = createVideoReassembler()
+    var controlChan = createControlChannel()
+    var clipboard = createClipboardSyncState()
+    var negotiatedCodec: UInt32 = input.codecMask
+
+    let start = nowNs()
+    let helloReq = HelloPayload(
+        width: input.width,
+        height: input.height,
+        dpiScaleMilli: 1000,
+        codecMask: input.codecMask)
+    match &session.startClientHandshake(request: helloReq, nowNs: start) {
+        .Ok(pkt) => { let _r = input.endpoint.sendRaw(bytes: pkt, address: input.hostAddress, port: input.hostPort) },
+        .Err(_) => { },
+    }
+    var lastHelloNs = start
+    var running = true
+    var framesPresented = 0
+
+    while running {
+        // 1. Wait for next UI command or <= 2ms poll tick.
+        match input.inbound.receive() {
+            .Ok(cmd) => match cmd {
+                .SendControl(msg) => {
+                    if session.phase == .Connected {
+                        let _q = &controlChan.enqueueMessage(message: msg)
+                    }
+                },
+                .LocalClipboard(text) => {
+                    if session.phase == .Connected {
+                        match &clipboard.onLocalChange(text: text) {
+                            .Some(outText) => {
+                                let _q = &controlChan.enqueueMessage(message: .ClipboardUtf8(outText))
+                            },
+                            .None => { },
+                        }
+                    }
+                },
+                .PollTick => { },
+                .Shutdown => { running = false },
+            },
+            .Err(_) => { running = false },
+        }
+        if !running { break }
+
+        // 2. Non-blocking drain of all pending incoming UDP datagrams.
+        var burst = 0
+        while burst < 128 {
+            match input.endpoint.receiveRaw(timeoutMillis: 0) {
+                .Ok(dg) => {
+                    burst = burst + 1
+                    let now = nowNs()
+                    match decodePacket(bytes: dg.bytes) {
+                        .Ok(pkt) => match pkt.body {
+                            .HelloAck(ack) => {
+                                if &session.completeClientHandshake(sessionId: pkt.sessionId,
+                                    response: ack, nowNs: now) {
+                                    negotiatedCodec = if ack.codecMask != 0 { ack.codecMask } else { clientCodecH264 }
+                                }
+                            },
+                            .Ping(ping) => {
+                                if pkt.sessionId == session.sessionId && session.phase == .Connected {
+                                    match &session.buildPong(ping: ping, nowNs: now) {
+                                        .Ok(out) => {
+                                            let _s = input.endpoint.sendRaw(bytes: out,
+                                                address: input.hostAddress, port: input.hostPort)
+                                        },
+                                        .Err(_) => { },
+                                    }
+                                }
+                            },
+                            .Pong(pong) => {
+                                if pkt.sessionId == session.sessionId && session.phase == .Connected {
+                                    &session.onPong(pong: pong, nowNs: now)
+                                }
+                            },
+                            .VideoSlice(slice) => {
+                                if pkt.sessionId == session.sessionId && session.phase == .Connected {
+                                    &session.markHeard(nowNs: now)
+                                    match &reassembler.pushSlice(slice: slice, nowNs: now) {
+                                        .Frame(frame) => {
+                                            match input.control.decodeAndPresent(
+                                                codec: negotiatedCodec,
+                                                isKeyframe: frame.keyframe,
+                                                annexb: frame.bytes,
+                                                captureTsNs: frame.captureTimestampNs) {
+                                                .Ok(_) => { framesPresented = framesPresented + 1 },
+                                                .Err(_) => { },
+                                            }
+                                        },
+                                        .NeedIdr(req) => {
+                                            match encodePacket(packet: Packet(sessionId: session.sessionId,
+                                                body: .RequestIdr(req))) {
+                                                .Ok(out) => {
+                                                    let _s = input.endpoint.sendRaw(bytes: out,
+                                                        address: input.hostAddress, port: input.hostPort)
+                                                },
+                                                .Err(_) => { },
+                                            }
+                                        },
+                                        .Pending => { },
+                                        .IgnoredStale => { },
+                                    }
+                                }
+                            },
+                            .ControlData(ctrl) => {
+                                if pkt.sessionId == session.sessionId && session.phase == .Connected {
+                                    &session.markHeard(nowNs: now)
+                                    match &controlChan.onData(packet: ctrl) {
+                                        .Ok(delivery) => {
+                                            var m = 0
+                                            while m < delivery.messages.count {
+                                                match delivery.messages[m] {
+                                                    .CursorShape(cur) => {
+                                                        let _c = input.control.setCursorShape(
+                                                            width: cur.width, height: cur.height,
+                                                            hotspotX: cur.hotspotX, hotspotY: cur.hotspotY,
+                                                            visible: cur.visible, rgba: cur.rgba)
+                                                    },
+                                                    .ClipboardUtf8(text) => {
+                                                        match &clipboard.onRemoteUpdate(text: text) {
+                                                            .Some(applied) => {
+                                                                let _cb = input.control.setClipboardUtf8(text: applied)
+                                                            },
+                                                            .None => { },
+                                                        }
+                                                    },
+                                                    _ => { },
+                                                }
+                                                m = m + 1
+                                            }
+                                        },
+                                        .Err(_) => { },
+                                    }
+                                }
+                            },
+                            .ControlAck(ack) => {
+                                if pkt.sessionId == session.sessionId && session.phase == .Connected {
+                                    &session.markHeard(nowNs: now)
+                                    &controlChan.onAck(ack: ack.ack, ackMask: ack.ackMask)
+                                }
+                            },
+                            .Goodbye(_) => {
+                                if pkt.sessionId == session.sessionId {
+                                    &session.onGoodbye()
+                                    running = false
+                                }
+                            },
+                            _ => { },
+                        },
+                        .Err(_) => { },
+                    }
+                },
+                .Err(_) => { break },
+            }
+        }
+
+        if !running { break }
+        let now = nowNs()
+
+        // 3. Retransmit Hello every 250ms while connecting.
+        if session.phase == .Connecting && now - lastHelloNs >= 250000000 {
+            lastHelloNs = now
+            match encodePacket(packet: Packet(sessionId: 0, body: .Hello(helloReq))) {
+                .Ok(pkt) => { let _s = input.endpoint.sendRaw(bytes: pkt, address: input.hostAddress, port: input.hostPort) },
+                .Err(_) => { },
+            }
+        }
+
+        // 4. Emit 1-RTT NACKs, expire stale frames, flush reliable control packets, and send heartbeats.
+        if session.phase == .Connected {
+            let nacks = &reassembler.pollNacks(nowNs: now)
+            var n = 0
+            while n < nacks.count {
+                match encodePacket(packet: Packet(sessionId: session.sessionId, body: .VideoNack(nacks[n]))) {
+                    .Ok(pkt) => { let _s = input.endpoint.sendRaw(bytes: pkt, address: input.hostAddress, port: input.hostPort) },
+                    .Err(_) => { },
+                }
+                n = n + 1
+            }
+
+            match &reassembler.expireStale(nowNs: now) {
+                .Some(req) => {
+                    match encodePacket(packet: Packet(sessionId: session.sessionId, body: .RequestIdr(req))) {
+                        .Ok(pkt) => { let _s = input.endpoint.sendRaw(bytes: pkt, address: input.hostAddress, port: input.hostPort) },
+                        .Err(_) => { },
+                    }
+                },
+                .None => { },
+            }
+
+            let ctrlOut = &controlChan.pollOutgoing(sessionId: session.sessionId, nowNs: now)
+            sendAllPackets(endpoint: input.endpoint, packets: ctrlOut,
+                address: input.hostAddress, port: input.hostPort)
+            match &controlChan.takeAckPacket(sessionId: session.sessionId) {
+                .Some(ackPkt) => {
+                    let _s = input.endpoint.sendRaw(bytes: ackPkt, address: input.hostAddress, port: input.hostPort)
+                },
+                .None => { },
+            }
+            match &session.maybeBuildPing(nowNs: now) {
+                .Some(pingPkt) => {
+                    let _s = input.endpoint.sendRaw(bytes: pingPkt, address: input.hostAddress, port: input.hostPort)
+                },
+                .None => { },
+            }
+        }
+    }
+
+    if session.phase == .Connected {
+        match &session.closeWithGoodbye(reason: goodbyeReasonNormal) {
+            .Ok(bye) => { let _s = input.endpoint.sendRaw(bytes: bye, address: input.hostAddress, port: input.hostPort) },
+            .Err(_) => { },
+        }
+    }
+    let _c = consume input.endpoint.close()
+    return framesPresented
+}
+
+private func runClientInner(config: ClientConfig, window: consuming WinClientSession,
+    endpoint: consuming UdpEndpoint): Int {
+    let controlHandle = window.controlHandle()
+    var cmdSender: ChannelSender<ClientToNetCmd>
+    var cmdReceiver: ChannelReceiver<ClientToNetCmd>
+    channel(capacity: 64, sender: &cmdSender, receiver: &cmdReceiver)
+
+    let netHandle = spawn(function: networkWorker, input: consume NetWorkerInput(
+        endpoint: consume endpoint,
+        control: controlHandle,
+        hostAddress: config.hostAddress,
+        hostPort: config.hostPort,
+        width: config.width,
+        height: config.height,
+        codecMask: config.codec,
+        inbound: consume cmdReceiver))
+
+    var resizeCtrl = createResizeController(initialWidth: config.width, initialHeight: config.height)
+    var running = true
+
+    while running {
+        let _w = window.waitEvents(timeoutMillis: 2)
+        var sentCommand = false
+        var pumped = 0
+        while pumped < 64 {
+            match window.pollEvent() {
+                .Ok(optEv) => match optEv {
+                    .Some(ev) => {
+                        pumped = pumped + 1
+                        let now = nowNs()
+                        match ev {
+                            .CloseRequested => {
+                                let _s = cmdSender.send(value: consume .Shutdown)
+                                running = false
+                                sentCommand = true
+                            },
+                            .Resized(w, h, dpi) => {
+                                &resizeCtrl.request(logicalWidth: w, logicalHeight: h,
+                                    dpiScaleMilli: dpi, nowNs: now)
+                            },
+                            .MouseMove(x, y, rel) => {
+                                match cmdSender.send(value: consume .SendControl(
+                                    .MouseMove(MouseMoveMessage(x: x, y: y, relative: rel)))) {
+                                    .Ok(_) => { sentCommand = true },
+                                    .Err(_) => { running = false },
+                                }
+                            },
+                            .MouseButton(btn, pressed) => {
+                                match cmdSender.send(value: consume .SendControl(
+                                    .MouseButton(MouseButtonMessage(button: btn, pressed: pressed)))) {
+                                    .Ok(_) => { sentCommand = true },
+                                    .Err(_) => { running = false },
+                                }
+                            },
+                            .MouseWheel(dx, dy) => {
+                                match cmdSender.send(value: consume .SendControl(
+                                    .MouseWheel(MouseWheelMessage(deltaX: dx, deltaY: dy)))) {
+                                    .Ok(_) => { sentCommand = true },
+                                    .Err(_) => { running = false },
+                                }
+                            },
+                            .KeyEvent(vk, mods, pressed) => {
+                                match cmdSender.send(value: consume .SendControl(
+                                    .KeyEvent(KeyEventMessage(keyCode: vk, modifiers: mods, pressed: pressed)))) {
+                                    .Ok(_) => { sentCommand = true },
+                                    .Err(_) => { running = false },
+                                }
+                            },
+                            .ClipboardChanged => {
+                                match window.getClipboardUtf8() {
+                                    .Ok(text) => {
+                                        match cmdSender.send(value: consume .LocalClipboard(text)) {
+                                            .Ok(_) => { sentCommand = true },
+                                            .Err(_) => { running = false },
+                                        }
+                                    },
+                                    .Err(_) => { },
+                                }
+                            },
+                        }
+                    },
+                    .None => { break },
+                },
+                .Err(_) => { break },
+            }
+        }
+
+        match &resizeCtrl.pollReady(nowNs: nowNs()) {
+            .Some(resizeMsg) => {
+                match cmdSender.send(value: consume .SendControl(.DisplayResize(resizeMsg))) {
+                    .Ok(_) => { sentCommand = true },
+                    .Err(_) => { running = false },
+                }
+            },
+            .None => { },
+        }
+
+        if running && !sentCommand {
+            match cmdSender.send(value: consume .PollTick) {
+                .Ok(_) => { },
+                .Err(_) => { running = false },
+            }
+        }
+    }
+
+    consume cmdSender.close()
+    let _frames = consume netHandle.join()
+    consume window.close()
+    return 0
+}
+
+private func runClient(config: ClientConfig): Int {
+    let flags: UInt32 = if config.relativeMouse { clientFlagRelativeMouse } else { 0 }
+    match createWinClientSession(title: "Joyeer Remote Desktop",
+        logicalWidth: config.width, logicalHeight: config.height,
+        codec: config.codec, flags: flags) {
+        .Ok(win) => {
+            match openUdpEndpoint(address: "0.0.0.0", port: 0) {
+                .Ok(ep) => {
+                    return runClientInner(config: config, window: consume win, endpoint: consume ep)
+                },
+                .Err(_) => {
+                    print(value: "remote-desktop-client: failed to open UDP socket")
+                    return 1
+                },
+            }
+        },
+        .Err(_) => {
+            print(value: "remote-desktop-client: failed to initialize Win32/D3D11/MF HAL")
+            return 1
+        },
+    }
+}
+
+func main(args: [String]): Int {
+    let config = parseClientConfig(args: args)
+    return runClient(config: config)
+}

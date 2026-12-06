@@ -1,0 +1,492 @@
+// [MS-RDPEDYC] Dynamic Virtual Channel (drdynvc) + [MS-RDPEGFX] Graphics Pipeline
+// with hardware H.264 (RDPGFX_CODECID_AVC420 = 0x000B) streaming over ZGFX framing.
+
+public let staticVcChunkSize: Int = 1600
+public let channelFlagFirst: UInt32 = 1
+public let channelFlagLast: UInt32 = 2
+
+// [MS-RDPEGFX] command IDs.
+public let rdpgfxCmdWireToSurface1: UInt16 = 0x0001
+public let rdpgfxCmdCreateSurface: UInt16 = 0x0009
+public let rdpgfxCmdDeleteSurface: UInt16 = 0x000A
+public let rdpgfxCmdStartFrame: UInt16 = 0x000B
+public let rdpgfxCmdEndFrame: UInt16 = 0x000C
+public let rdpgfxCmdFrameAck: UInt16 = 0x000D
+public let rdpgfxCmdResetGraphics: UInt16 = 0x000E
+public let rdpgfxCmdMapSurfaceToOutput: UInt16 = 0x000F
+public let rdpgfxCmdCapsAdvertise: UInt16 = 0x0012
+public let rdpgfxCmdCapsConfirm: UInt16 = 0x0013
+
+public let rdpgfxCodecAvc420: UInt16 = 0x000B
+public let rdpgfxPixelFormatXrgb8888: UInt8 = 0x20
+
+// [MS-RDPEGFX] capability versions.
+public let rdpgfxCapVersion8: UInt32 = 0x00080004
+public let rdpgfxCapVersion81: UInt32 = 0x00080105
+public let rdpgfxCapVersion10: UInt32 = 0x000A0002
+public let rdpgfxCapVersion102: UInt32 = 0x000A0200
+public let rdpgfxCapVersion103: UInt32 = 0x000A0301
+public let rdpgfxCapVersion104: UInt32 = 0x000A0400
+public let rdpgfxCapVersion105: UInt32 = 0x000A0502
+public let rdpgfxCapVersion106: UInt32 = 0x000A0601
+public let rdpgfxCapVersion107: UInt32 = 0x000A0701
+
+public let rdpgfxCapsFlagAvc420Enabled: UInt32 = 0x00000010
+public let rdpgfxCapsFlagAvcDisabled: UInt32 = 0x00000020
+
+// Chunks a static virtual channel payload into <= 1,600-byte MCS SendDataIndication PDUs.
+public func buildStaticVcSendPackets(userId: UInt16, channelId: UInt16,
+    payload: [UInt8]): [[UInt8]] {
+    var out: [[UInt8]] = []
+    let totalLen = payload.count as UInt32
+    var offset = 0
+    while offset < payload.count || (payload.count == 0 && out.count == 0) {
+        var count = payload.count - offset
+        if count > staticVcChunkSize { count = staticVcChunkSize }
+        var flags: UInt32 = 0
+        if offset == 0 { flags = flags | channelFlagFirst }
+        if offset + count >= payload.count { flags = flags | channelFlagLast }
+        var chunk: [UInt8] = []
+        rdpAppendU32LE(out: &chunk, value: totalLen)
+        rdpAppendU32LE(out: &chunk, value: flags)
+        rdpAppendBytes(out: &chunk, bytes: rdpSliceBytes(bytes: payload, start: offset, count: count))
+        let _unusedUser = userId
+        &out.append(element: buildSendDataIndication(initiator: mcsServerChannelId, channelId: channelId, payload: chunk))
+        offset = offset + count
+        if payload.count == 0 { break }
+    }
+    return out
+}
+
+// Reassembles fragmented static virtual channel payloads (CHANNEL_PDU_HEADER).
+public struct StaticVcReassembler {
+    private var buffer: [UInt8]
+    private var active: Bool
+
+    public mutating func pushChunk(mcsPayload: [UInt8]): Optional<[UInt8]> {
+        if mcsPayload.count < 8 { return .None }
+        let flags = rdpReadU32LE(bytes: mcsPayload, offset: 4)
+        let data = rdpSliceBytes(bytes: mcsPayload, start: 8, count: mcsPayload.count - 8)
+        if (flags & channelFlagFirst) != 0 {
+            &self.buffer = data
+            &self.active = true
+        } else if self.active {
+            rdpAppendBytes(out: &self.buffer, bytes: data)
+        } else {
+            return .None
+        }
+        if (flags & channelFlagLast) != 0 {
+            let complete = self.buffer
+            &self.buffer = []
+            &self.active = false
+            return .Some(complete)
+        }
+        return .None
+    }
+}
+
+public func createStaticVcReassembler(): StaticVcReassembler {
+    return StaticVcReassembler(buffer: [], active: false)
+}
+
+// [MS-RDPEDYC] §2.2.1.1.2 DYNVC_CAPS_VERSION2 (12 bytes: hdr, pad, version=2, 4x u16 PriorityCharges).
+public func buildDynvcCapsVersion2(): [UInt8] {
+    return [0x50, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+}
+
+public func buildDynvcCreateChannelReq(dynChannelId: UInt8, name: String): [UInt8] {
+    // cmd=1 (0x10), sp=0, cbId=0 (1-byte channel ID)
+    var out: [UInt8] = [0x10, dynChannelId]
+    rdpAppendBytes(out: &out, bytes: name.utf8())
+    &out.append(element: 0) // NUL terminator
+    return out
+}
+
+// Wraps an application DYNVC payload in spec-compliant [MS-RDPEDYC] §2.2.3
+// DYNVC_DATA (<= 1,598B) or DYNVC_DATA_FIRST + DYNVC_DATA chunks (each fitting
+// within one 1,600-byte static virtual channel chunk for Windows mstsc.exe).
+public func buildDynvcDataPackets(userId: UInt16, drdynvcChannelId: UInt16,
+    dynChannelId: UInt8, payload: [UInt8]): [[UInt8]] {
+    let maxPlainChunk = staticVcChunkSize - 2 // 1B header + 1B dynChannelId
+    if payload.count <= maxPlainChunk {
+        var msg: [UInt8] = [0x30, dynChannelId]
+        rdpAppendBytes(out: &msg, bytes: payload)
+        return buildStaticVcSendPackets(userId: userId, channelId: drdynvcChannelId, payload: msg)
+    }
+
+    var allPackets: [[UInt8]] = []
+    let maxFirstChunk = staticVcChunkSize - 6 // 1B header + 1B id + 4B total length
+    var firstCount = payload.count
+    if firstCount > maxFirstChunk { firstCount = maxFirstChunk }
+
+    // DYNVC_DATA_FIRST: cmd=2 (0x20) | sp=2 (0x08 -> u32LE length) | cbId=0 (1B id) = 0x28.
+    var firstMsg: [UInt8] = [0x28, dynChannelId]
+    rdpAppendU32LE(out: &firstMsg, value: payload.count as UInt32)
+    rdpAppendBytes(out: &firstMsg, bytes: rdpSliceBytes(bytes: payload, start: 0, count: firstCount))
+    let firstPkts = buildStaticVcSendPackets(userId: userId, channelId: drdynvcChannelId, payload: firstMsg)
+    var p = 0
+    while p < firstPkts.count {
+        &allPackets.append(element: firstPkts[p])
+        p = p + 1
+    }
+
+    var offset = firstCount
+    while offset < payload.count {
+        var count = payload.count - offset
+        if count > maxPlainChunk { count = maxPlainChunk }
+        var chunkMsg: [UInt8] = [0x30, dynChannelId]
+        rdpAppendBytes(out: &chunkMsg, bytes: rdpSliceBytes(bytes: payload, start: offset, count: count))
+        let pkts = buildStaticVcSendPackets(userId: userId, channelId: drdynvcChannelId, payload: chunkMsg)
+        var k = 0
+        while k < pkts.count {
+            &allPackets.append(element: pkts[k])
+            k = k + 1
+        }
+        offset = offset + count
+    }
+    return allPackets
+}
+
+public enum DynvcEvent {
+    CapsResponse(UInt16),
+    CreateResponse(UInt32, UInt32),  // dynChannelId, creationStatus
+    Data(UInt32, [UInt8]),           // dynChannelId, assembled data
+    Close(UInt32),
+}
+
+extension DynvcEvent: Equatable {}
+
+private struct VarUintResult {
+    let value: UInt32
+    let bytes: Int
+}
+
+private func readDynvcVarUint(bytes: [UInt8], offset: Int, cbCode: UInt8): VarUintResult {
+    if cbCode == 0 && offset + 1 <= bytes.count {
+        return VarUintResult(value: bytes[offset] as UInt32, bytes: 1)
+    }
+    if cbCode == 1 && offset + 2 <= bytes.count {
+        return VarUintResult(value: rdpReadU16LE(bytes: bytes, offset: offset) as UInt32, bytes: 2)
+    }
+    if cbCode == 2 && offset + 4 <= bytes.count {
+        return VarUintResult(value: rdpReadU32LE(bytes: bytes, offset: offset), bytes: 4)
+    }
+    return VarUintResult(value: 0, bytes: 0)
+}
+
+// Reassembles multi-part DYNVC_DATA_FIRST + DYNVC_DATA messages on one dynamic channel.
+public struct DynvcParser {
+    private var assemblingChannel: UInt32
+    private var assemblingRemaining: Int
+    private var assemblingBuf: [UInt8]
+
+    public mutating func onMessage(msg: [UInt8]): Optional<DynvcEvent> {
+        if msg.count < 2 { return .None }
+        let hdr = msg[0]
+        let cmd = (hdr >> 4) & 0x0F
+        let sp = (hdr >> 2) & 0x03
+        let cbId = hdr & 0x03
+
+        if cmd == 5 {
+            // DYNVC_CAPS_VERSION response
+            if msg.count < 4 { return .None }
+            let ver = rdpReadU16LE(bytes: msg, offset: 2)
+            return .Some(.CapsResponse(ver))
+        }
+        if cmd == 1 {
+            // DYNVC_CREATE_RSP
+            let idPair = readDynvcVarUint(bytes: msg, offset: 1, cbCode: cbId)
+            if idPair.bytes == 0 || 1 + idPair.bytes + 4 > msg.count { return .None }
+            let status = rdpReadU32LE(bytes: msg, offset: 1 + idPair.bytes)
+            return .Some(.CreateResponse(idPair.value, status))
+        }
+        if cmd == 2 {
+            // DYNVC_DATA_FIRST
+            let idPair = readDynvcVarUint(bytes: msg, offset: 1, cbCode: cbId)
+            if idPair.bytes == 0 { return .None }
+            let lenOff = 1 + idPair.bytes
+            let lenPair = readDynvcVarUint(bytes: msg, offset: lenOff, cbCode: sp)
+            if lenPair.bytes == 0 { return .None }
+            let dataOff = lenOff + lenPair.bytes
+            let chunk = rdpSliceBytes(bytes: msg, start: dataOff, count: msg.count - dataOff)
+            let total = lenPair.value as Int
+            if chunk.count >= total {
+                &self.assemblingRemaining = 0
+                &self.assemblingBuf = []
+                return .Some(.Data(idPair.value, chunk))
+            }
+            &self.assemblingChannel = idPair.value
+            &self.assemblingRemaining = total - chunk.count
+            &self.assemblingBuf = chunk
+            return .None
+        }
+        if cmd == 3 {
+            // DYNVC_DATA
+            let idPair = readDynvcVarUint(bytes: msg, offset: 1, cbCode: cbId)
+            if idPair.bytes == 0 { return .None }
+            let dataOff = 1 + idPair.bytes
+            let chunk = rdpSliceBytes(bytes: msg, start: dataOff, count: msg.count - dataOff)
+            if self.assemblingRemaining > 0 && self.assemblingChannel == idPair.value {
+                rdpAppendBytes(out: &self.assemblingBuf, bytes: chunk)
+                if chunk.count >= self.assemblingRemaining {
+                    let complete = self.assemblingBuf
+                    &self.assemblingBuf = []
+                    &self.assemblingRemaining = 0
+                    return .Some(.Data(idPair.value, complete))
+                }
+                &self.assemblingRemaining = self.assemblingRemaining - chunk.count
+                return .None
+            }
+            return .Some(.Data(idPair.value, chunk))
+        }
+        if cmd == 4 {
+            // DYNVC_CLOSE
+            let idPair = readDynvcVarUint(bytes: msg, offset: 1, cbCode: cbId)
+            if idPair.bytes == 0 { return .None }
+            return .Some(.Close(idPair.value))
+        }
+        return .None
+    }
+}
+
+public func createDynvcParser(): DynvcParser {
+    return DynvcParser(assemblingChannel: 0, assemblingRemaining: 0, assemblingBuf: [])
+}
+
+// Wraps Server->Client EGFX PDU bytes in [MS-RDPEGFX] §2.2.1.1 ZGFX uncompressed framing.
+public func wrapZgfxUncompressed(payload: [UInt8]): [UInt8] {
+    if payload.count <= 65535 {
+        // ZGFX_SEGMENTED_SINGLE (0xE0) + flags (0x00 uncompressed)
+        var out: [UInt8] = [0xE0, 0x00]
+        rdpAppendBytes(out: &out, bytes: payload)
+        return out
+    }
+    // ZGFX_SEGMENTED_MULTIPART (0xE1) splitting into <= 65,534-byte uncompressed segments.
+    let segMax = 65534
+    let segCount = (payload.count + segMax - 1) / segMax
+    var out: [UInt8] = [0xE1]
+    rdpAppendU16LE(out: &out, value: segCount as UInt16)
+    rdpAppendU32LE(out: &out, value: payload.count as UInt32)
+    var off = 0
+    while off < payload.count {
+        var cnt = payload.count - off
+        if cnt > segMax { cnt = segMax }
+        rdpAppendU32LE(out: &out, value: (cnt + 1) as UInt32) // 1B flags + cnt bytes
+        &out.append(element: 0x00) // uncompressed
+        rdpAppendBytes(out: &out, bytes: rdpSliceBytes(bytes: payload, start: off, count: cnt))
+        off = off + cnt
+    }
+    return out
+}
+
+// Unwraps ZGFX uncompressed single/multipart frame (used by loopback tests).
+public func unwrapZgfxUncompressed(zgfx: [UInt8]): Optional<[UInt8]> {
+    if zgfx.count < 2 { return .None }
+    if zgfx[0] == 0xE0 {
+        if (zgfx[1] & 0x20) != 0 { return .None } // compressed not expected
+        return .Some(rdpSliceBytes(bytes: zgfx, start: 2, count: zgfx.count - 2))
+    }
+    if zgfx[0] == 0xE1 {
+        if zgfx.count < 7 { return .None }
+        let segCount = rdpReadU16LE(bytes: zgfx, offset: 1) as Int
+        var out: [UInt8] = []
+        var pos = 7
+        var i = 0
+        while i < segCount && pos + 5 <= zgfx.count {
+            let segLen = rdpReadU32LE(bytes: zgfx, offset: pos) as Int
+            pos = pos + 4
+            if segLen < 1 || pos + segLen > zgfx.count { return .None }
+            let flags = zgfx[pos]
+            if (flags & 0x20) != 0 { return .None }
+            rdpAppendBytes(out: &out, bytes: rdpSliceBytes(bytes: zgfx, start: pos + 1, count: segLen - 1))
+            pos = pos + segLen
+            i = i + 1
+        }
+        return .Some(out)
+    }
+    return .None
+}
+
+public struct EgfxSelectedCaps {
+    public let version: UInt32
+    public let flags: UInt32
+    public let avc420Supported: Bool
+}
+
+extension EgfxSelectedCaps: Equatable {}
+
+public struct EgfxFrameAck {
+    public let queueDepth: UInt32
+    public let frameId: UInt32
+    public let totalFramesDecoded: UInt32
+}
+
+extension EgfxFrameAck: Equatable {}
+
+public enum EgfxClientPdu {
+    CapsAdvertise(EgfxSelectedCaps),
+    FrameAck(EgfxFrameAck),
+    Other(UInt16),
+}
+
+extension EgfxClientPdu: Equatable {}
+
+private func isSupportedEgfxCapVersion(ver: UInt32): Bool {
+    return ver == rdpgfxCapVersion8 || ver == rdpgfxCapVersion81 ||
+        ver == rdpgfxCapVersion10 || ver == rdpgfxCapVersion102 ||
+        ver == rdpgfxCapVersion103 || ver == rdpgfxCapVersion104 ||
+        ver == rdpgfxCapVersion105 || ver == rdpgfxCapVersion106 ||
+        ver == rdpgfxCapVersion107
+}
+
+// Parses one or more concatenated Client->Server raw RDPGFX PDUs (no ZGFX wrapper).
+public func parseEgfxClientPdus(bytes: [UInt8]): [EgfxClientPdu] {
+    var out: [EgfxClientPdu] = []
+    var off = 0
+    while off + 8 <= bytes.count {
+        let cmdId = rdpReadU16LE(bytes: bytes, offset: off)
+        let pduLen = rdpReadU32LE(bytes: bytes, offset: off + 4) as Int
+        if pduLen < 8 || off + pduLen > bytes.count { break }
+
+        if cmdId == rdpgfxCmdCapsAdvertise && pduLen >= 10 {
+            let count = rdpReadU16LE(bytes: bytes, offset: off + 8) as Int
+            var pos = off + 10
+            let pduEnd = off + pduLen
+            var bestVer: UInt32 = 0
+            var bestFlags: UInt32 = 0
+            var bestAvc = false
+            var i = 0
+            while i < count && pos + 8 <= pduEnd {
+                let ver = rdpReadU32LE(bytes: bytes, offset: pos)
+                let dataLen = rdpReadU32LE(bytes: bytes, offset: pos + 4) as Int
+                if pos + 8 + dataLen > pduEnd { break }
+                if isSupportedEgfxCapVersion(ver: ver) {
+                    let flags: UInt32 = if dataLen >= 4 {
+                        rdpReadU32LE(bytes: bytes, offset: pos + 8)
+                    } else {
+                        0
+                    }
+                    let avcOk = if ver == rdpgfxCapVersion81 {
+                        (flags & rdpgfxCapsFlagAvc420Enabled) != 0
+                    } else if ver >= rdpgfxCapVersion10 {
+                        (flags & rdpgfxCapsFlagAvcDisabled) == 0
+                    } else {
+                        false
+                    }
+                    if bestVer == 0 || (avcOk && !bestAvc) || (avcOk == bestAvc && ver > bestVer) {
+                        bestVer = ver
+                        bestFlags = flags
+                        bestAvc = avcOk
+                    }
+                }
+                pos = pos + 8 + dataLen
+                i = i + 1
+            }
+            if bestVer == 0 {
+                bestVer = rdpgfxCapVersion8
+            }
+            &out.append(element: .CapsAdvertise(EgfxSelectedCaps(
+                version: bestVer, flags: bestFlags, avc420Supported: bestAvc)))
+        } else if cmdId == rdpgfxCmdFrameAck && pduLen >= 20 {
+            let qd = rdpReadU32LE(bytes: bytes, offset: off + 8)
+            let fid = rdpReadU32LE(bytes: bytes, offset: off + 12)
+            let total = rdpReadU32LE(bytes: bytes, offset: off + 16)
+            &out.append(element: .FrameAck(EgfxFrameAck(queueDepth: qd, frameId: fid, totalFramesDecoded: total)))
+        } else {
+            &out.append(element: .Other(cmdId))
+        }
+        off = off + pduLen
+    }
+    return out
+}
+
+private func appendEgfxHeader(out: inout [UInt8], cmdId: UInt16, pduLength: Int) {
+    rdpAppendU16LE(out: &out, value: cmdId)
+    rdpAppendU16LE(out: &out, value: 0) // flags
+    rdpAppendU32LE(out: &out, value: pduLength as UInt32)
+}
+
+// Builds ZGFX-wrapped RDPGFX_CAPS_CONFIRM + RESET_GRAPHICS + CREATE_SURFACE + MAP_SURFACE_TO_OUTPUT.
+public func buildEgfxInitSequence(caps: EgfxSelectedCaps, width: UInt32, height: UInt32): [UInt8] {
+    var stream: [UInt8] = []
+
+    // 1. RDPGFX_CAPS_CONFIRM_PDU (0x0013): 8B header + 4B version + 4B capsDataLen(4) + 4B flags = 20B.
+    appendEgfxHeader(out: &stream, cmdId: rdpgfxCmdCapsConfirm, pduLength: 20)
+    rdpAppendU32LE(out: &stream, value: caps.version)
+    rdpAppendU32LE(out: &stream, value: 4)
+    let confirmFlags: UInt32 = if caps.version == rdpgfxCapVersion81 && caps.avc420Supported {
+        rdpgfxCapsFlagAvc420Enabled
+    } else {
+        0
+    }
+    rdpAppendU32LE(out: &stream, value: confirmFlags)
+
+    // 2. RDPGFX_RESET_GRAPHICS_PDU (0x000E): must be exactly 340 bytes ([MS-RDPEGFX] §2.2.2.16).
+    appendEgfxHeader(out: &stream, cmdId: rdpgfxCmdResetGraphics, pduLength: 340)
+    rdpAppendU32LE(out: &stream, value: width)
+    rdpAppendU32LE(out: &stream, value: height)
+    rdpAppendU32LE(out: &stream, value: 1) // monitorCount
+    // MONITOR_DEF (20 bytes): left, top, right, bottom, flags(MONITOR_PRIMARY=1)
+    rdpAppendI32LE(out: &stream, value: 0)
+    rdpAppendI32LE(out: &stream, value: 0)
+    rdpAppendI32LE(out: &stream, value: (width - 1) as Int32)
+    rdpAppendI32LE(out: &stream, value: (height - 1) as Int32)
+    rdpAppendU32LE(out: &stream, value: 1)
+    rdpAppendZeros(out: &stream, count: 300)
+
+    // 3. RDPGFX_CREATE_SURFACE_PDU (0x0009): 8B header + 2B id + 2B w + 2B h + 1B pixFmt = 15B.
+    appendEgfxHeader(out: &stream, cmdId: rdpgfxCmdCreateSurface, pduLength: 15)
+    rdpAppendU16LE(out: &stream, value: 0)
+    rdpAppendU16LE(out: &stream, value: width as UInt16)
+    rdpAppendU16LE(out: &stream, value: height as UInt16)
+    &stream.append(element: rdpgfxPixelFormatXrgb8888)
+
+    // 4. RDPGFX_MAP_SURFACE_TO_OUTPUT_PDU (0x000F): 8B header + 2B id + 2B res + 4B ox + 4B oy = 20B.
+    appendEgfxHeader(out: &stream, cmdId: rdpgfxCmdMapSurfaceToOutput, pduLength: 20)
+    rdpAppendU16LE(out: &stream, value: 0)
+    rdpAppendU16LE(out: &stream, value: 0)
+    rdpAppendU32LE(out: &stream, value: 0)
+    rdpAppendU32LE(out: &stream, value: 0)
+
+    return wrapZgfxUncompressed(payload: stream)
+}
+
+// Builds ZGFX-wrapped START_FRAME + WIRE_TO_SURFACE_1 (AVC420 H.264 Annex-B) + END_FRAME.
+public func buildEgfxAvc420Frame(frameId: UInt32, timestampMs: UInt32, width: UInt16,
+    height: UInt16, annexbH264: [UInt8]): [UInt8] {
+    var stream: [UInt8] = []
+
+    // 1. RDPGFX_START_FRAME_PDU (16 bytes).
+    appendEgfxHeader(out: &stream, cmdId: rdpgfxCmdStartFrame, pduLength: 16)
+    rdpAppendU32LE(out: &stream, value: timestampMs)
+    rdpAppendU32LE(out: &stream, value: frameId)
+
+    // 2. RDPGFX_WIRE_TO_SURFACE_PDU_1 with RDPGFX_AVC420_BITMAP_STREAM.
+    // AVC420 meta = numRegionRects(4) + regionRect(8) + quantQuality(2) = 14 bytes.
+    let bitmapDataLen = 14 + annexbH264.count
+    let wtsLen = 8 + 2 + 2 + 1 + 8 + 4 + bitmapDataLen
+    appendEgfxHeader(out: &stream, cmdId: rdpgfxCmdWireToSurface1, pduLength: wtsLen)
+    rdpAppendU16LE(out: &stream, value: 0)                // surfaceId
+    rdpAppendU16LE(out: &stream, value: rdpgfxCodecAvc420)
+    &stream.append(element: rdpgfxPixelFormatXrgb8888)
+    rdpAppendU16LE(out: &stream, value: 0)                // destRect.left
+    rdpAppendU16LE(out: &stream, value: 0)                // destRect.top
+    rdpAppendU16LE(out: &stream, value: width)            // destRect.right
+    rdpAppendU16LE(out: &stream, value: height)           // destRect.bottom
+    rdpAppendU32LE(out: &stream, value: bitmapDataLen as UInt32)
+    // RDPGFX_AVC420_METABLOCK
+    rdpAppendU32LE(out: &stream, value: 1)                // numRegionRects = 1
+    rdpAppendU16LE(out: &stream, value: 0)                // regionRect.left
+    rdpAppendU16LE(out: &stream, value: 0)                // regionRect.top
+    rdpAppendU16LE(out: &stream, value: width)            // regionRect.right
+    rdpAppendU16LE(out: &stream, value: height)           // regionRect.bottom
+    &stream.append(element: 22)                           // qpVal (0..51)
+    &stream.append(element: 100)                          // qualityVal (0..100)
+    rdpAppendBytes(out: &stream, bytes: annexbH264)
+
+    // 3. RDPGFX_END_FRAME_PDU (12 bytes).
+    appendEgfxHeader(out: &stream, cmdId: rdpgfxCmdEndFrame, pduLength: 12)
+    rdpAppendU32LE(out: &stream, value: frameId)
+
+    return wrapZgfxUncompressed(payload: stream)
+}
