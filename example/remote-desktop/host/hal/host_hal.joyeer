@@ -205,7 +205,7 @@ public struct MacHostControlHandle {
     }
 
     public borrowing func pollEncodedFrame(timeoutMillis: Int32,
-        maxFrameBytes: Int = 524288): Result<Optional<HostEncodedFrame>, HostHalError> {
+        maxFrameBytes: Int = 2097152): Result<Optional<HostEncodedFrame>, HostHalError> {
         var meta = makeZeroBuffer(count: 24)
         var bytes = makeZeroBuffer(count: maxFrameBytes)
         let rc = nativeHostPollEncodedFrame(handle: self.handle, timeoutMs: timeoutMillis,

@@ -319,6 +319,14 @@ macOS Host                                          Windows Client
 
 ## Progress log
 
+- 2026-12-07: Verified live Windows 11 `mstsc.exe` -> macOS ARM64 RDP streaming
+  over LAN (`2880x1800` HiDPI, TLS 1.2/1.3, `[MS-RDPEGFX]` AVC420 hardware
+  VideoToolbox H.264, native hardware cursor, and mouse/keyboard control). Fixed
+  ZGFX `PACKET_COMPR_TYPE_RDP8` (`0x04`) uncompressed framing, separate EGFX
+  init packets, packed `START_FRAME` timestamps, X.509 v3 `serverAuth`
+  extensions, cached-frame IDR on static desktops, 2 MiB frame buffer,
+  `ScreenCaptureKit` aspect-fit `destinationRect` inverse mouse mapping, and
+  `CAPSTYPE_LARGE_POINTER` HiDPI cursor scaling.
 - 2026-12-06: Added v1 macOS RDP Server (`example/remote-desktop/rdp/`:
   OpenSSL 3 STARTTLS transport `remote_desktop.rdp.tls`, pure-Joyeer
   `[MS-RDPBCGR]` + `[MS-RDPEDYC]` + `[MS-RDPEGFX]` AVC420 wire stack

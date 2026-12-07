@@ -186,7 +186,13 @@ public func buildDemandActivePdu(userId: UInt16, width: UInt16, height: UInt16):
     appendCapSet(out: &caps, capType: 26, body: mf)
     capCount = capCount + 1
 
-    // 10. CAPSTYPE_SURFACE_COMMANDS (28), 8-byte body
+    // 10. CAPSTYPE_LARGE_POINTER (27), 2-byte body: LARGE_POINTER_FLAG_96x96 (0x0001)
+    var lp: [UInt8] = []
+    rdpAppendU16LE(out: &lp, value: 0x0001)
+    appendCapSet(out: &caps, capType: 27, body: lp)
+    capCount = capCount + 1
+
+    // 11. CAPSTYPE_SURFACE_COMMANDS (28), 8-byte body
     var sc: [UInt8] = []
     // SURFCMDS_SETSURFACEBITS (0x02) | FRAMEMARKER (0x10) | STREAMSURFACEBITS (0x40)
     rdpAppendU32LE(out: &sc, value: 0x00000052)
@@ -194,7 +200,14 @@ public func buildDemandActivePdu(userId: UInt16, width: UInt16, height: UInt16):
     appendCapSet(out: &caps, capType: 28, body: sc)
     capCount = capCount + 1
 
-    // 11. CAPSTYPE_BITMAPCODECS (29), 1-byte body (0 extra codecs; EGFX runs on drdynvc)
+    // 11. CAPSTYPE_FONT (14), 4-byte body
+    var fnt: [UInt8] = []
+    rdpAppendU16LE(out: &fnt, value: 1) // FONTSUPPORT_FONTLIST
+    rdpAppendU16LE(out: &fnt, value: 0)
+    appendCapSet(out: &caps, capType: 14, body: fnt)
+    capCount = capCount + 1
+
+    // 12. CAPSTYPE_BITMAPCODECS (29), 1-byte body (0 extra codecs; EGFX runs on drdynvc)
     var bc: [UInt8] = [0]
     appendCapSet(out: &caps, capType: 29, body: bc)
     capCount = capCount + 1
@@ -315,13 +328,13 @@ public func buildFastPathSetSurfaceBitsBgra(left: UInt16, top: UInt16, width: UI
     return buildFastPathOutputUpdate(updateCode: 0x04, updateData: data)
 }
 
-// Fast-Path New Pointer Update (0x0B): sends RGBA8 cursor as 32bpp BGRA bottom-up
-// XOR bitmap + 1bpp AND mask for native zero-lag Windows hardware cursor rendering.
+// Fast-Path New Pointer Update (0x0B): sends RGBA8 cursor (<= 60x60 via CAPSTYPE_LARGE_POINTER)
+// as 32bpp BGRA bottom-up XOR bitmap + 1bpp AND mask for native zero-lag Windows HiDPI cursor.
 public func buildFastPathNewPointer(cacheIndex: UInt16, width: UInt16, height: UInt16,
     hotspotX: UInt16, hotspotY: UInt16, rgba: [UInt8]): [UInt8] {
     let w = width as Int
     let h = height as Int
-    if w <= 0 || h <= 0 || rgba.count != w * h * 4 {
+    if w <= 0 || h <= 0 || w > 60 || h > 60 || rgba.count != w * h * 4 {
         return buildFastPathOutputUpdate(updateCode: 0x05, updateData: []) // PTR_NULL
     }
     var xorMask: [UInt8] = []

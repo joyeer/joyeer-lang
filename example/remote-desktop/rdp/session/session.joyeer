@@ -60,6 +60,10 @@ private func nowNs(): Int {
     }
 }
 
+private func rdpLog(msg: String) {
+    let _w = writeStderr(contents: "[rdp-server] " + msg + "\n")
+}
+
 private func writeAllBatch(conn: RdpTlsConnection, packets: [[UInt8]]): Bool {
     var i = 0
     while i < packets.count {
@@ -258,25 +262,30 @@ private func injectRdpInputEvents(
 
 // Runs one complete Windows mstsc.exe RDP session from X.224 through live streaming.
 public func serveRdpSession(conn: consuming RdpTlsConnection, options: RdpServerOptions): RdpSessionStats {
+    rdpLog(msg: "stage 1: reading X.224 Connection Request")
     // --- Stage 1: X.224 Connection Request / Confirm + TLS Upgrade ---
     let x224Req = match readNextRdpPacket(conn: conn, timeoutMillis: 10000) {
         .Tpkt(body) => match parseX224ConnectionRequest(tpktPayload: body) {
             .Ok(req) => req,
             .Err(_) => {
+                rdpLog(msg: "stage 1 failed: invalid X.224 CR (len=\(decimalString(value: body.count)))")
                 consume conn.close()
                 return RdpSessionStats(handshakeOk: false, egfxActive: false,
                     framesSent: 0, framesAcked: 0, inputEventsHandled: 0)
             },
         },
         _ => {
+            rdpLog(msg: "stage 1 failed: timeout/closed reading X.224 CR")
             consume conn.close()
             return RdpSessionStats(handshakeOk: false, egfxActive: false,
                 framesSent: 0, framesAcked: 0, inputEventsHandled: 0)
         },
     }
+    rdpLog(msg: "stage 1: X.224 CR hasNegReq=\(if x224Req.hasNegReq { "true" } else { "false" }) protos=\(decimalString(value: x224Req.requestedProtocols as Int)) flags=\(decimalString(value: x224Req.negFlags as Int))")
 
     let useTls = (x224Req.requestedProtocols & rdpProtocolSsl) != 0
     if !useTls {
+        rdpLog(msg: "stage 1 rejected: client did not offer PROTOCOL_SSL")
         let _fail = conn.writeAll(bytes: buildX224NegotiationFailure(
             failureCode: rdpNegFailSslRequiredByServer))
         consume conn.close()
@@ -288,6 +297,7 @@ public func serveRdpSession(conn: consuming RdpTlsConnection, options: RdpServer
     match conn.writeAll(bytes: x224Confirm) {
         .Ok(_) => { },
         .Err(_) => {
+            rdpLog(msg: "stage 1 failed: write X.224 CC error")
             consume conn.close()
             return RdpSessionStats(handshakeOk: false, egfxActive: false,
                 framesSent: 0, framesAcked: 0, inputEventsHandled: 0)
@@ -295,9 +305,9 @@ public func serveRdpSession(conn: consuming RdpTlsConnection, options: RdpServer
     }
 
     match conn.upgradeTlsServer(certPath: options.certPath, keyPath: options.keyPath) {
-        .Ok(_) => { },
+        .Ok(_) => { rdpLog(msg: "stage 1: TLS handshake succeeded") },
         .Err(_) => {
-            print(value: "rdp-server: TLS handshake failed")
+            rdpLog(msg: "stage 1 failed: TLS handshake failed")
             consume conn.close()
             return RdpSessionStats(handshakeOk: false, egfxActive: false,
                 framesSent: 0, framesAcked: 0, inputEventsHandled: 0)
@@ -308,6 +318,7 @@ public func serveRdpSession(conn: consuming RdpTlsConnection, options: RdpServer
     let clientSettings = match readNextRdpPacket(conn: conn, timeoutMillis: 10000) {
         .Tpkt(body) => {
             if body.count < 4 {
+                rdpLog(msg: "stage 2 failed: short MCS CI body")
                 consume conn.close()
                 return RdpSessionStats(handshakeOk: false, egfxActive: false,
                     framesSent: 0, framesAcked: 0, inputEventsHandled: 0)
@@ -316,6 +327,7 @@ public func serveRdpSession(conn: consuming RdpTlsConnection, options: RdpServer
             match parseMcsConnectInitial(mcsBytes: mcsBytes) {
                 .Ok(cs) => cs,
                 .Err(_) => {
+                    rdpLog(msg: "stage 2 failed: parseMcsConnectInitial error (len=\(decimalString(value: mcsBytes.count)))")
                     consume conn.close()
                     return RdpSessionStats(handshakeOk: false, egfxActive: false,
                         framesSent: 0, framesAcked: 0, inputEventsHandled: 0)
@@ -323,11 +335,13 @@ public func serveRdpSession(conn: consuming RdpTlsConnection, options: RdpServer
             }
         },
         _ => {
+            rdpLog(msg: "stage 2 failed: timeout/closed reading MCS CI")
             consume conn.close()
             return RdpSessionStats(handshakeOk: false, egfxActive: false,
                 framesSent: 0, framesAcked: 0, inputEventsHandled: 0)
         },
     }
+    rdpLog(msg: "stage 2: MCS CI \(decimalString(value: clientSettings.desktopWidth as Int))x\(decimalString(value: clientSettings.desktopHeight as Int)) scale=\(decimalString(value: clientSettings.desktopScaleFactor as Int)) channels=\(decimalString(value: clientSettings.channelNames.count))")
 
     // Assign static virtual channel IDs starting at 1004, locate drdynvc.
     var staticChannelIds: [UInt16] = []
@@ -439,13 +453,14 @@ public func serveRdpSession(conn: consuming RdpTlsConnection, options: RdpServer
     }
 
     if !finalized {
+        rdpLog(msg: "stage 3-6 failed before finalization (joins=\(decimalString(value: joinedCount)), clientInfo=\(if gotClientInfo { "yes" } else { "no" }), confirmActive=\(if gotConfirmActive { "yes" } else { "no" }))")
         consume conn.close()
         return RdpSessionStats(handshakeOk: false, egfxActive: false,
             framesSent: 0, framesAcked: 0, inputEventsHandled: 0)
     }
 
     let _joinedOk = joinedCount >= expectedJoins
-    print(value: "rdp-server: session finalized (\(decimalString(value: deskW as Int))x\(decimalString(value: deskH as Int)), drdynvc=\(decimalString(value: drdynvcChannelId as Int)))")
+    rdpLog(msg: "session finalized (\(decimalString(value: deskW as Int))x\(decimalString(value: deskH as Int)), drdynvc=\(decimalString(value: drdynvcChannelId as Int)))")
 
     // Initiate [MS-RDPEDYC] DYNVC Capabilities + Open Microsoft::Windows::RDS::Graphics (EGFX).
     if drdynvcChannelId != 0 {
@@ -479,7 +494,7 @@ public func serveRdpSession(conn: consuming RdpTlsConnection, options: RdpServer
                 deskH: deskH)
         },
         .Err(_) => {
-            print(value: "rdp-server: failed to initialize macOS capture/VideoToolbox HAL")
+            rdpLog(msg: "failed to initialize macOS capture/VideoToolbox HAL")
             consume conn.close()
             return RdpSessionStats(handshakeOk: true, egfxActive: false,
                 framesSent: 0, framesAcked: 0, inputEventsHandled: 0)
@@ -497,9 +512,9 @@ private func runLiveRdpLoop(
     deskH: UInt16): RdpSessionStats {
     let control = hostSession.controlHandle()
     match hostSession.startCapture() {
-        .Ok(_) => { },
+        .Ok(_) => { rdpLog(msg: "ScreenCaptureKit capture started") },
         .Err(_) => {
-            print(value: "rdp-server: ScreenCaptureKit startCapture failed (grant Screen Recording permission in System Settings)")
+            rdpLog(msg: "ScreenCaptureKit startCapture failed (grant Screen Recording permission in System Settings)")
             consume conn.close()
             consume hostSession.close()
             return RdpSessionStats(handshakeOk: true, egfxActive: false,
@@ -552,6 +567,7 @@ private func runLiveRdpLoop(
             match readNextRdpPacket(conn: conn, timeoutMillis: 0) {
                 .TimedOut => { break },
                 .Closed => {
+                    rdpLog(msg: "live loop exit: TCP/TLS connection closed by peer")
                     running = false
                     break
                 },
@@ -569,7 +585,10 @@ private func runLiveRdpLoop(
                         let mcsBytes = rdpSliceBytes(bytes: body, start: 3, count: body.count - 3)
                         match parseMcsPdu(mcsBytes: mcsBytes) {
                             .Ok(pdu) => match pdu {
-                                .Disconnect => { running = false },
+                                .Disconnect => {
+                                    rdpLog(msg: "live loop exit: MCS DisconnectProviderUltimatum")
+                                    running = false
+                                },
                                 .SendDataRequest(_, chId, payload) => {
                                     if chId == mcsIoChannelId && payload.count >= 18 {
                                         let pduType2 = payload[14]
@@ -586,6 +605,7 @@ private func runLiveRdpLoop(
                                         } else if pduType2 == pduType2RefreshRect {
                                             let _idr = control.requestIdr()
                                         } else if pduType2 == pduType2ShutdownRequest {
+                                            rdpLog(msg: "live loop exit: ShutdownRequest")
                                             running = false
                                         }
                                     } else if drdynvcChannelId != 0 && chId == drdynvcChannelId {
@@ -618,20 +638,28 @@ private func runLiveRdpLoop(
                                                                 while ei < egfxPdus.count && running {
                                                                     match egfxPdus[ei] {
                                                                         .CapsAdvertise(caps) => {
-                                                                            let initZgfx = buildEgfxInitSequence(
+                                                                            let initZgfxList = buildEgfxInitPackets(
                                                                                 caps: caps,
                                                                                 width: deskW as UInt32,
                                                                                 height: deskH as UInt32)
-                                                                            let pkts = buildDynvcDataPackets(
-                                                                                userId: userChannelId,
-                                                                                drdynvcChannelId: drdynvcChannelId,
-                                                                                dynChannelId: gfxDynChannelId,
-                                                                                payload: initZgfx)
-                                                                            if writeAllBatch(conn: conn, packets: pkts) {
+                                                                            var initOk = true
+                                                                            var zi = 0
+                                                                            while zi < initZgfxList.count && initOk {
+                                                                                let pkts = buildDynvcDataPackets(
+                                                                                    userId: userChannelId,
+                                                                                    drdynvcChannelId: drdynvcChannelId,
+                                                                                    dynChannelId: gfxDynChannelId,
+                                                                                    payload: initZgfxList[zi])
+                                                                                if !writeAllBatch(conn: conn, packets: pkts) {
+                                                                                    initOk = false
+                                                                                }
+                                                                                zi = zi + 1
+                                                                            }
+                                                                            if initOk {
                                                                                 egfxReady = true
                                                                                 egfxAvc420 = caps.avc420Supported
                                                                                 let _idr = control.requestIdr()
-                                                                                print(value: "rdp-server: EGFX active (avc420=\(if egfxAvc420 { "true" } else { "false" }))")
+                                                                                rdpLog(msg: "EGFX active (ver=\(decimalString(value: caps.version as Int)) flags=\(decimalString(value: caps.flags as Int)) avc420=\(if egfxAvc420 { "true" } else { "false" }))")
                                                                             } else {
                                                                                 running = false
                                                                             }
@@ -696,7 +724,11 @@ private func runLiveRdpLoop(
                                 payload: egfxZgfx)
                             if writeAllBatch(conn: conn, packets: pkts) {
                                 framesSent = framesSent + 1
+                                if framesSent <= 5 {
+                                    rdpLog(msg: "sent EGFX AVC420 frame #\(decimalString(value: framesSent)) (key=\(if frame.keyframe { "1" } else { "0" }), h264=\(decimalString(value: frame.bytes.count))B, pkts=\(decimalString(value: pkts.count)))")
+                                }
                             } else {
+                                rdpLog(msg: "live loop exit: writeAllBatch failed sending video frame")
                                 running = false
                             }
                         } else {
@@ -725,6 +757,7 @@ private func runLiveRdpLoop(
                             hotspotX: cur.hotspotX,
                             hotspotY: cur.hotspotY,
                             rgba: cur.rgba)
+                        rdpLog(msg: "sending FastPath PTR_NEW (\(decimalString(value: cur.width as Int))x\(decimalString(value: cur.height as Int)), \(decimalString(value: ptrPkt.count))B)")
                         let _w = conn.writeAll(bytes: ptrPkt)
                     },
                     .None => { },

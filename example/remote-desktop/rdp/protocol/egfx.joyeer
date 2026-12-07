@@ -253,11 +253,12 @@ public func createDynvcParser(): DynvcParser {
     return DynvcParser(assemblingChannel: 0, assemblingRemaining: 0, assemblingBuf: [])
 }
 
-// Wraps Server->Client EGFX PDU bytes in [MS-RDPEGFX] §2.2.1.1 ZGFX uncompressed framing.
+// Wraps Server->Client EGFX PDU bytes in [MS-RDPEGFX] §2.2.1.1 / §2.2.5.3 ZGFX
+// uncompressed framing using PACKET_COMPR_TYPE_RDP8 (0x04, PACKET_COMPRESSED = 0).
 public func wrapZgfxUncompressed(payload: [UInt8]): [UInt8] {
     if payload.count <= 65535 {
-        // ZGFX_SEGMENTED_SINGLE (0xE0) + flags (0x00 uncompressed)
-        var out: [UInt8] = [0xE0, 0x00]
+        // ZGFX_SEGMENTED_SINGLE (0xE0) + PACKET_COMPR_TYPE_RDP8 (0x04, uncompressed)
+        var out: [UInt8] = [0xE0, 0x04]
         rdpAppendBytes(out: &out, bytes: payload)
         return out
     }
@@ -272,7 +273,7 @@ public func wrapZgfxUncompressed(payload: [UInt8]): [UInt8] {
         var cnt = payload.count - off
         if cnt > segMax { cnt = segMax }
         rdpAppendU32LE(out: &out, value: (cnt + 1) as UInt32) // 1B flags + cnt bytes
-        &out.append(element: 0x00) // uncompressed
+        &out.append(element: 0x04) // PACKET_COMPR_TYPE_RDP8 uncompressed
         rdpAppendBytes(out: &out, bytes: rdpSliceBytes(bytes: payload, start: off, count: cnt))
         off = off + cnt
     }
@@ -406,6 +407,52 @@ private func appendEgfxHeader(out: inout [UInt8], cmdId: UInt16, pduLength: Int)
     rdpAppendU32LE(out: &out, value: pduLength as UInt32)
 }
 
+// Builds separate ZGFX-wrapped EGFX init packets:
+// 1. CAPS_CONFIRM, 2. RESET_GRAPHICS, 3. CREATE_SURFACE + MAP_SURFACE_TO_OUTPUT.
+public func buildEgfxInitPackets(caps: EgfxSelectedCaps, width: UInt32, height: UInt32): [[UInt8]] {
+    var capsPdu: [UInt8] = []
+    appendEgfxHeader(out: &capsPdu, cmdId: rdpgfxCmdCapsConfirm, pduLength: 20)
+    rdpAppendU32LE(out: &capsPdu, value: caps.version)
+    rdpAppendU32LE(out: &capsPdu, value: 4)
+    let confirmFlags: UInt32 = if caps.version == rdpgfxCapVersion81 && caps.avc420Supported {
+        rdpgfxCapsFlagAvc420Enabled
+    } else {
+        caps.flags & 0x00000002 // preserve SMALL_CACHE if requested
+    }
+    rdpAppendU32LE(out: &capsPdu, value: confirmFlags)
+
+    var resetPdu: [UInt8] = []
+    appendEgfxHeader(out: &resetPdu, cmdId: rdpgfxCmdResetGraphics, pduLength: 340)
+    rdpAppendU32LE(out: &resetPdu, value: width)
+    rdpAppendU32LE(out: &resetPdu, value: height)
+    rdpAppendU32LE(out: &resetPdu, value: 1) // monitorCount
+    rdpAppendI32LE(out: &resetPdu, value: 0)
+    rdpAppendI32LE(out: &resetPdu, value: 0)
+    rdpAppendI32LE(out: &resetPdu, value: (width - 1) as Int32)
+    rdpAppendI32LE(out: &resetPdu, value: (height - 1) as Int32)
+    rdpAppendU32LE(out: &resetPdu, value: 1)
+    rdpAppendZeros(out: &resetPdu, count: 300)
+
+    var surfPdus: [UInt8] = []
+    appendEgfxHeader(out: &surfPdus, cmdId: rdpgfxCmdCreateSurface, pduLength: 15)
+    rdpAppendU16LE(out: &surfPdus, value: 0)
+    rdpAppendU16LE(out: &surfPdus, value: width as UInt16)
+    rdpAppendU16LE(out: &surfPdus, value: height as UInt16)
+    &surfPdus.append(element: rdpgfxPixelFormatXrgb8888)
+
+    appendEgfxHeader(out: &surfPdus, cmdId: rdpgfxCmdMapSurfaceToOutput, pduLength: 20)
+    rdpAppendU16LE(out: &surfPdus, value: 0)
+    rdpAppendU16LE(out: &surfPdus, value: 0)
+    rdpAppendU32LE(out: &surfPdus, value: 0)
+    rdpAppendU32LE(out: &surfPdus, value: 0)
+
+    return [
+        wrapZgfxUncompressed(payload: capsPdu),
+        wrapZgfxUncompressed(payload: resetPdu),
+        wrapZgfxUncompressed(payload: surfPdus),
+    ]
+}
+
 // Builds ZGFX-wrapped RDPGFX_CAPS_CONFIRM + RESET_GRAPHICS + CREATE_SURFACE + MAP_SURFACE_TO_OUTPUT.
 public func buildEgfxInitSequence(caps: EgfxSelectedCaps, width: UInt32, height: UInt32): [UInt8] {
     var stream: [UInt8] = []
@@ -457,8 +504,16 @@ public func buildEgfxAvc420Frame(frameId: UInt32, timestampMs: UInt32, width: UI
     var stream: [UInt8] = []
 
     // 1. RDPGFX_START_FRAME_PDU (16 bytes).
+    // [MS-RDPEGFX] §2.2.2.11: timestamp is a packed UTC bitfield (ms:10, s:6, m:6, h:10)
+    // or 0 when unavailable; pack monotonic ms cleanly into valid bit ranges.
+    let ms = timestampMs % 1000
+    let totalSec = timestampMs / 1000
+    let sec = totalSec % 60
+    let min = (totalSec / 60) % 60
+    let hr = (totalSec / 3600) % 24
+    let packedTs: UInt32 = ms | (sec << 10) | (min << 16) | (hr << 22)
     appendEgfxHeader(out: &stream, cmdId: rdpgfxCmdStartFrame, pduLength: 16)
-    rdpAppendU32LE(out: &stream, value: timestampMs)
+    rdpAppendU32LE(out: &stream, value: packedTs)
     rdpAppendU32LE(out: &stream, value: frameId)
 
     // 2. RDPGFX_WIRE_TO_SURFACE_PDU_1 with RDPGFX_AVC420_BITMAP_STREAM.

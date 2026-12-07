@@ -208,6 +208,23 @@ static SSL_CTX* get_or_create_default_server_ctx(void) {
     X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const unsigned char*)hostname, -1, -1, 0);
     X509_set_issuer_name(x509, name);
 
+    // Add X.509 v3 extensions expected by Windows Schannel / mstsc.exe.
+    X509V3_CTX v3ctx;
+    X509V3_set_ctx_nodb(&v3ctx);
+    X509V3_set_ctx(&v3ctx, x509, x509, NULL, NULL, 0);
+    const char* ext_specs[3][2] = {
+        {"basicConstraints", "CA:FALSE"},
+        {"keyUsage", "digitalSignature,keyEncipherment"},
+        {"extendedKeyUsage", "serverAuth"},
+    };
+    for (int i = 0; i < 3; ++i) {
+        X509_EXTENSION* ext = X509V3_EXT_conf_nid(NULL, &v3ctx, OBJ_txt2nid(ext_specs[i][0]), ext_specs[i][1]);
+        if (ext != NULL) {
+            X509_add_ext(x509, ext, -1);
+            X509_EXTENSION_free(ext);
+        }
+    }
+
     if (X509_sign(x509, pkey, EVP_sha256()) == 0 ||
         SSL_CTX_use_certificate(ctx, x509) != 1 ||
         SSL_CTX_use_PrivateKey(ctx, pkey) != 1 ||
@@ -472,6 +489,9 @@ int32_t joyeer_rdp_upgrade_tls_server(
     SSL_set_fd(ssl, c->fd);
 
     if (!run_ssl_handshake_with_timeout(ssl, c->fd, true, 10000)) {
+        fprintf(stderr, "[rdp-tls] SSL_accept failed:\n");
+        ERR_print_errors_fp(stderr);
+        fflush(stderr);
         SSL_free(ssl);
         SSL_CTX_free(ctx);
         release_conn(c);

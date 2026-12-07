@@ -13,11 +13,13 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <math.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
@@ -25,7 +27,25 @@
 
 #define RD_HOST_MAX_SESSIONS 16u
 #define RD_HOST_QUEUE_CAP 3u
-#define RD_HOST_MAX_CURSOR_DIM 64u
+// Keep cursors <= 60x60 so 32bpp BGRA + 1bpp AND stays under RDP Fast-Path 16,383B limit
+// while supporting HiDPI (e.g. 200% Windows scaling via CAPSTYPE_LARGE_POINTER 96x96).
+#define RD_HOST_MAX_CURSOR_DIM 60u
+
+static CGRect rd_compute_aspect_fit_rect(CGRect display_bounds, uint32_t out_w, uint32_t out_h) {
+    double bw = display_bounds.size.width;
+    double bh = display_bounds.size.height;
+    if (bw <= 0.0 || bh <= 0.0 || out_w == 0u || out_h == 0u) {
+        return CGRectMake(0.0, 0.0, (double)out_w, (double)out_h);
+    }
+    double sx = (double)out_w / bw;
+    double sy = (double)out_h / bh;
+    double scale = (sx < sy) ? sx : sy;
+    double rw = bw * scale;
+    double rh = bh * scale;
+    double rx = ((double)out_w - rw) * 0.5;
+    double ry = ((double)out_h - rh) * 0.5;
+    return CGRectMake(rx, ry, rw, rh);
+}
 
 static inline void rd_write_u16_le(uint8_t* dst, uint16_t v) {
     dst[0] = (uint8_t)(v & 0xFFu);
@@ -96,6 +116,10 @@ typedef struct RdHostSession {
     id virtual_display;
     CGDirectDisplayID target_display_id;
 
+    // Last captured CVPixelBufferRef so an on-demand IDR can be encoded immediately
+    // even when the macOS screen is static and ScreenCaptureKit is idle.
+    CVPixelBufferRef last_pixel_buffer;
+
     // Bounded ring queue of Annex-B encoded frames.
     RdEncodedFrameItem queue[RD_HOST_QUEUE_CAP];
     uint32_t queue_head;
@@ -137,6 +161,10 @@ static void rd_release_session(RdHostSession* s) {
         if (s->capture_queue != NULL) {
             dispatch_release(s->capture_queue);
             s->capture_queue = NULL;
+        }
+        if (s->last_pixel_buffer != NULL) {
+            CVPixelBufferRelease(s->last_pixel_buffer);
+            s->last_pixel_buffer = NULL;
         }
         for (uint32_t i = 0; i < RD_HOST_QUEUE_CAP; ++i) {
             rd_free_queue_item(&s->queue[i]);
@@ -227,7 +255,13 @@ static void rd_vt_output_callback(
     (void)info_flags;
     RdHostSession* s = (RdHostSession*)output_callback_ref_con;
     uint64_t capture_ts_ns = (uint64_t)(uintptr_t)source_frame_ref_con;
-    if (s == NULL || status != noErr || sample_buffer == NULL) return;
+    if (s == NULL) return;
+    if (status != noErr || sample_buffer == NULL) {
+        fprintf(stderr, "[rd-host-hal] VT output callback error: status=%d sample=%p\n",
+                (int)status, (void*)sample_buffer);
+        fflush(stderr);
+        return;
+    }
     if (!CMSampleBufferDataIsReady(sample_buffer)) return;
 
     bool keyframe = rd_is_keyframe_sample(sample_buffer);
@@ -340,6 +374,12 @@ static void rd_vt_output_callback(
     item.capture_ts_ns = capture_ts_ns;
     item.bytes = out_buf;
     item.length = out_len;
+    if (s->frame_counter <= 5u) {
+        fprintf(stderr, "[rd-host-hal] VT encoded frame #%llu keyframe=%d bytes=%zu (%ux%u)\n",
+                (unsigned long long)s->frame_counter, keyframe ? 1 : 0, out_len,
+                s->pixel_width, s->pixel_height);
+        fflush(stderr);
+    }
     rd_queue_push_locked(s, item);
     pthread_mutex_unlock(&s->lock);
 }
@@ -466,13 +506,25 @@ static bool rd_encode_pixel_buffer(RdHostSession* s, CVPixelBufferRef pb, uint64
     if (type != SCStreamOutputTypeScreen || _session == NULL) return;
     CVImageBufferRef image_buf = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (image_buf == NULL) return;
+    pthread_mutex_lock(&_session->lock);
+    if (!_session->closing) {
+        if (_session->last_pixel_buffer != NULL) {
+            CVPixelBufferRelease(_session->last_pixel_buffer);
+        }
+        _session->last_pixel_buffer = (CVPixelBufferRef)CVPixelBufferRetain(image_buf);
+    }
+    pthread_mutex_unlock(&_session->lock);
     uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     rd_encode_pixel_buffer(_session, image_buf, now_ns, false);
 }
 
 - (void)stream:(SCStream*)stream didStopWithError:(NSError*)error {
     (void)stream;
-    (void)error;
+    if (error != nil) {
+        fprintf(stderr, "[rd-host-hal] SCStream stopped with error: %s\n",
+                [[error localizedDescription] UTF8String]);
+        fflush(stderr);
+    }
 }
 @end
 
@@ -687,10 +739,16 @@ int32_t joyeer_rd_host_start_capture(int64_t handle) {
         SCStreamConfiguration* config = [[SCStreamConfiguration alloc] init];
         config.width = px_w;
         config.height = px_h;
+        config.scalesToFit = YES;
+        config.destinationRect = rd_compute_aspect_fit_rect(CGDisplayBounds(target.displayID), px_w, px_h);
         config.minimumFrameInterval = CMTimeMake(1, (int32_t)fps);
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         config.showsCursor = hide_cursor ? NO : YES;
         config.queueDepth = 3;
+
+        pthread_mutex_lock(&s->lock);
+        s->target_display_id = target.displayID;
+        pthread_mutex_unlock(&s->lock);
 
         RdStreamDelegate* del = [[RdStreamDelegate alloc] init];
         del->_session = s;
@@ -955,6 +1013,9 @@ int32_t joyeer_rd_host_poll_encoded_frame(
 
     RdEncodedFrameItem* front = &s->queue[s->queue_head];
     if (front->length > (size_t)out_cap) {
+        fprintf(stderr, "[rd-host-hal] dropping oversized encoded frame (%zu > %d)\n",
+                front->length, out_cap);
+        fflush(stderr);
         // Drop oversized frame so caller does not stall forever, and report error.
         rd_free_queue_item(front);
         s->queue_head = (s->queue_head + 1u) % RD_HOST_QUEUE_CAP;
@@ -988,7 +1049,17 @@ int32_t joyeer_rd_host_request_idr(int64_t handle) {
     if (s == NULL) return RD_HOST_ERR_INVALID_HANDLE;
     pthread_mutex_lock(&s->lock);
     s->force_next_idr = true;
+    CVPixelBufferRef cached = s->last_pixel_buffer;
+    if (cached != NULL) CVPixelBufferRetain(cached);
     pthread_mutex_unlock(&s->lock);
+
+    // If ScreenCaptureKit already delivered a frame, re-encode it immediately as an IDR
+    // so static desktops still produce an instant keyframe when the client becomes ready.
+    if (cached != NULL) {
+        uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        rd_encode_pixel_buffer(s, cached, now_ns, true);
+        CVPixelBufferRelease(cached);
+    }
     rd_release_session(s);
     return RD_HOST_OK;
 }
@@ -1077,6 +1148,8 @@ int32_t joyeer_rd_host_reconfigure_display(
             SCStreamConfiguration* config = [[SCStreamConfiguration alloc] init];
             config.width = px_w;
             config.height = px_h;
+            config.scalesToFit = YES;
+            config.destinationRect = rd_compute_aspect_fit_rect(CGDisplayBounds(s->target_display_id), px_w, px_h);
             config.minimumFrameInterval = CMTimeMake(1, (int32_t)fps);
             config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
             config.showsCursor = hide_cursor ? NO : YES;
@@ -1154,8 +1227,10 @@ int32_t joyeer_rd_host_inject_mouse_move_scaled(
 
     pthread_mutex_lock(&s->lock);
     CGRect bounds = CGDisplayBounds(s->target_display_id);
-    double nx = ((double)x * bounds.size.width) / (double)src_width;
-    double ny = ((double)y * bounds.size.height) / (double)src_height;
+    // Invert the exact ScreenCaptureKit aspect-fit destinationRect (removes pillarbox/letterbox offset).
+    CGRect dst = rd_compute_aspect_fit_rect(bounds, src_width, src_height);
+    double nx = (((double)x - dst.origin.x) * bounds.size.width) / dst.size.width;
+    double ny = (((double)y - dst.origin.y) * bounds.size.height) / dst.size.height;
     s->cursor_x = bounds.origin.x + nx;
     s->cursor_y = bounds.origin.y + ny;
     if (s->cursor_x < bounds.origin.x) s->cursor_x = bounds.origin.x;
@@ -1279,6 +1354,11 @@ int32_t joyeer_rd_host_poll_cursor_shape(
     }
     RdHostSession* s = rd_acquire_session(handle);
     if (s == NULL) return RD_HOST_ERR_INVALID_HANDLE;
+    pthread_mutex_lock(&s->lock);
+    CGDirectDisplayID disp_id = s->target_display_id;
+    uint32_t px_w = s->pixel_width;
+    uint32_t px_h = s->pixel_height;
+    pthread_mutex_unlock(&s->lock);
     rd_release_session(s);
 
     static RdCgsCursorSeedFn cgs_seed_fn = NULL;
@@ -1299,9 +1379,28 @@ int32_t joyeer_rd_host_poll_cursor_shape(
         NSImage* img = [cursor image];
         if (img == nil) return 0;
         NSSize sz = [img size];
-        uint32_t w = (uint32_t)sz.width;
-        uint32_t h = (uint32_t)sz.height;
-        if (w == 0u || h == 0u) return 0;
+        if (sz.width <= 0.0 || sz.height <= 0.0) return 0;
+
+        // Match cursor pixel scale to the exact rendered video point-to-pixel scale
+        // so the Windows hardware cursor matches macOS UI size proportionally on HiDPI displays.
+        CGRect bounds = CGDisplayBounds(disp_id);
+        CGRect dst = rd_compute_aspect_fit_rect(bounds, px_w, px_h);
+        double cur_scale = (bounds.size.height > 0.0 && dst.size.height > 0.0)
+            ? (dst.size.height / bounds.size.height)
+            : 1.0;
+        if (cur_scale < 0.5) cur_scale = 0.5;
+        if (cur_scale > 3.0) cur_scale = 3.0;
+        if (sz.width * cur_scale > (double)RD_HOST_MAX_CURSOR_DIM) {
+            cur_scale = (double)RD_HOST_MAX_CURSOR_DIM / sz.width;
+        }
+        if (sz.height * cur_scale > (double)RD_HOST_MAX_CURSOR_DIM) {
+            cur_scale = (double)RD_HOST_MAX_CURSOR_DIM / sz.height;
+        }
+
+        uint32_t w = (uint32_t)lround(sz.width * cur_scale);
+        uint32_t h = (uint32_t)lround(sz.height * cur_scale);
+        if (w < 1u) w = 1u;
+        if (h < 1u) h = 1u;
         if (w > RD_HOST_MAX_CURSOR_DIM) w = RD_HOST_MAX_CURSOR_DIM;
         if (h > RD_HOST_MAX_CURSOR_DIM) h = RD_HOST_MAX_CURSOR_DIM;
 
@@ -1321,6 +1420,7 @@ int32_t joyeer_rd_host_poll_cursor_shape(
         CGColorSpaceRelease(cs);
         if (ctx == NULL) return RD_HOST_ERR_PLATFORM;
 
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
         NSRect rect = NSMakeRect(0, 0, (CGFloat)w, (CGFloat)h);
         CGImageRef cg_img = [img CGImageForProposedRect:&rect context:nil hints:nil];
         if (cg_img != NULL) {
@@ -1328,9 +1428,25 @@ int32_t joyeer_rd_host_poll_cursor_shape(
         }
         CGContextRelease(ctx);
 
+        // Un-premultiply RGBA for crisp Windows 32bpp cursor alpha compositing.
+        size_t pixel_count = (size_t)w * (size_t)h;
+        for (size_t i = 0; i < pixel_count; ++i) {
+            uint8_t a = out_rgba[i * 4u + 3u];
+            if (a > 0u && a < 255u) {
+                uint32_t r = ((uint32_t)out_rgba[i * 4u + 0u] * 255u) / a;
+                uint32_t g = ((uint32_t)out_rgba[i * 4u + 1u] * 255u) / a;
+                uint32_t b = ((uint32_t)out_rgba[i * 4u + 2u] * 255u) / a;
+                out_rgba[i * 4u + 0u] = (uint8_t)(r > 255u ? 255u : r);
+                out_rgba[i * 4u + 1u] = (uint8_t)(g > 255u ? 255u : g);
+                out_rgba[i * 4u + 2u] = (uint8_t)(b > 255u ? 255u : b);
+            }
+        }
+
         NSPoint hot = [cursor hotSpot];
-        uint16_t hx = hot.x >= 0 ? (uint16_t)hot.x : 0u;
-        uint16_t hy = hot.y >= 0 ? (uint16_t)hot.y : 0u;
+        long hx_l = lround(hot.x * cur_scale);
+        long hy_l = lround(hot.y * cur_scale);
+        uint16_t hx = hx_l > 0 ? (uint16_t)hx_l : 0u;
+        uint16_t hy = hy_l > 0 ? (uint16_t)hy_l : 0u;
         if (hx >= w) hx = (uint16_t)(w - 1u);
         if (hy >= h) hy = (uint16_t)(h - 1u);
 

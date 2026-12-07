@@ -110,21 +110,20 @@ func main(args: [String]): Int {
     match listenRdpTcp(bindAddress: options.bindAddress, port: options.port) {
         .Ok(listener) => {
             let boundPort = match listener.localPort() { .Ok(p) => p, .Err(_) => options.port }
-            print(value: "Joyeer macOS RDP Server listening on \(options.bindAddress):\(decimalString(value: boundPort))")
-            print(value: "Connect from Windows Remote Desktop Connection (mstsc.exe) to <mac-ip>:\(decimalString(value: boundPort))")
+            let _l1 = writeStderr(contents: "[rdp-server] listening on \(options.bindAddress):\(decimalString(value: boundPort))\n")
             while true {
                 match listener.accept(timeoutMillis: 1000) {
                     .Ok(optConn) => match consume optConn {
                         .Some(conn) => {
-                            print(value: "rdp-server: client connected")
+                            let _l2 = writeStderr(contents: "[rdp-server] client connected\n")
                             let stats = serveRdpSession(conn: consume conn, options: options)
-                            print(value: "rdp-server: session ended (handshake=\(if stats.handshakeOk { "ok" } else { "fail" }), egfx=\(if stats.egfxActive { "avc420" } else { "none" }), frames=\(decimalString(value: stats.framesSent)), input=\(decimalString(value: stats.inputEventsHandled)))")
+                            let _l3 = writeStderr(contents: "[rdp-server] session ended (handshake=\(if stats.handshakeOk { "ok" } else { "fail" }), egfx=\(if stats.egfxActive { "avc420" } else { "none" }), frames=\(decimalString(value: stats.framesSent)), acked=\(decimalString(value: stats.framesAcked)), input=\(decimalString(value: stats.inputEventsHandled)))\n")
                             if options.singleConnection { break }
                         },
                         .None => { },
                     },
                     .Err(_) => {
-                        print(value: "rdp-server: accept error")
+                        let _l4 = writeStderr(contents: "[rdp-server] accept error\n")
                         break
                     },
                 }
