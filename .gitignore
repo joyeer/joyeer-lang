@@ -16,6 +16,10 @@ cmake-build-debug
 
 /target
 /example/*/target/
+/example/**/target/
+/example/remote-desktop/*/hal/native/*.a
+/example/remote-desktop/*/hal/native/*.lib
+/example/remote-desktop/rdp/tls/native/*.a
 
 # Claude Code: share agents/skills/commands/settings.json, ignore local scratch
 /.claude/*

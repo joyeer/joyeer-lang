@@ -1,0 +1,302 @@
+// Lightweight reliable, ordered control channel over UDP.
+// Carries desktop input, cursor shape bitmaps, display resize requests, and
+// UTF-8 clipboard payloads. Messages larger than maxControlChunkBytes are
+// automatically split across consecutive sequenced packets and reassembled
+// in strict sequence order on the receiver.
+
+public let maxControlSendWindow: Int = 64
+public let maxControlSackWindow: Int = 32
+
+private struct PendingControlPacket {
+    var sequence: UInt32
+    var messageEnd: Bool
+    var bytes: [UInt8]
+    var lastSentNs: Int
+    var transmitCount: Int
+}
+
+private struct BufferedControlChunk {
+    let sequence: UInt32
+    let messageEnd: Bool
+    let bytes: [UInt8]
+}
+
+public struct ControlDelivery {
+    public let messages: [ControlMessage]
+    public let droppedInvalidMessages: Int
+}
+
+extension ControlDelivery: Equatable {}
+
+public struct ControlChannel {
+    private var nextSendSeq: UInt32
+    private var sendQueue: [PendingControlPacket]
+    private var expectedRecvSeq: UInt32
+    private var recvBuffer: [BufferedControlChunk]
+    private var assembling: [UInt8]
+    private var discardingOversized: Bool
+    private var ackDirty: Bool
+    public var packetsSent: Int
+    public var packetsRetransmitted: Int
+    public var packetsReceived: Int
+    public var duplicatePackets: Int
+    public var messagesDelivered: Int
+    public var droppedInvalidMessages: Int
+
+    public borrowing func inFlightCount(): Int {
+        return self.sendQueue.count
+    }
+
+    public borrowing func hasPendingAck(): Bool {
+        return self.ackDirty
+    }
+
+    public borrowing func expectedSequence(): UInt32 {
+        return self.expectedRecvSeq
+    }
+
+    // Computes cumulative ACK (expectedRecvSeq - 1) and 32-bit selective ACK
+    // mask where bit `i` marks receipt of `expectedRecvSeq + 1 + i`.
+    public borrowing func currentAck(): ControlAckPayload {
+        let cumulative: UInt32 = self.expectedRecvSeq - 1
+        var mask: UInt32 = 0
+        var index = 0
+        while index < self.recvBuffer.count {
+            let seq = self.recvBuffer[index].sequence
+            if seq > self.expectedRecvSeq {
+                let bit = (seq - self.expectedRecvSeq - 1) as Int
+                if bit >= 0 && bit < maxControlSackWindow {
+                    let flag: UInt32 = (1 as UInt32) << bit
+                    mask = mask | flag
+                }
+            }
+            index = index + 1
+        }
+        return ControlAckPayload(ack: cumulative, ackMask: mask)
+    }
+
+    // Enqueues a typed ControlMessage for reliable ordered delivery.
+    public mutating func enqueueMessage(message: ControlMessage): Result<Void, ProtocolError> {
+        let encoded = encodeControlMessage(message: message)?
+        var chunkCount = (encoded.count + maxControlChunkBytes - 1) / maxControlChunkBytes
+        if chunkCount < 1 { chunkCount = 1 }
+        if self.sendQueue.count + chunkCount > maxControlSendWindow {
+            return .Err(.SendWindowFull)
+        }
+        var index = 0
+        while index < chunkCount {
+            let start = index * maxControlChunkBytes
+            var count = encoded.count - start
+            if count > maxControlChunkBytes { count = maxControlChunkBytes }
+            let chunk = sliceBytes(bytes: encoded, start: start, count: count)
+            let seq = self.nextSendSeq
+            &self.nextSendSeq = self.nextSendSeq + 1
+            let entry = PendingControlPacket(
+                sequence: seq,
+                messageEnd: index + 1 == chunkCount,
+                bytes: chunk,
+                lastSentNs: 0,
+                transmitCount: 0)
+            &self.sendQueue.append(element: entry)
+            index = index + 1
+        }
+        return .Ok(())
+    }
+
+    // Applies cumulative and selective acknowledgments, pruning completed packets.
+    public mutating func onAck(ack: UInt32, ackMask: UInt32) {
+        var remaining: [PendingControlPacket] = []
+        var index = 0
+        while index < self.sendQueue.count {
+            let entry = self.sendQueue[index]
+            var acknowledged = false
+            if ack > 0 && entry.sequence <= ack {
+                acknowledged = true
+            } else if entry.sequence > ack + 1 {
+                let offset = (entry.sequence - ack - 2) as Int
+                if offset >= 0 && offset < maxControlSackWindow {
+                    if ((ackMask >> offset) & 1) != 0 {
+                        acknowledged = true
+                    }
+                }
+            }
+            if !acknowledged {
+                &remaining.append(element: entry)
+            }
+            index = index + 1
+        }
+        &self.sendQueue = remaining
+    }
+
+    // Returns newly queued and retransmission-due ControlData packets, each
+    // piggybacking the receiver's latest ACK/SACK state.
+    public mutating func pollOutgoing(sessionId: UInt32, nowNs: Int,
+        baseRetransmitNs: Int = 50000000): [[UInt8]] {
+        let ackState = self.currentAck()
+        var outgoing: [[UInt8]] = []
+        var index = 0
+        while index < self.sendQueue.count {
+            var shouldSend = false
+            if self.sendQueue[index].transmitCount == 0 {
+                shouldSend = true
+            } else {
+                var shift = self.sendQueue[index].transmitCount - 1
+                if shift > 3 { shift = 3 }
+                let backoff = baseRetransmitNs << shift
+                if nowNs - self.sendQueue[index].lastSentNs >= backoff {
+                    shouldSend = true
+                }
+            }
+            if shouldSend {
+                let payload = ControlDataPayload(
+                    sequence: self.sendQueue[index].sequence,
+                    ack: ackState.ack,
+                    ackMask: ackState.ackMask,
+                    messageEnd: self.sendQueue[index].messageEnd,
+                    bytes: self.sendQueue[index].bytes)
+                match encodePacket(packet: Packet(sessionId: sessionId, body: .ControlData(payload))) {
+                    .Ok(encoded) => {
+                        &outgoing.append(element: encoded)
+                        if self.sendQueue[index].transmitCount > 0 {
+                            &self.packetsRetransmitted = self.packetsRetransmitted + 1
+                        }
+                        &self.packetsSent = self.packetsSent + 1
+                        &self.sendQueue[index].transmitCount = self.sendQueue[index].transmitCount + 1
+                        &self.sendQueue[index].lastSentNs = nowNs
+                        &self.ackDirty = false
+                    },
+                    .Err(_) => { },
+                }
+            }
+            index = index + 1
+        }
+        return outgoing
+    }
+
+    // Emits a standalone ControlAck packet if incoming data has not yet been
+    // acknowledged via a piggybacked ControlData packet.
+    public mutating func takeAckPacket(sessionId: UInt32): Optional<[UInt8]> {
+        if !self.ackDirty { return .None }
+        let ackState = self.currentAck()
+        match encodePacket(packet: Packet(sessionId: sessionId, body: .ControlAck(ackState))) {
+            .Ok(encoded) => {
+                &self.ackDirty = false
+                return .Some(encoded)
+            },
+            .Err(_) => { return .None },
+        }
+    }
+
+    private borrowing func hasBufferedChunk(sequence: UInt32): Bool {
+        var index = 0
+        while index < self.recvBuffer.count {
+            if self.recvBuffer[index].sequence == sequence { return true }
+            index = index + 1
+        }
+        return false
+    }
+
+    private mutating func takeBufferedChunk(sequence: UInt32): Optional<BufferedControlChunk> {
+        var found: Optional<BufferedControlChunk> = .None
+        var remaining: [BufferedControlChunk] = []
+        var index = 0
+        while index < self.recvBuffer.count {
+            let chunk = self.recvBuffer[index]
+            if chunk.sequence == sequence {
+                found = .Some(chunk)
+            } else {
+                &remaining.append(element: chunk)
+            }
+            index = index + 1
+        }
+        &self.recvBuffer = remaining
+        return found
+    }
+
+    // Processes an incoming ControlData packet, applying its piggybacked ACK
+    // and returning any newly completed ordered ControlMessages without losing
+    // valid messages when another message in the same burst is malformed or oversized.
+    public mutating func onData(packet: ControlDataPayload): Result<ControlDelivery, ProtocolError> {
+        if packet.sequence == 0 {
+            return .Err(.InvalidPayload)
+        }
+        &self.onAck(ack: packet.ack, ackMask: packet.ackMask)
+        &self.ackDirty = true
+        if packet.sequence < self.expectedRecvSeq {
+            &self.duplicatePackets = self.duplicatePackets + 1
+            return .Ok(ControlDelivery(messages: [], droppedInvalidMessages: 0))
+        }
+        if packet.sequence > self.expectedRecvSeq + (maxControlSackWindow as UInt32) {
+            return .Ok(ControlDelivery(messages: [], droppedInvalidMessages: 0))
+        }
+        if self.hasBufferedChunk(sequence: packet.sequence) {
+            &self.duplicatePackets = self.duplicatePackets + 1
+            return .Ok(ControlDelivery(messages: [], droppedInvalidMessages: 0))
+        }
+
+        &self.packetsReceived = self.packetsReceived + 1
+        &self.recvBuffer.append(element: BufferedControlChunk(
+            sequence: packet.sequence,
+            messageEnd: packet.messageEnd,
+            bytes: packet.bytes))
+
+        var delivered: [ControlMessage] = []
+        var droppedInvalid = 0
+        while true {
+            let nextSeq = self.expectedRecvSeq
+            let nextChunk = &self.takeBufferedChunk(sequence: nextSeq)
+            match nextChunk {
+                .None => { break },
+                .Some(chunk) => {
+                    &self.expectedRecvSeq = self.expectedRecvSeq + 1
+                    if self.discardingOversized {
+                        if chunk.messageEnd {
+                            &self.discardingOversized = false
+                        }
+                        continue
+                    }
+                    if self.assembling.count + chunk.bytes.count > maxControlMessageBytes {
+                        &self.assembling = []
+                        &self.discardingOversized = !chunk.messageEnd
+                        droppedInvalid = droppedInvalid + 1
+                        &self.droppedInvalidMessages = self.droppedInvalidMessages + 1
+                        continue
+                    }
+                    appendBytes(out: &self.assembling, bytes: chunk.bytes)
+                    if chunk.messageEnd {
+                        let complete = self.assembling
+                        &self.assembling = []
+                        match decodeControlMessage(bytes: complete) {
+                            .Ok(decoded) => {
+                                &delivered.append(element: decoded)
+                                &self.messagesDelivered = self.messagesDelivered + 1
+                            },
+                            .Err(_) => {
+                                droppedInvalid = droppedInvalid + 1
+                                &self.droppedInvalidMessages = self.droppedInvalidMessages + 1
+                            },
+                        }
+                    }
+                },
+            }
+        }
+        return .Ok(ControlDelivery(messages: delivered, droppedInvalidMessages: droppedInvalid))
+    }
+}
+
+public func createControlChannel(): ControlChannel {
+    return ControlChannel(
+        nextSendSeq: 1,
+        sendQueue: [],
+        expectedRecvSeq: 1,
+        recvBuffer: [],
+        assembling: [],
+        discardingOversized: false,
+        ackDirty: false,
+        packetsSent: 0,
+        packetsRetransmitted: 0,
+        packetsReceived: 0,
+        duplicatePackets: 0,
+        messagesDelivered: 0,
+        droppedInvalidMessages: 0)
+}

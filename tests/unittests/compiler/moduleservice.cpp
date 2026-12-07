@@ -671,6 +671,8 @@ TEST_F(ModuleServiceTest, TheSystemLibraryChecksForEveryTargetPlatform) {
          "    System.tcpPoll(connections: [], listeners: [], timeoutMillis: 0)\n"
          "    System.tcpConnectWithin(address: \"127.0.0.1\", port: 8080, timeoutMillis: 0)\n"
          "    System.tcpOpenReadQueue(connections: consume [])\n"
+         "    System.udpBind(address: \"127.0.0.1\", port: 0)\n"
+         "    System.udpPoll(sockets: [], timeoutMillis: 0)\n"
          "    System.readFile(path: \"data\")\n"
          "    System.readFileUtf8(path: \"data\")\n"
          "    System.writeFileNew(path: \"new\", contents: \"data\")\n"

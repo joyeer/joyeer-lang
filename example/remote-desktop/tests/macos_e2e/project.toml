@@ -1,0 +1,9 @@
+schema-version = 1
+
+[module]
+name = "remote_desktop.macos.e2e"
+kind = "test"
+output = "remote-desktop-macos-e2e"
+sources = ["main.joyeer"]
+path-dependencies = ["../../protocol", "../../host/hal"]
+dependencies = ["remote_desktop.transport", "remote_desktop.host.hal", "System", "Foundation"]

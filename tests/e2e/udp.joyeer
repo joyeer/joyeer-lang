@@ -1,0 +1,34 @@
+// spec: 18-host.md §18.10
+import System
+
+private func exercise(): Result<Void, NetworkError> {
+    var receiver = udpBind(address: "127.0.0.1", port: 0)?
+    let receiverPort = udpLocalPort(socket: receiver)?
+    udpSetReceiveBufferSize(socket: &receiver, sizeBytes: 131072)?
+    var sender = udpBind(address: "127.0.0.1", port: 0)?
+    let senderPort = udpLocalPort(socket: sender)?
+    udpSetSendBufferSize(socket: &sender, sizeBytes: 131072)?
+
+    let payload: [UInt8] = [0, 10, 128, 255]
+    udpSendTo(socket: sender, bytes: payload, address: "127.0.0.1", port: receiverPort)?
+    let ready = udpPoll(sockets: [consume receiver], timeoutMillis: 5000)?
+    assert(condition: ready == [0], message: "poll sees queued UDP datagram")
+
+    // Re-test send/receive with a fresh owner so both receive and explicit close run.
+    let target = udpBind(address: "127.0.0.1", port: 0)?
+    let targetPort = udpLocalPort(socket: target)?
+    udpSendTo(socket: sender, bytes: payload, address: "127.0.0.1", port: targetPort)?
+    let datagram = udpReceiveFrom(socket: target, maximumBytes: 16, timeoutMillis: 5000)?
+    assert(condition: datagram == UdpDatagram(bytes: payload, address: "127.0.0.1", port: senderPort),
+        message: "UDP datagram round-trip matches")
+    udpClose(socket: consume target)?
+    udpClose(socket: consume sender)?
+    return .Ok(())
+}
+
+func main() {
+    match exercise() {
+        .Ok(_) => print(value: "UDP loopback passed"),
+        .Err(_) => fatalError(message: "UDP loopback failed"),
+    }
+}

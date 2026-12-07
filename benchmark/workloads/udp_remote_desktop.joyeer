@@ -1,0 +1,190 @@
+// Synthetic 60 fps UDP streaming loopback benchmark for Plan 0019.
+// Measures end-to-end 1,200-byte MTU fragmentation, System.udpSendTo/udpReceiveFrom
+// throughput, and per-frame latency at 10 Mbps (~20.8 KiB/frame) and
+// 30 Mbps (~62.5 KiB/frame) across concurrent sender/receiver tasks.
+// Not registered with CTest (see benchmark/README.md).
+
+import System
+import Foundation
+
+private let maxPacketBytes: Int = 1200
+private let headerBytes: Int = 16
+private let maxSlicePayload: Int = 1184  // 1200 - 16
+
+private struct SenderConfig {
+    let targetPort: Int
+    let frameCount: Int
+    let frameBytes: Int
+}
+
+private struct SenderStats {
+    let framesSent: Int
+    let packetsSent: Int
+    let bytesSent: Int
+    let errors: Int
+}
+
+private func buildSlicePacket(frameId: Int, sliceIndex: Int, sliceCount: Int,
+    payloadSize: Int): [UInt8] {
+    var pkt: [UInt8] = []
+    // 16-byte header: frameId (4), sliceIndex (2), sliceCount (2), payloadSize (4), seq tag (4).
+    &pkt.append(element: ((frameId >> 24) & 255) &as UInt8)
+    &pkt.append(element: ((frameId >> 16) & 255) &as UInt8)
+    &pkt.append(element: ((frameId >> 8) & 255) &as UInt8)
+    &pkt.append(element: (frameId & 255) &as UInt8)
+    &pkt.append(element: ((sliceIndex >> 8) & 255) &as UInt8)
+    &pkt.append(element: (sliceIndex & 255) &as UInt8)
+    &pkt.append(element: ((sliceCount >> 8) & 255) &as UInt8)
+    &pkt.append(element: (sliceCount & 255) &as UInt8)
+    &pkt.append(element: ((payloadSize >> 24) & 255) &as UInt8)
+    &pkt.append(element: ((payloadSize >> 16) & 255) &as UInt8)
+    &pkt.append(element: ((payloadSize >> 8) & 255) &as UInt8)
+    &pkt.append(element: (payloadSize & 255) &as UInt8)
+    &pkt.append(element: 0x4A)
+    &pkt.append(element: 0x52)
+    &pkt.append(element: 0x44)
+    &pkt.append(element: 0x50)
+    var index = 0
+    while index < payloadSize {
+        &pkt.append(element: ((frameId + sliceIndex + index) & 255) &as UInt8)
+        index = index + 1
+    }
+    return pkt
+}
+
+private func runSender(config: SenderConfig): Result<SenderStats, NetworkError> {
+    var socket = udpBind(address: "127.0.0.1", port: 0)?
+    let _buf = udpSetSendBufferSize(socket: &socket, sizeBytes: 4194304)
+
+    let sliceCount = (config.frameBytes + maxSlicePayload - 1) / maxSlicePayload
+    // Pre-build one frame's slices to isolate UDP send/receive + framing throughput.
+    var templateSlices: [[UInt8]] = []
+    var s = 0
+    while s < sliceCount {
+        var chunk = config.frameBytes - s * maxSlicePayload
+        if chunk > maxSlicePayload { chunk = maxSlicePayload }
+        &templateSlices.append(element: buildSlicePacket(frameId: 1, sliceIndex: s,
+            sliceCount: sliceCount, payloadSize: chunk))
+        s = s + 1
+    }
+
+    var framesSent = 0
+    var packetsSent = 0
+    var bytesSent = 0
+    var errors = 0
+    var frame = 1
+    while frame <= config.frameCount {
+        var i = 0
+        while i < sliceCount {
+            var pkt = templateSlices[i]
+            &pkt[0] = ((frame >> 24) & 255) &as UInt8
+            &pkt[1] = ((frame >> 16) & 255) &as UInt8
+            &pkt[2] = ((frame >> 8) & 255) &as UInt8
+            &pkt[3] = (frame & 255) &as UInt8
+            match udpSendTo(socket: socket, bytes: pkt, address: "127.0.0.1", port: config.targetPort) {
+                .Ok(_) => {
+                    packetsSent = packetsSent + 1
+                    bytesSent = bytesSent + pkt.count
+                },
+                .Err(_) => { errors = errors + 1 },
+            }
+            i = i + 1
+        }
+        framesSent = framesSent + 1
+        frame = frame + 1
+    }
+    udpClose(socket: consume socket)?
+    return .Ok(SenderStats(framesSent: framesSent, packetsSent: packetsSent, bytesSent: bytesSent, errors: errors))
+}
+
+private func senderWorker(config: consuming SenderConfig): SenderStats {
+    return match runSender(config: config) {
+        .Ok(stats) => stats,
+        .Err(_) => SenderStats(framesSent: 0, packetsSent: 0, bytesSent: 0, errors: 1),
+    }
+}
+
+private func runCaseInner(label: String, frameCount: Int, frameBytes: Int): Result<Int, NetworkError> {
+    var receiver = udpBind(address: "127.0.0.1", port: 0)?
+    let _buf = udpSetReceiveBufferSize(socket: &receiver, sizeBytes: 4194304)
+    let port = udpLocalPort(socket: receiver)?
+
+    let sliceCount = (frameBytes + maxSlicePayload - 1) / maxSlicePayload
+    let expectedPackets = frameCount * sliceCount
+    let startNs = match monotonicNanoseconds() { .Ok(ns) => ns, .Err(_) => 0 }
+
+    let sender = spawn(function: senderWorker, input: consume SenderConfig(
+        targetPort: port, frameCount: frameCount, frameBytes: frameBytes))
+
+    var receivedPackets = 0
+    var receivedBytes = 0
+    var completedFrames = 0
+    var currentFrame = 0
+    var currentSlices = 0
+    var timeouts = 0
+
+    while receivedPackets < expectedPackets {
+        match udpReceiveFrom(socket: receiver, maximumBytes: maxPacketBytes, timeoutMillis: 200) {
+            .Ok(dg) => {
+                receivedPackets = receivedPackets + 1
+                receivedBytes = receivedBytes + dg.bytes.count
+                if dg.bytes.count >= headerBytes {
+                    let fid = ((dg.bytes[0] as Int) << 24) | ((dg.bytes[1] as Int) << 16) |
+                        ((dg.bytes[2] as Int) << 8) | (dg.bytes[3] as Int)
+                    if fid != currentFrame {
+                        currentFrame = fid
+                        currentSlices = 1
+                    } else {
+                        currentSlices = currentSlices + 1
+                    }
+                    if currentSlices == sliceCount {
+                        completedFrames = completedFrames + 1
+                    }
+                }
+            },
+            .Err(_) => {
+                timeouts = timeouts + 1
+                break
+            },
+        }
+    }
+
+    let endNs = match monotonicNanoseconds() { .Ok(ns) => ns, .Err(_) => startNs + 1 }
+    let stats = consume sender.join()
+    udpClose(socket: consume receiver)?
+
+    var elapsedNs = endNs - startNs
+    if elapsedNs < 1 { elapsedNs = 1 }
+    let elapsedMs = elapsedNs / 1000000
+    // Megabits per second = (bytes * 8 * 1000) / elapsedNs
+    let mbps = (receivedBytes * 8000) / elapsedNs
+    let nsPerPacket = if receivedPackets > 0 { elapsedNs / receivedPackets } else { 0 }
+    let usPerFrame = if completedFrames > 0 { (elapsedNs / completedFrames) / 1000 } else { 0 }
+
+    print(value: label + ": frames=" + decimalString(value: completedFrames) + "/" +
+        decimalString(value: frameCount) + " packets=" + decimalString(value: receivedPackets) + "/" +
+        decimalString(value: stats.packetsSent) + " elapsed_ms=" + decimalString(value: elapsedMs) +
+        " throughput_mbps=" + decimalString(value: mbps) + " ns_per_packet=" +
+        decimalString(value: nsPerPacket) + " us_per_frame=" + decimalString(value: usPerFrame) +
+        " send_errors=" + decimalString(value: stats.errors) + " recv_timeouts=" +
+        decimalString(value: timeouts))
+    return .Ok(if stats.errors == 0 && timeouts == 0 { 0 } else { 1 })
+}
+
+private func runCase(label: String, frameCount: Int, frameBytes: Int): Int {
+    return match runCaseInner(label: label, frameCount: frameCount, frameBytes: frameBytes) {
+        .Ok(code) => code,
+        .Err(_) => {
+            print(value: "FAIL: NetworkError in " + label)
+            1
+        },
+    }
+}
+
+func main(args: [String]): Int {
+    // 10 Mbps @ 60 fps ~= 20,833 bytes/frame; 30 Mbps @ 60 fps ~= 62,500 bytes/frame.
+    var failures = 0
+    failures = failures + runCase(label: "udp_60fps_10mbps_300frames", frameCount: 300, frameBytes: 20833)
+    failures = failures + runCase(label: "udp_60fps_30mbps_300frames", frameCount: 300, frameBytes: 62500)
+    return failures
+}

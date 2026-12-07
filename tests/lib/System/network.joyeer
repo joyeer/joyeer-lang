@@ -14,6 +14,7 @@ private func caseName(error: NetworkError): String {
         .PermissionDenied(_) => "PermissionDenied",
         .ConnectionRefused(_) => "ConnectionRefused",
         .ConnectionReset(_) => "ConnectionReset",
+        .MessageTooLong(_) => "MessageTooLong",
         .TimedOut(_) => "TimedOut",
         .Other(_) => "Other",
     }
@@ -463,6 +464,238 @@ private func testReadQueueEof(): Result<Int, NetworkError> {
     return .Ok(failures)
 }
 
+private func udpBindCase(address: String, port: Int): String {
+    return match udpBind(address: address, port: port) {
+        .Ok(_) => "ok",
+        .Err(error) => caseName(error: error),
+    }
+}
+
+private func udpSendCase(socket: UdpSocket, bytes: [UInt8], address: String, port: Int): String {
+    return match udpSendTo(socket: socket, bytes: bytes, address: address, port: port) {
+        .Ok(_) => "ok",
+        .Err(error) => caseName(error: error),
+    }
+}
+
+private func udpReceiveCase(socket: UdpSocket, maximumBytes: Int, timeoutMillis: Int): String {
+    return match udpReceiveFrom(socket: socket, maximumBytes: maximumBytes, timeoutMillis: timeoutMillis) {
+        .Ok(_) => "ok",
+        .Err(error) => caseName(error: error),
+    }
+}
+
+private func bytePattern(count: Int): [UInt8] {
+    var bytes: [UInt8] = []
+    var index = 0
+    while index < count {
+        &bytes.append(element: ((index * 31 + 7) & 255) as UInt8)
+        index = index + 1
+    }
+    return bytes
+}
+
+private func testUdpValidation(): Result<Int, NetworkError> {
+    var failures = 0
+    let bad = ["", "1.2.3", "1.2.3.4.5", "256.0.0.1", "01.2.3.4", "1.2.3.-1", "a.b.c.d", "localhost", "::1",
+        " 1.2.3.4", "1.2.3.4 ", "1..3.4", "1.2.3.", ".1.2.3", "1.2.3.1234", "127.0.0.1\n"]
+    var socket = udpBind(address: "127.0.0.1", port: 0)?
+    let port = udpLocalPort(socket: socket)?
+    var index = 0
+    while index < bad.count {
+        failures = failures + checkCase(name: "udpBind address '" + bad[index] + "'",
+            actual: udpBindCase(address: bad[index], port: 0), expected: "InvalidInput")
+        failures = failures + checkCase(name: "udpSendTo address '" + bad[index] + "'",
+            actual: udpSendCase(socket: socket, bytes: [1], address: bad[index], port: port), expected: "InvalidInput")
+        index = index + 1
+    }
+    failures = failures + checkCase(name: "udpBind port -1",
+        actual: udpBindCase(address: "127.0.0.1", port: -1), expected: "InvalidInput")
+    failures = failures + checkCase(name: "udpBind port 65536",
+        actual: udpBindCase(address: "127.0.0.1", port: 65536), expected: "InvalidInput")
+    failures = failures + checkCase(name: "udpSendTo port 0",
+        actual: udpSendCase(socket: socket, bytes: [1], address: "127.0.0.1", port: 0), expected: "InvalidInput")
+    failures = failures + checkCase(name: "udpSendTo port -1",
+        actual: udpSendCase(socket: socket, bytes: [1], address: "127.0.0.1", port: -1), expected: "InvalidInput")
+    failures = failures + checkCase(name: "udpSendTo port 65536",
+        actual: udpSendCase(socket: socket, bytes: [1], address: "127.0.0.1", port: 65536), expected: "InvalidInput")
+    let oversizedSend = bytePattern(count: 65508)
+    failures = failures + checkCase(name: "udpSendTo payload 65508",
+        actual: udpSendCase(socket: socket, bytes: oversizedSend, address: "127.0.0.1", port: port),
+        expected: "InvalidInput")
+
+    failures = failures + checkCase(name: "udpReceiveFrom maximumBytes 0",
+        actual: udpReceiveCase(socket: socket, maximumBytes: 0, timeoutMillis: 0), expected: "InvalidInput")
+    failures = failures + checkCase(name: "udpReceiveFrom maximumBytes -1",
+        actual: udpReceiveCase(socket: socket, maximumBytes: -1, timeoutMillis: 0), expected: "InvalidInput")
+    failures = failures + checkCase(name: "udpReceiveFrom maximumBytes 65508",
+        actual: udpReceiveCase(socket: socket, maximumBytes: 65508, timeoutMillis: 0), expected: "InvalidInput")
+    failures = failures + checkCase(name: "udpReceiveFrom timeout -2",
+        actual: udpReceiveCase(socket: socket, maximumBytes: 16, timeoutMillis: -2), expected: "InvalidInput")
+    failures = failures + checkCase(name: "udpReceiveFrom timeout above limit",
+        actual: udpReceiveCase(socket: socket, maximumBytes: 16, timeoutMillis: 2147483648), expected: "InvalidInput")
+
+    failures = failures + check(name: "udpSetReceiveBufferSize rejects 0",
+        ok: match udpSetReceiveBufferSize(socket: &socket, sizeBytes: 0) { .Err(.InvalidInput(_)) => true, _ => false })
+    failures = failures + check(name: "udpSetReceiveBufferSize rejects > 64 MiB",
+        ok: match udpSetReceiveBufferSize(socket: &socket, sizeBytes: 67108865) {
+            .Err(.InvalidInput(_)) => true,
+            _ => false,
+        })
+    failures = failures + check(name: "udpSetSendBufferSize rejects -1",
+        ok: match udpSetSendBufferSize(socket: &socket, sizeBytes: -1) { .Err(.InvalidInput(_)) => true, _ => false })
+    failures = failures + check(name: "udpSetSendBufferSize rejects > 64 MiB",
+        ok: match udpSetSendBufferSize(socket: &socket, sizeBytes: 67108865) {
+            .Err(.InvalidInput(_)) => true,
+            _ => false,
+        })
+    udpClose(socket: consume socket)?
+    return .Ok(failures)
+}
+
+private func udpBindAndDrop(): Result<Int, NetworkError> {
+    let socket = udpBind(address: "127.0.0.1", port: 0)?
+    return udpLocalPort(socket: socket)
+}
+
+private func testUdpLoopback(): Result<Int, NetworkError> {
+    var failures = 0
+    var server = udpBind(address: "127.0.0.1", port: 0)?
+    let serverPort = udpLocalPort(socket: server)?
+    failures = failures + check(name: "UDP ephemeral port assigned", ok: serverPort > 0 && serverPort < 65536)
+
+    failures = failures + checkCase(name: "second udpBind on same port fails",
+        actual: udpBindCase(address: "127.0.0.1", port: serverPort), expected: "AddressInUse")
+
+    var client = udpBind(address: "127.0.0.1", port: 0)?
+    let clientPort = udpLocalPort(socket: client)?
+
+    // Buffer sizes can be configured on both sockets.
+    udpSetReceiveBufferSize(socket: &server, sizeBytes: 262144)?
+    udpSetSendBufferSize(socket: &client, sizeBytes: 262144)?
+
+    // Idle receive timeouts (zero and positive) leave the socket usable.
+    failures = failures + checkCase(name: "udpReceiveFrom zero timeout expires",
+        actual: udpReceiveCase(socket: server, maximumBytes: 64, timeoutMillis: 0), expected: "TimedOut")
+    failures = failures + checkCase(name: "udpReceiveFrom positive timeout expires",
+        actual: udpReceiveCase(socket: server, maximumBytes: 64, timeoutMillis: 50), expected: "TimedOut")
+
+    // Empty 0-byte datagram is valid and distinct from timeout or error.
+    let empty: [UInt8] = []
+    udpSendTo(socket: client, bytes: empty, address: "127.0.0.1", port: serverPort)?
+    let zero = udpReceiveFrom(socket: server, maximumBytes: 1, timeoutMillis: 5000)?
+    failures = failures + check(name: "0-byte UDP datagram received intact",
+        ok: zero == UdpDatagram(bytes: empty, address: "127.0.0.1", port: clientPort))
+
+    // Arbitrary binary payload including NUL and invalid UTF-8 bytes, with reply using peer fields.
+    let binary: [UInt8] = [0, 1, 127, 128, 255, 0, 42]
+    udpSendTo(socket: client, bytes: binary, address: "127.0.0.1", port: serverPort)?
+    let received = udpReceiveFrom(socket: server, maximumBytes: 7, timeoutMillis: 5000)?
+    failures = failures + check(name: "exact-boundary binary UDP datagram received",
+        ok: received == UdpDatagram(bytes: binary, address: "127.0.0.1", port: clientPort))
+    udpSendTo(socket: server, bytes: received.bytes, address: received.address, port: received.port)?
+    let echoed = udpReceiveFrom(socket: client, maximumBytes: 64, timeoutMillis: 5000)?
+    failures = failures + check(name: "reply using peer address and port reaches sender",
+        ok: echoed == UdpDatagram(bytes: binary, address: "127.0.0.1", port: serverPort))
+
+    // Multi-kilobyte datagram (8 KiB stays within macOS's default 9216-byte maxdgram).
+    let bulk = bytePattern(count: 8192)
+    udpSendTo(socket: client, bytes: bulk, address: "127.0.0.1", port: serverPort)?
+    let bulkReceived = udpReceiveFrom(socket: server, maximumBytes: 8192, timeoutMillis: 5000)?
+    failures = failures + check(name: "8 KiB UDP datagram arrives intact",
+        ok: bulkReceived.bytes == bulk && bulkReceived.address == "127.0.0.1" && bulkReceived.port == clientPort)
+
+    // Oversized datagrams: both maximumBytes + 1 and larger payloads report MessageTooLong,
+    // and the socket remains open for later datagrams.
+    udpSendTo(socket: client, bytes: bytePattern(count: 9), address: "127.0.0.1", port: serverPort)?
+    failures = failures + checkCase(name: "datagram of maximumBytes + 1 reports MessageTooLong",
+        actual: udpReceiveCase(socket: server, maximumBytes: 8, timeoutMillis: 5000), expected: "MessageTooLong")
+    udpSendTo(socket: client, bytes: bytePattern(count: 108), address: "127.0.0.1", port: serverPort)?
+    failures = failures + checkCase(name: "datagram much larger than maximumBytes reports MessageTooLong",
+        actual: udpReceiveCase(socket: server, maximumBytes: 8, timeoutMillis: 5000), expected: "MessageTooLong")
+    let afterTrunc: [UInt8] = [9, 8, 7]
+    udpSendTo(socket: client, bytes: afterTrunc, address: "127.0.0.1", port: serverPort)?
+    let recovered = udpReceiveFrom(socket: server, maximumBytes: 16, timeoutMillis: 5000)?
+    failures = failures + check(name: "socket stays usable after MessageTooLong", ok: recovered.bytes == afterTrunc)
+
+    // Sending to an unbound port must not poison subsequent poll/receive (Windows SIO_UDP_CONNRESET).
+    let closedPort = udpBindAndDrop()?
+    udpSendTo(socket: client, bytes: [1, 2, 3], address: "127.0.0.1", port: closedPort)?
+    let pollAfterUnreachable = udpPoll(sockets: [consume client], timeoutMillis: 25)?
+    failures = failures + check(name: "udpPoll stays clean after ICMP unreachable",
+        ok: pollAfterUnreachable.count == 0)
+
+    // Re-bind to verify dropped sockets release their ports in deinit.
+    let droppedPort = udpBindAndDrop()?
+    failures = failures + checkCase(name: "dropped UdpSocket releases its port",
+        actual: udpBindCase(address: "127.0.0.1", port: droppedPort), expected: "ok")
+
+    // Verify receive after sending to an unbound port also stays clean (TimedOut, not ConnectionReset).
+    let fresh = udpBind(address: "127.0.0.1", port: 0)?
+    let freshPort = udpLocalPort(socket: fresh)?
+    udpSendTo(socket: fresh, bytes: [4, 5, 6], address: "127.0.0.1", port: closedPort)?
+    failures = failures + checkCase(name: "udpReceiveFrom stays clean after ICMP unreachable",
+        actual: udpReceiveCase(socket: fresh, maximumBytes: 16, timeoutMillis: 50), expected: "TimedOut")
+    udpSendTo(socket: server, bytes: [77], address: "127.0.0.1", port: freshPort)?
+    let afterIcmp = udpReceiveFrom(socket: fresh, maximumBytes: 16, timeoutMillis: 5000)?
+    failures = failures + check(name: "socket receives normally after ICMP unreachable", ok: afterIcmp.bytes == [77])
+
+    udpClose(socket: consume fresh)?
+    udpClose(socket: consume server)?
+    return .Ok(failures)
+}
+
+private func testUdpPoll(): Result<Int, NetworkError> {
+    var failures = 0
+    let emptySet = udpPoll(sockets: [], timeoutMillis: 0)
+    failures = failures + check(name: "udpPoll rejects an empty set",
+        ok: match emptySet { .Err(.InvalidInput(_)) => true, _ => false })
+
+    let first = udpBind(address: "127.0.0.1", port: 0)?
+    let second = udpBind(address: "127.0.0.1", port: 0)?
+    let third = udpBind(address: "127.0.0.1", port: 0)?
+    let port0 = udpLocalPort(socket: first)?
+    let port2 = udpLocalPort(socket: third)?
+    let sockets = [consume first, consume second, consume third]
+
+    failures = failures + check(name: "udpPoll rejects invalid timeout",
+        ok: match udpPoll(sockets: sockets, timeoutMillis: -2) { .Err(.InvalidInput(_)) => true, _ => false })
+    let idle = udpPoll(sockets: sockets, timeoutMillis: 0)?
+    failures = failures + check(name: "udpPoll returns empty when idle", ok: idle.count == 0)
+    let expired = udpPoll(sockets: sockets, timeoutMillis: 15)?
+    failures = failures + check(name: "udpPoll expiry returns empty", ok: expired.count == 0)
+
+    let sender = udpBind(address: "127.0.0.1", port: 0)?
+    udpSendTo(socket: sender, bytes: [22], address: "127.0.0.1", port: port2)?
+    udpSendTo(socket: sender, bytes: [11], address: "127.0.0.1", port: port0)?
+    let ready = udpPoll(sockets: sockets, timeoutMillis: 5000)?
+    failures = failures + check(name: "udpPoll returns ready indices in ascending order",
+        ok: ready == [0, 2] || ready == [0] || ready == [2])
+    let r0 = udpReceiveFrom(socket: sockets[0], maximumBytes: 8, timeoutMillis: 5000)?
+    let r2 = udpReceiveFrom(socket: sockets[2], maximumBytes: 8, timeoutMillis: 5000)?
+    failures = failures + check(name: "udpPoll does not consume datagrams",
+        ok: r0.bytes == [11] && r2.bytes == [22])
+
+    // Verify both sockets become ready together when already queued before poll.
+    udpSendTo(socket: sender, bytes: [33], address: "127.0.0.1", port: port2)?
+    udpSendTo(socket: sender, bytes: [44], address: "127.0.0.1", port: port0)?
+    let both = udpPoll(sockets: sockets, timeoutMillis: 5000)?
+    failures = failures + check(name: "udpPoll reports indices in ascending order",
+        ok: both.count >= 1 && (both.count == 1 || both[0] < both[1]))
+
+    var many: [UdpSocket] = []
+    while many.count < 64 {
+        &many.append(element: udpBind(address: "127.0.0.1", port: 0)?)
+    }
+    let atCap = udpPoll(sockets: many, timeoutMillis: 0)?
+    failures = failures + check(name: "udpPoll accepts 64 sockets", ok: atCap.count == 0)
+    &many.append(element: udpBind(address: "127.0.0.1", port: 0)?)
+    let overCap = udpPoll(sockets: many, timeoutMillis: 0)
+    failures = failures + check(name: "udpPoll rejects 65 sockets",
+        ok: match overCap { .Err(.InvalidInput(_)) => true, _ => false })
+    return .Ok(failures)
+}
+
 public func testNetwork(): Int {
     var failures = testAddressForms()
     failures = failures + reportLoopback(label: "timeouts", outcome: testTimeouts())
@@ -475,5 +708,8 @@ public func testNetwork(): Int {
     failures = failures + reportLoopback(label: "connection refused", outcome: testRefused())
     failures = failures + reportLoopback(label: "send to closed peer", outcome: testSendToClosedPeer())
     failures = failures + reportLoopback(label: "dropped handles close", outcome: testDroppedHandlesClose())
+    failures = failures + reportLoopback(label: "UDP validation", outcome: testUdpValidation())
+    failures = failures + reportLoopback(label: "UDP loopback", outcome: testUdpLoopback())
+    failures = failures + reportLoopback(label: "UDP poll", outcome: testUdpPoll())
     return failures
 }

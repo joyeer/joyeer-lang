@@ -78,6 +78,7 @@ iteration, a progress log, and deletion once every item is done. Start from the
 | [0016](plan/0016-swift-style-benchmarks.md) | Swift-style benchmark runner and reporting: in-process Joyeer timing over `stdout` + unified Python driver and Markdown reports |
 | [0017](plan/0017-desktop-ui-framework.md) | Desktop UI framework: GPUI-style GPU rendering, native text to Glyph Atlas, pure-Joyeer Flexbox, TEA pure-function components, and staged language/toolchain changes |
 | [0018](plan/0018-ios-ipados-ui-apps.md) | iOS and iPadOS UI applications: ARM64 cross-compilation, shared Metal/CoreText HAL, host-driven `AppDriver`, UIKit shell, and mobile controls |
+| [0019](plan/0019-windows-macos-remote-desktop.md) | Windows-to-macOS low-latency remote desktop in Joyeer: pure-Joyeer UDP streaming/control protocol over `System.udp*` with thin macOS/Windows media HAL shims |
 
 ## Decisions
 
@@ -131,6 +132,7 @@ in the spec.
 | [0043](decisions/0043-ui-platform-hal-and-scene-abi.md) | Desktop UI Platform HAL C ABI, generational handles, event wire layout, and `sokol_gfx` instanced GPU primitive layouts (accepted, M0) |
 | [0048](decisions/0048-ios-target-and-object-output.md) | iOS target platform (`@platform(ios)` / `@platform(darwin)`), `--target` cross-compilation, and `--emit-object` output (accepted, Phase 1) |
 | [0049](decisions/0049-mobile-ui-hal-and-host-driven-appdriver.md) | Mobile UI PlatformHAL extensions (Safe Area, touch, lifecycle) and `AppDriver` / iOS thread-synchronized architecture (accepted) |
+| [0050](decisions/0050-udp-networking.md) | Provisional IPv4 UDP networking in `System`: opaque `UdpSocket`, `UdpDatagram`, `MessageTooLong`, bounded waits, `udpPoll`, and buffer sizing (proposed) |
 
 ## Conventions
 

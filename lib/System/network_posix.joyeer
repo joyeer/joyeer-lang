@@ -51,6 +51,16 @@ private func receiveP(socket: Int32, buffer: inout [UInt8], count: Int, flags: I
 private func sendP(socket: Int32, buffer: [UInt8], count: Int, flags: Int32): Int
 
 @platform(darwin)
+@c_extern(symbol: "sendto", pointer: "buffer", pointer: "address")
+private func sendToP(socket: Int32, buffer: [UInt8], count: Int, flags: Int32,
+    address: [UInt8], addressLength: UInt32): Int
+
+@platform(darwin)
+@c_extern(symbol: "recvfrom", pointer: "buffer", pointer: "address", pointer: "addressLength")
+private func receiveFromP(socket: Int32, buffer: inout [UInt8], count: Int, flags: Int32,
+    address: inout [UInt8], addressLength: inout [UInt8]): Int
+
+@platform(darwin)
 @c_extern(symbol: "poll", pointer: "fds")
 private func pollP(fds: inout [UInt8], count: UInt32, timeout: Int32): Int32
 
@@ -84,6 +94,9 @@ func networkInvalidCode(): Int { return 22 }
 func networkTimeoutCode(): Int { return 60 }
 
 @platform(darwin)
+func networkMessageTooLongCode(): Int { return 40 }
+
+@platform(darwin)
 func classifyNetworkError(code: Int): NetworkError {
     if code == 22 { return .InvalidInput(code) }
     if code == 48 { return .AddressInUse(code) }
@@ -91,6 +104,7 @@ func classifyNetworkError(code: Int): NetworkError {
     if code == 1 || code == 13 { return .PermissionDenied(code) }
     if code == 61 { return .ConnectionRefused(code) }
     if code == 32 || code == 53 || code == 54 { return .ConnectionReset(code) }
+    if code == 40 { return .MessageTooLong(code) }
     if code == 60 { return .TimedOut(code) }
     return .Other(code)
 }
@@ -145,6 +159,70 @@ func nativeTcpOpen(): Int {
     let handle = outcome(status: socketP(family: 2, kind: 1, proto: 6) as Int)
     if handle < 0 { return handle }
     return configureSocket(handle: handle, accepted: false)
+}
+
+@platform(darwin)
+func nativeUdpOpen(): Int {
+    let handle = outcome(status: socketP(family: 2, kind: 2, proto: 17) as Int)
+    if handle < 0 { return handle }
+    let status = setCloseOnExec(handle: handle)
+    if status < 0 {
+        if nativeTcpClose(handle: handle) < 0 { }
+        return status
+    }
+    return handle
+}
+
+@platform(darwin)
+func nativeUdpSendTo(handle: Int, buffer: [UInt8], count: Int, address: Int, port: Int): Int {
+    let target = socketAddress(address: address, port: port)
+    var sent = 0 - interrupted
+    while sent == 0 - interrupted {
+        sent = outcome(status: sendToP(socket: handle as Int32, buffer: buffer, count: count, flags: 0,
+            address: target, addressLength: addressBytes as UInt32))
+    }
+    return sent
+}
+
+@platform(darwin)
+func nativeUdpReceiveFrom(handle: Int, buffer: inout [UInt8], count: Int, peer: inout [UInt8]): Int {
+    var length: [UInt8] = [16, 0, 0, 0]
+    var received = 0 - interrupted
+    while received == 0 - interrupted {
+        &length[0] = 16
+        &length[1] = 0
+        &length[2] = 0
+        &length[3] = 0
+        received = outcome(status: receiveFromP(socket: handle as Int32, buffer: &buffer, count: count, flags: 0,
+            address: &peer, addressLength: &length))
+    }
+    return received
+}
+
+@platform(darwin)
+func nativeUdpReceiveFromNonblocking(handle: Int, buffer: inout [UInt8], count: Int, peer: inout [UInt8]): Int {
+    var length: [UInt8] = [16, 0, 0, 0]
+    return outcome(status: receiveFromP(socket: handle as Int32, buffer: &buffer, count: count, flags: 0x80,
+        address: &peer, addressLength: &length))
+}
+
+@platform(darwin)
+func nativeUdpWaitOnce(handle: Int, timeoutMillis: Int): Int {
+    var entry = zeroBuffer(count: 8)
+    putInteger(bytes: &entry, offset: 0, width: 4, value: handle)
+    &entry[4] = 1  // POLLIN
+    let ready = outcome(status: pollP(fds: &entry, count: 1, timeout: timeoutMillis as Int32) as Int)
+    if ready > 0 && (entry[6] & 0x20) != 0 { return -9 }  // POLLNVAL -> EBADF
+    return ready
+}
+
+@platform(darwin)
+func nativeUdpSetBufferSize(handle: Int, receive: Bool, sizeBytes: Int): Int {
+    var value = zeroBuffer(count: 4)
+    putInteger(bytes: &value, offset: 0, width: 4, value: sizeBytes)
+    let option: Int32 = if receive { 0x1002 } else { 0x1001 }  // SO_RCVBUF / SO_SNDBUF
+    return outcome(status: setSocketOptionP(socket: handle as Int32, level: solSocket,
+        option: option, value: value, length: 4) as Int)
 }
 
 @platform(darwin)

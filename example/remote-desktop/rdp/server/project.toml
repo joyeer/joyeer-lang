@@ -1,0 +1,9 @@
+schema-version = 1
+
+[module]
+name = "remote_desktop.rdp.server"
+kind = "bin"
+output = "remote-desktop-rdp-server"
+sources = ["main.joyeer"]
+path-dependencies = ["../../protocol", "../tls", "../session"]
+dependencies = ["remote_desktop.transport", "remote_desktop.rdp.tls", "remote_desktop.rdp.session", "System", "Foundation"]

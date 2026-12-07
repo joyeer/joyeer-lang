@@ -1,0 +1,347 @@
+// [MS-RDPBCGR] T.125 MCS (BER Connect-Initial/Response & PER Domain/Channel PDUs)
+// and T.124 GCC Conference Create Request/Response user-data blocks.
+
+import System
+
+public let mcsServerChannelId: UInt16 = 1002
+public let mcsIoChannelId: UInt16 = 1003
+
+public struct McsClientSettings {
+    public let desktopWidth: UInt16
+    public let desktopHeight: UInt16
+    public let colorDepth: UInt16
+    public let desktopScaleFactor: UInt32
+    public let requestedProtocols: UInt32
+    public let channelNames: [String]
+}
+
+extension McsClientSettings: Equatable {}
+
+public enum McsPdu {
+    ErectDomain,
+    AttachUserRequest,
+    ChannelJoinRequest(UInt16, UInt16),          // initiator, channelId
+    SendDataRequest(UInt16, UInt16, [UInt8]),    // initiator, channelId, payload
+    Disconnect,
+}
+
+extension McsPdu: Equatable {}
+
+private func appendBerLength(out: inout [UInt8], length: Int) {
+    if length < 128 {
+        &out.append(element: length &as UInt8)
+    } else if length < 256 {
+        &out.append(element: 0x81)
+        &out.append(element: length &as UInt8)
+    } else {
+        &out.append(element: 0x82)
+        &out.append(element: ((length >> 8) & 0xFF) &as UInt8)
+        &out.append(element: (length & 0xFF) &as UInt8)
+    }
+}
+
+private func appendBerInteger(out: inout [UInt8], value: Int) {
+    &out.append(element: 0x02)
+    if value < 128 {
+        &out.append(element: 0x01)
+        &out.append(element: value &as UInt8)
+    } else if value < 32768 {
+        &out.append(element: 0x02)
+        &out.append(element: ((value >> 8) & 0xFF) &as UInt8)
+        &out.append(element: (value & 0xFF) &as UInt8)
+    } else {
+        &out.append(element: 0x03)
+        &out.append(element: ((value >> 16) & 0xFF) &as UInt8)
+        &out.append(element: ((value >> 8) & 0xFF) &as UInt8)
+        &out.append(element: (value & 0xFF) &as UInt8)
+    }
+}
+
+private func appendPerLength(out: inout [UInt8], length: Int) {
+    if length < 128 {
+        &out.append(element: length &as UInt8)
+    } else {
+        &out.append(element: (0x80 | ((length >> 8) & 0x3F)) &as UInt8)
+        &out.append(element: (length & 0xFF) &as UInt8)
+    }
+}
+
+private func findDucaSignature(bytes: [UInt8]): Int {
+    var i = 0
+    while i + 4 <= bytes.count {
+        if bytes[i] == 0x44 && bytes[i + 1] == 0x75 && bytes[i + 2] == 0x63 && bytes[i + 3] == 0x61 {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+private func trimAsciiName(bytes: [UInt8], start: Int, maxLen: Int): String {
+    var out: [UInt8] = []
+    var i = 0
+    while i < maxLen && start + i < bytes.count {
+        let b = bytes[start + i]
+        if b == 0 { break }
+        // Normalize ASCII uppercase A-Z to lowercase for case-insensitive matching.
+        let lower = if b >= 65 && b <= 90 { (b + 32) &as UInt8 } else { b }
+        &out.append(element: lower)
+        i = i + 1
+    }
+    return byteString(bytes: out)
+}
+
+// Parses MCS Connect-Initial (after X.224 Data 02 F0 80) to extract CS_CORE and CS_NET.
+public func parseMcsConnectInitial(mcsBytes: [UInt8]): Result<McsClientSettings, RdpProtocolError> {
+    if mcsBytes.count < 16 { return .Err(.Truncated) }
+    if mcsBytes[0] != 0x7F || mcsBytes[1] != 0x65 { return .Err(.InvalidHeader) }
+
+    let duca = findDucaSignature(bytes: mcsBytes)
+    if duca < 0 || duca + 5 >= mcsBytes.count { return .Err(.InvalidPayload) }
+
+    // After "Duca", PER-encoded length of GCC user-data block follows.
+    var pos = duca + 4
+    var udLen = 0
+    if (mcsBytes[pos] & 0x80) != 0 {
+        if pos + 2 > mcsBytes.count { return .Err(.Truncated) }
+        udLen = (((mcsBytes[pos] & 0x3F) as Int) << 8) | (mcsBytes[pos + 1] as Int)
+        pos = pos + 2
+    } else {
+        udLen = mcsBytes[pos] as Int
+        pos = pos + 1
+    }
+
+    var end = pos + udLen
+    if end > mcsBytes.count { end = mcsBytes.count }
+
+    var width: UInt16 = 1280
+    var height: UInt16 = 720
+    var colorDepth: UInt16 = 32
+    var scaleFactor: UInt32 = 100
+    var requestedProtocols: UInt32 = rdpProtocolSsl
+    var channels: [String] = []
+
+    while pos + 4 <= end {
+        let blockType = rdpReadU16LE(bytes: mcsBytes, offset: pos)
+        let blockLen = rdpReadU16LE(bytes: mcsBytes, offset: pos + 2) as Int
+        if blockLen < 4 || pos + blockLen > end { break }
+
+        if blockType == 0xC001 && blockLen >= 16 {
+            // CS_CORE ([MS-RDPBCGR] §2.2.1.3.2):
+            //   offset 8: desktopWidth (u16), offset 10: desktopHeight (u16),
+            //   offset 212: serverSelectedProtocol (u32), offset 226: desktopScaleFactor (u32).
+            width = rdpReadU16LE(bytes: mcsBytes, offset: pos + 8)
+            height = rdpReadU16LE(bytes: mcsBytes, offset: pos + 10)
+            colorDepth = rdpReadU16LE(bytes: mcsBytes, offset: pos + 12)
+            if blockLen >= 216 {
+                requestedProtocols = rdpReadU32LE(bytes: mcsBytes, offset: pos + 212)
+            }
+            if blockLen >= 230 {
+                let sf = rdpReadU32LE(bytes: mcsBytes, offset: pos + 226)
+                if sf >= 100 && sf <= 500 { scaleFactor = sf }
+            }
+        } else if blockType == 0xC003 && blockLen >= 8 {
+            // CS_NET ([MS-RDPBCGR] §2.2.1.3.4)
+            let count = rdpReadU32LE(bytes: mcsBytes, offset: pos + 4) as Int
+            var idx = 0
+            while idx < count && idx < 31 {
+                let entryOff = pos + 8 + idx * 12
+                if entryOff + 12 > pos + blockLen { break }
+                let name = trimAsciiName(bytes: mcsBytes, start: entryOff, maxLen: 8)
+                &channels.append(element: name)
+                idx = idx + 1
+            }
+        }
+        pos = pos + blockLen
+    }
+
+    return .Ok(McsClientSettings(
+        desktopWidth: width,
+        desktopHeight: height,
+        colorDepth: colorDepth,
+        desktopScaleFactor: scaleFactor,
+        requestedProtocols: requestedProtocols,
+        channelNames: channels))
+}
+
+// Builds MCS Connect-Response (BER 0x7F 0x66) wrapped in X.224 Data + TPKT.
+// Uses encryptionMethod=0, encryptionLevel=0 (TLS handles transport encryption).
+public func buildMcsConnectResponse(clientRequestedProtocols: UInt32,
+    staticChannelIds: [UInt16]): [UInt8] {
+    // 1. Build Server User Data blocks (SC_CORE, SC_SECURITY, SC_NET).
+    var userData: [UInt8] = []
+
+    // SC_CORE (0x0C01), length 12 bytes (or 16 bytes with earlyCapabilityFlags).
+    rdpAppendU16LE(out: &userData, value: 0x0C01)
+    rdpAppendU16LE(out: &userData, value: 12)
+    rdpAppendU32LE(out: &userData, value: 0x00080004)  // RDP 5.0–10.x
+    rdpAppendU32LE(out: &userData, value: clientRequestedProtocols)
+
+    // SC_SECURITY (0x0C02), length 12 bytes (TLS mode: encryptionMethod=0, encryptionLevel=0).
+    rdpAppendU16LE(out: &userData, value: 0x0C02)
+    rdpAppendU16LE(out: &userData, value: 12)
+    rdpAppendU32LE(out: &userData, value: 0)
+    rdpAppendU32LE(out: &userData, value: 0)
+
+    // SC_NET (0x0C03): MCSChannelId (1003), channelCount, u16LE IDs, optional 2B alignment pad.
+    let padCount = if (staticChannelIds.count % 2) != 0 { 2 } else { 0 }
+    let scNetLen = 8 + staticChannelIds.count * 2 + padCount
+    rdpAppendU16LE(out: &userData, value: 0x0C03)
+    rdpAppendU16LE(out: &userData, value: scNetLen as UInt16)
+    rdpAppendU16LE(out: &userData, value: mcsIoChannelId)
+    rdpAppendU16LE(out: &userData, value: staticChannelIds.count as UInt16)
+    var i = 0
+    while i < staticChannelIds.count {
+        rdpAppendU16LE(out: &userData, value: staticChannelIds[i])
+        i = i + 1
+    }
+    rdpAppendZeros(out: &userData, count: padCount)
+
+    // 2. Wrap in T.124 GCC Conference Create Response ([MS-RDPBCGR] §4.1.4).
+    var gccTail: [UInt8] = [
+        0x14, 0x76, 0x0A, 0x01, 0x01, 0x00, 0x01, 0xC0, 0x00,
+        0x4D, 0x63, 0x44, 0x6E, // "McDn"
+    ]
+    appendPerLength(out: &gccTail, length: userData.count)
+    rdpAppendBytes(out: &gccTail, bytes: userData)
+
+    var gcc: [UInt8] = [0x00, 0x05, 0x00, 0x14, 0x7C, 0x00, 0x01]
+    appendPerLength(out: &gcc, length: gccTail.count)
+    rdpAppendBytes(out: &gcc, bytes: gccTail)
+
+    // 3. Build BER DomainParameters SEQUENCE (0x30).
+    var domBody: [UInt8] = []
+    appendBerInteger(out: &domBody, value: 34)    // maxChannelIds
+    appendBerInteger(out: &domBody, value: 2)     // maxUserIds
+    appendBerInteger(out: &domBody, value: 0)     // maxTokenIds
+    appendBerInteger(out: &domBody, value: 1)     // numPriorities
+    appendBerInteger(out: &domBody, value: 0)     // minThroughput
+    appendBerInteger(out: &domBody, value: 1)     // maxHeight
+    appendBerInteger(out: &domBody, value: 65535) // maxMCSPDUsize
+    appendBerInteger(out: &domBody, value: 2)     // protocolVersion
+
+    var mcsBody: [UInt8] = [
+        0x0A, 0x01, 0x00, // result = rt-successful (0)
+        0x02, 0x01, 0x00, // calledConnectId = 0
+        0x30,             // domainParameters SEQUENCE
+    ]
+    appendBerLength(out: &mcsBody, length: domBody.count)
+    rdpAppendBytes(out: &mcsBody, bytes: domBody)
+    &mcsBody.append(element: 0x04) // userData OCTET STRING
+    appendBerLength(out: &mcsBody, length: gcc.count)
+    rdpAppendBytes(out: &mcsBody, bytes: gcc)
+
+    var mcs: [UInt8] = [0x7F, 0x66]
+    appendBerLength(out: &mcs, length: mcsBody.count)
+    rdpAppendBytes(out: &mcs, bytes: mcsBody)
+    return wrapX224Data(mcsPayload: mcs)
+}
+
+// Parses a PER-encoded MCS Domain PDU (after X.224 Data 02 F0 80).
+public func parseMcsPdu(mcsBytes: [UInt8]): Result<McsPdu, RdpProtocolError> {
+    if mcsBytes.count < 1 { return .Err(.Truncated) }
+    let tag = (mcsBytes[0] >> 2) & 0x3F
+
+    if tag == 1 {
+        return .Ok(.ErectDomain)
+    }
+    if tag == 8 {
+        return .Ok(.Disconnect)
+    }
+    if tag == 10 {
+        return .Ok(.AttachUserRequest)
+    }
+    if tag == 14 {
+        if mcsBytes.count < 5 { return .Err(.Truncated) }
+        let initiator = (rdpReadU16BE(bytes: mcsBytes, offset: 1) + 1001) as UInt16
+        let channelId = rdpReadU16BE(bytes: mcsBytes, offset: 3)
+        return .Ok(.ChannelJoinRequest(initiator, channelId))
+    }
+    if tag == 25 {
+        if mcsBytes.count < 7 { return .Err(.Truncated) }
+        let initiator = (rdpReadU16BE(bytes: mcsBytes, offset: 1) + 1001) as UInt16
+        let channelId = rdpReadU16BE(bytes: mcsBytes, offset: 3)
+        // Byte 5 is dataPriority + segmentation (typically 0x70).
+        var off = 6
+        var len = 0
+        if (mcsBytes[off] & 0x80) != 0 {
+            if off + 2 > mcsBytes.count { return .Err(.Truncated) }
+            len = (((mcsBytes[off] & 0x3F) as Int) << 8) | (mcsBytes[off + 1] as Int)
+            off = off + 2
+        } else {
+            len = mcsBytes[off] as Int
+            off = off + 1
+        }
+        if off + len > mcsBytes.count { len = mcsBytes.count - off }
+        return .Ok(.SendDataRequest(initiator, channelId, rdpSliceBytes(bytes: mcsBytes, start: off, count: len)))
+    }
+    return .Err(.UnsupportedPdu)
+}
+
+public func buildAttachUserConfirm(userId: UInt16): [UInt8] {
+    var mcs: [UInt8] = [0x2E, 0x00]
+    rdpAppendU16BE(out: &mcs, value: (userId - 1001) as UInt16)
+    return wrapX224Data(mcsPayload: mcs)
+}
+
+public func buildChannelJoinConfirm(userId: UInt16, channelId: UInt16): [UInt8] {
+    var mcs: [UInt8] = [0x3E, 0x00]
+    rdpAppendU16BE(out: &mcs, value: (userId - 1001) as UInt16)
+    rdpAppendU16BE(out: &mcs, value: channelId)
+    rdpAppendU16BE(out: &mcs, value: channelId)
+    return wrapX224Data(mcsPayload: mcs)
+}
+
+public func buildSendDataIndication(initiator: UInt16, channelId: UInt16, payload: [UInt8]): [UInt8] {
+    var mcs: [UInt8] = [0x68]
+    rdpAppendU16BE(out: &mcs, value: (initiator - 1001) as UInt16)
+    rdpAppendU16BE(out: &mcs, value: channelId)
+    &mcs.append(element: 0x70)
+    appendPerLength(out: &mcs, length: payload.count)
+    rdpAppendBytes(out: &mcs, bytes: payload)
+    return wrapX224Data(mcsPayload: mcs)
+}
+
+// Client-side MCS Connect-Initial builder (used by automated loopback tests).
+public func buildMcsConnectInitialForTest(width: UInt16, height: UInt16,
+    channelNames: [String]): [UInt8] {
+    var ud: [UInt8] = []
+    // CS_CORE (0xC001), 230 bytes matching [MS-RDPBCGR] §2.2.1.3.2 offsets.
+    rdpAppendU16LE(out: &ud, value: 0xC001)
+    rdpAppendU16LE(out: &ud, value: 230)
+    rdpAppendU32LE(out: &ud, value: 0x00080004)
+    rdpAppendU16LE(out: &ud, value: width)
+    rdpAppendU16LE(out: &ud, value: height)
+    rdpAppendU16LE(out: &ud, value: 0xCA01)
+    rdpAppendZeros(out: &ud, count: 198)            // reaches offset 212
+    rdpAppendU32LE(out: &ud, value: rdpProtocolSsl) // offset 212: serverSelectedProtocol
+    rdpAppendZeros(out: &ud, count: 10)             // physicalW(4)+physicalH(4)+orientation(2) -> 226
+    rdpAppendU32LE(out: &ud, value: 100)            // offset 226: desktopScaleFactor
+
+    if channelNames.count > 0 {
+        let netLen = 8 + channelNames.count * 12
+        rdpAppendU16LE(out: &ud, value: 0xC003)
+        rdpAppendU16LE(out: &ud, value: netLen as UInt16)
+        rdpAppendU32LE(out: &ud, value: channelNames.count as UInt32)
+        var i = 0
+        while i < channelNames.count {
+            let utf8 = channelNames[i].utf8()
+            var j = 0
+            while j < 8 {
+                if j < utf8.count { &ud.append(element: utf8[j]) } else { &ud.append(element: 0) }
+                j = j + 1
+            }
+            rdpAppendU32LE(out: &ud, value: 0)
+            i = i + 1
+        }
+    }
+
+    var gcc: [UInt8] = [0x44, 0x75, 0x63, 0x61] // "Duca"
+    appendPerLength(out: &gcc, length: ud.count)
+    rdpAppendBytes(out: &gcc, bytes: ud)
+
+    var mcs: [UInt8] = [0x7F, 0x65]
+    appendBerLength(out: &mcs, length: gcc.count)
+    rdpAppendBytes(out: &mcs, bytes: gcc)
+    return wrapX224Data(mcsPayload: mcs)
+}

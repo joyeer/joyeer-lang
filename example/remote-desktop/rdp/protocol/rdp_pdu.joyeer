@@ -1,0 +1,466 @@
+// [MS-RDPBCGR] Licensing, DemandActive/ConfirmActive Capabilities,
+// Connection Finalization, Fast-Path Output (Surface Commands / Hardware Cursor),
+// and Fast-Path / Slow-Path Input parsing.
+
+public let rdpShareId: UInt32 = 0x000103EA
+
+// Share Control PDU types (low 4 bits of pduType).
+public let pduTypeDemandActive: UInt16 = 0x0011
+public let pduTypeConfirmActive: UInt16 = 0x0013
+public let pduTypeDeactivateAll: UInt16 = 0x0016
+public let pduTypeData: UInt16 = 0x0017
+
+// Share Data PDU pduType2 values.
+public let pduType2Control: UInt8 = 20
+public let pduType2Pointer: UInt8 = 27
+public let pduType2Input: UInt8 = 28
+public let pduType2Synchronize: UInt8 = 31
+public let pduType2RefreshRect: UInt8 = 33
+public let pduType2SuppressOutput: UInt8 = 35
+public let pduType2ShutdownRequest: UInt8 = 36
+public let pduType2ShutdownDenied: UInt8 = 37
+public let pduType2FontList: UInt8 = 39
+public let pduType2FontMap: UInt8 = 40
+public let pduType2PersistentKeyList: UInt8 = 43
+
+// Control actions.
+public let ctrlActionRequestControl: UInt16 = 1
+public let ctrlActionGrantedControl: UInt16 = 2
+public let ctrlActionCooperate: UInt16 = 4
+
+// Pointer flags (MS-RDPBCGR §2.2.8.1.1.3.1.1.3).
+public let ptrFlagHwheel: UInt16 = 0x0400
+public let ptrFlagWheel: UInt16 = 0x0200
+public let ptrFlagWheelNegative: UInt16 = 0x0100
+public let ptrFlagMove: UInt16 = 0x0800
+public let ptrFlagDown: UInt16 = 0x8000
+public let ptrFlagButton1: UInt16 = 0x1000
+public let ptrFlagButton2: UInt16 = 0x2000
+public let ptrFlagButton3: UInt16 = 0x4000
+
+public let ptrxFlagDown: UInt16 = 0x8000
+public let ptrxFlagButton1: UInt16 = 0x0001
+public let ptrxFlagButton2: UInt16 = 0x0002
+
+public enum RdpInputEvent {
+    Scancode(UInt8, Bool, Bool, Bool), // scancode, extended, extended1, pressed
+    Mouse(Int32, Int32, UInt16),       // x, y, ptrFlags
+    MouseX(Int32, Int32, UInt16),      // x, y, ptrxFlags
+    Unicode(UInt16, Bool),             // utf16CodeUnit, pressed
+    Sync(UInt8),                       // toggleFlags
+}
+
+extension RdpInputEvent: Equatable {}
+
+// Builds the Server License Error PDU - Valid Client (STATUS_VALID_CLIENT).
+// Over TLS (PROTOCOL_SSL), no encryption is applied; flags = SEC_LICENSE_PKT (0x0080).
+public func buildLicenseValidClientPdu(userId: UInt16): [UInt8] {
+    var payload: [UInt8] = []
+    // TS_SECURITY_HEADER (4 bytes)
+    rdpAppendU16LE(out: &payload, value: 0x0080) // SEC_LICENSE_PKT
+    rdpAppendU16LE(out: &payload, value: 0x0000)
+    // LICENSE_PREAMBLE (4 bytes)
+    &payload.append(element: 0xFF)               // ERROR_ALERT
+    &payload.append(element: 0x03)               // PREAMBLE_VERSION_3_0
+    rdpAppendU16LE(out: &payload, value: 16)     // wMsgSize = 16
+    // LICENSE_ERROR_MESSAGE (12 bytes)
+    rdpAppendU32LE(out: &payload, value: 0x00000007) // STATUS_VALID_CLIENT
+    rdpAppendU32LE(out: &payload, value: 0x00000002) // ST_NO_TRANSITION
+    rdpAppendU16LE(out: &payload, value: 0x0004)     // BB_ERROR_BLOB
+    rdpAppendU16LE(out: &payload, value: 0x0000)     // wBlobLen = 0
+    let _unusedUser = userId
+    return buildSendDataIndication(initiator: mcsServerChannelId, channelId: mcsIoChannelId, payload: payload)
+}
+
+private func appendCapSet(out: inout [UInt8], capType: UInt16, body: [UInt8]) {
+    rdpAppendU16LE(out: &out, value: capType)
+    rdpAppendU16LE(out: &out, value: (4 + body.count) as UInt16)
+    rdpAppendBytes(out: &out, bytes: body)
+}
+
+// Builds Server Demand Active PDU ([MS-RDPBCGR] §2.2.1.13.1).
+public func buildDemandActivePdu(userId: UInt16, width: UInt16, height: UInt16): [UInt8] {
+    var caps: [UInt8] = []
+    var capCount: UInt16 = 0
+
+    // 1. CAPSTYPE_GENERAL (1), 20-byte body
+    var gen: [UInt8] = []
+    rdpAppendU16LE(out: &gen, value: 1)      // OSMAJORTYPE_WINDOWS
+    rdpAppendU16LE(out: &gen, value: 3)      // OSMINORTYPE_WINDOWS_NT
+    rdpAppendU16LE(out: &gen, value: 0x0200) // TS_CAPS_PROTOCOLVERSION
+    rdpAppendU16LE(out: &gen, value: 0)      // pad2octetsA
+    rdpAppendU16LE(out: &gen, value: 0)      // generalCompressionTypes
+    // extraFlags: FASTPATH_OUTPUT_SUPPORTED (0x0001) | LONG_CREDENTIALS (0x0004) |
+    //             AUTORECONNECT (0x0008) | NO_BITMAP_COMPRESSION_HDR (0x0400)
+    rdpAppendU16LE(out: &gen, value: 0x040D)
+    rdpAppendU16LE(out: &gen, value: 0)      // updateCapabilityFlag
+    rdpAppendU16LE(out: &gen, value: 0)      // remoteUnshareFlag
+    rdpAppendU16LE(out: &gen, value: 0)      // generalCompressionLevel
+    &gen.append(element: 1)                  // refreshRectSupport
+    &gen.append(element: 1)                  // suppressOutputSupport
+    appendCapSet(out: &caps, capType: 1, body: gen)
+    capCount = capCount + 1
+
+    // 2. CAPSTYPE_BITMAP (2), 24-byte body
+    var bmp: [UInt8] = []
+    rdpAppendU16LE(out: &bmp, value: 32)     // preferredBitsPerPixel
+    rdpAppendU16LE(out: &bmp, value: 1)      // receive1BitPerPixel
+    rdpAppendU16LE(out: &bmp, value: 1)      // receive4BitsPerPixel
+    rdpAppendU16LE(out: &bmp, value: 1)      // receive8BitsPerPixel
+    rdpAppendU16LE(out: &bmp, value: width)
+    rdpAppendU16LE(out: &bmp, value: height)
+    rdpAppendU16LE(out: &bmp, value: 0)      // pad2octets
+    rdpAppendU16LE(out: &bmp, value: 1)      // desktopResizeFlag
+    rdpAppendU16LE(out: &bmp, value: 1)      // bitmapCompressionFlag
+    &bmp.append(element: 0)                  // highColorFlags
+    &bmp.append(element: 0x1E)               // drawingFlags (32bpp + dynamic color fidelity)
+    rdpAppendU16LE(out: &bmp, value: 1)      // multipleRectangleSupport
+    rdpAppendU16LE(out: &bmp, value: 0)      // pad2octetsB
+    appendCapSet(out: &caps, capType: 2, body: bmp)
+    capCount = capCount + 1
+
+    // 3. CAPSTYPE_ORDER (3), 84-byte body (minimal orders)
+    var ord: [UInt8] = []
+    rdpAppendZeros(out: &ord, count: 16)     // terminalDescriptor
+    rdpAppendU32LE(out: &ord, value: 0)      // pad4octetsA
+    rdpAppendU16LE(out: &ord, value: 1)      // desktopSaveXGranularity
+    rdpAppendU16LE(out: &ord, value: 20)     // desktopSaveYGranularity
+    rdpAppendU16LE(out: &ord, value: 0)      // pad2octetsA
+    rdpAppendU16LE(out: &ord, value: 1)      // maximumOrderLevel
+    rdpAppendU16LE(out: &ord, value: 0)      // numberFonts
+    rdpAppendU16LE(out: &ord, value: 0x0022) // orderFlags (NEGOTIATEORDERSUPPORT | ZEROBOUNDSDELTASSUPPORT)
+    rdpAppendZeros(out: &ord, count: 32)     // orderSupport[32]
+    rdpAppendU16LE(out: &ord, value: 0)      // textFlags
+    rdpAppendU16LE(out: &ord, value: 0)      // orderSupportExFlags
+    rdpAppendU32LE(out: &ord, value: 0)      // pad4octetsB
+    rdpAppendU32LE(out: &ord, value: 230400) // desktopSaveSize
+    rdpAppendU16LE(out: &ord, value: 0)      // pad2octetsC
+    rdpAppendU16LE(out: &ord, value: 0)      // pad2octetsD
+    rdpAppendU16LE(out: &ord, value: 0)      // textANSICodePage
+    rdpAppendU16LE(out: &ord, value: 0)      // pad2octetsE
+    appendCapSet(out: &caps, capType: 3, body: ord)
+    capCount = capCount + 1
+
+    // 4. CAPSTYPE_POINTER (8), 6-byte body
+    var ptr: [UInt8] = []
+    rdpAppendU16LE(out: &ptr, value: 1)  // colorPointerFlag
+    rdpAppendU16LE(out: &ptr, value: 25) // colorPointerCacheSize
+    rdpAppendU16LE(out: &ptr, value: 25) // pointerCacheSize
+    appendCapSet(out: &caps, capType: 8, body: ptr)
+    capCount = capCount + 1
+
+    // 5. CAPSTYPE_SHARE (9), 4-byte body
+    var shr: [UInt8] = []
+    rdpAppendU16LE(out: &shr, value: 1002) // nodeId
+    rdpAppendU16LE(out: &shr, value: 0)    // pad2octets
+    appendCapSet(out: &caps, capType: 9, body: shr)
+    capCount = capCount + 1
+
+    // 6. CAPSTYPE_COLORCACHE (10), 4-byte body
+    var cc: [UInt8] = []
+    rdpAppendU16LE(out: &cc, value: 6)
+    rdpAppendU16LE(out: &cc, value: 0)
+    appendCapSet(out: &caps, capType: 10, body: cc)
+    capCount = capCount + 1
+
+    // 7. CAPSTYPE_INPUT (13), 84-byte body
+    var inp: [UInt8] = []
+    // INPUT_FLAG_SCANCODES (0x01) | MOUSEX (0x04) | FASTPATH_INPUT (0x08) |
+    // UNICODE (0x10) | FASTPATH_INPUT2 (0x20)
+    rdpAppendU16LE(out: &inp, value: 0x003D)
+    rdpAppendU16LE(out: &inp, value: 0) // pad2octetsA
+    rdpAppendZeros(out: &inp, count: 80)
+    appendCapSet(out: &caps, capType: 13, body: inp)
+    capCount = capCount + 1
+
+    // 8. CAPSTYPE_VIRTUALCHANNEL (20), 8-byte body
+    var vc: [UInt8] = []
+    rdpAppendU32LE(out: &vc, value: 0)    // VCCAPS_NO_COMPR
+    rdpAppendU32LE(out: &vc, value: 1600) // VCChunkSize
+    appendCapSet(out: &caps, capType: 20, body: vc)
+    capCount = capCount + 1
+
+    // 9. CAPSTYPE_MULTIFRAGMENTUPDATE (26), 4-byte body
+    var mf: [UInt8] = []
+    rdpAppendU32LE(out: &mf, value: 0x00200000) // 2 MiB max fragment
+    appendCapSet(out: &caps, capType: 26, body: mf)
+    capCount = capCount + 1
+
+    // 10. CAPSTYPE_LARGE_POINTER (27), 2-byte body: LARGE_POINTER_FLAG_96x96 (0x0001)
+    var lp: [UInt8] = []
+    rdpAppendU16LE(out: &lp, value: 0x0001)
+    appendCapSet(out: &caps, capType: 27, body: lp)
+    capCount = capCount + 1
+
+    // 11. CAPSTYPE_SURFACE_COMMANDS (28), 8-byte body
+    var sc: [UInt8] = []
+    // SURFCMDS_SETSURFACEBITS (0x02) | FRAMEMARKER (0x10) | STREAMSURFACEBITS (0x40)
+    rdpAppendU32LE(out: &sc, value: 0x00000052)
+    rdpAppendU32LE(out: &sc, value: 0)
+    appendCapSet(out: &caps, capType: 28, body: sc)
+    capCount = capCount + 1
+
+    // 11. CAPSTYPE_FONT (14), 4-byte body
+    var fnt: [UInt8] = []
+    rdpAppendU16LE(out: &fnt, value: 1) // FONTSUPPORT_FONTLIST
+    rdpAppendU16LE(out: &fnt, value: 0)
+    appendCapSet(out: &caps, capType: 14, body: fnt)
+    capCount = capCount + 1
+
+    // 12. CAPSTYPE_BITMAPCODECS (29), 1-byte body (0 extra codecs; EGFX runs on drdynvc)
+    var bc: [UInt8] = [0]
+    appendCapSet(out: &caps, capType: 29, body: bc)
+    capCount = capCount + 1
+
+    var body: [UInt8] = []
+    rdpAppendU32LE(out: &body, value: rdpShareId)
+    rdpAppendU16LE(out: &body, value: 4) // lengthSourceDescriptor ("RDP\0")
+    rdpAppendU16LE(out: &body, value: (4 + caps.count) as UInt16) // lengthCombinedCapabilities
+    &body.append(element: 0x52) // 'R'
+    &body.append(element: 0x44) // 'D'
+    &body.append(element: 0x50) // 'P'
+    &body.append(element: 0x00)
+    rdpAppendU16LE(out: &body, value: capCount)
+    rdpAppendU16LE(out: &body, value: 0) // pad2Octets
+    rdpAppendBytes(out: &body, bytes: caps)
+    rdpAppendU32LE(out: &body, value: 0) // sessionId
+
+    var pdu: [UInt8] = []
+    rdpAppendU16LE(out: &pdu, value: (6 + body.count) as UInt16)
+    rdpAppendU16LE(out: &pdu, value: pduTypeDemandActive)
+    rdpAppendU16LE(out: &pdu, value: mcsServerChannelId)
+    rdpAppendBytes(out: &pdu, bytes: body)
+    let _unusedUser = userId
+    return buildSendDataIndication(initiator: mcsServerChannelId, channelId: mcsIoChannelId, payload: pdu)
+}
+
+// Wraps a Share Data PDU (TS_SHARECONTROLHEADER + TS_SHAREDATAHEADER + body).
+public func buildShareDataPdu(userId: UInt16, pduType2: UInt8, body: [UInt8]): [UInt8] {
+    let totalLen = 18 + body.count
+    var pdu: [UInt8] = []
+    rdpAppendU16LE(out: &pdu, value: totalLen as UInt16)
+    rdpAppendU16LE(out: &pdu, value: pduTypeData)
+    rdpAppendU16LE(out: &pdu, value: mcsServerChannelId)
+    // TS_SHAREDATAHEADER (12 bytes)
+    rdpAppendU32LE(out: &pdu, value: rdpShareId)
+    &pdu.append(element: 0)    // pad1
+    &pdu.append(element: 1)    // streamId = STREAM_LOW
+    rdpAppendU16LE(out: &pdu, value: (4 + body.count) as UInt16) // uncompressedLength
+    &pdu.append(element: pduType2)
+    &pdu.append(element: 0)    // compressedType
+    rdpAppendU16LE(out: &pdu, value: 0) // compressedLength
+    rdpAppendBytes(out: &pdu, bytes: body)
+    let _unusedUser = userId
+    return buildSendDataIndication(initiator: mcsServerChannelId, channelId: mcsIoChannelId, payload: pdu)
+}
+
+public func buildServerSynchronizePdu(userId: UInt16): [UInt8] {
+    var body: [UInt8] = []
+    rdpAppendU16LE(out: &body, value: 1) // SYNCMSGTYPE_SYNC
+    rdpAppendU16LE(out: &body, value: userId)
+    return buildShareDataPdu(userId: userId, pduType2: pduType2Synchronize, body: body)
+}
+
+public func buildServerControlPdu(userId: UInt16, action: UInt16, grantId: UInt16,
+    controlId: UInt32): [UInt8] {
+    var body: [UInt8] = []
+    rdpAppendU16LE(out: &body, value: action)
+    rdpAppendU16LE(out: &body, value: grantId)
+    rdpAppendU32LE(out: &body, value: controlId)
+    return buildShareDataPdu(userId: userId, pduType2: pduType2Control, body: body)
+}
+
+public func buildServerFontMapPdu(userId: UInt16): [UInt8] {
+    var body: [UInt8] = []
+    rdpAppendU16LE(out: &body, value: 0) // numberEntries
+    rdpAppendU16LE(out: &body, value: 0) // totalNumEntries
+    rdpAppendU16LE(out: &body, value: 3) // mapFlags (FIRST | LAST)
+    rdpAppendU16LE(out: &body, value: 4) // entrySize
+    return buildShareDataPdu(userId: userId, pduType2: pduType2FontMap, body: body)
+}
+
+// Wraps one Fast-Path output update ([MS-RDPBCGR] §2.2.9.1.2).
+public func buildFastPathOutputUpdate(updateCode: UInt8, updateData: [UInt8]): [UInt8] {
+    // fpOutputHeader = 0x00 (action=0 FASTPATH_OUTPUT_ACTION_FASTPATH, flags=0 no encryption)
+    // Inner update: updateHeader (1B), size (2B LE), updateData
+    let innerLen = 3 + updateData.count
+    let totalLen = if innerLen + 2 < 128 { innerLen + 2 } else { innerLen + 3 }
+    var out: [UInt8] = [0x00]
+    if totalLen < 128 {
+        &out.append(element: totalLen &as UInt8)
+    } else {
+        &out.append(element: (0x80 | ((totalLen >> 8) & 0x7F)) &as UInt8)
+        &out.append(element: (totalLen & 0xFF) &as UInt8)
+    }
+    &out.append(element: updateCode)
+    rdpAppendU16LE(out: &out, value: updateData.count as UInt16)
+    rdpAppendBytes(out: &out, bytes: updateData)
+    return out
+}
+
+// Fast-Path Surface Command Frame Marker (BEGIN = 0, END = 1).
+public func buildFastPathFrameMarker(action: UInt16, frameId: UInt32): [UInt8] {
+    var data: [UInt8] = []
+    rdpAppendU16LE(out: &data, value: 0x0004) // CMDTYPE_FRAME_MARKER
+    rdpAppendU16LE(out: &data, value: action)
+    rdpAppendU32LE(out: &data, value: frameId)
+    return buildFastPathOutputUpdate(updateCode: 0x04, updateData: data)
+}
+
+// Fast-Path Surface Command Set Surface Bits (32bpp uncompressed BGRA, bottom-up).
+public func buildFastPathSetSurfaceBitsBgra(left: UInt16, top: UInt16, width: UInt16,
+    height: UInt16, bgraBottomUp: [UInt8]): [UInt8] {
+    var data: [UInt8] = []
+    rdpAppendU16LE(out: &data, value: 0x0001) // CMDTYPE_SET_SURFACE_BITS
+    rdpAppendU16LE(out: &data, value: left)
+    rdpAppendU16LE(out: &data, value: top)
+    rdpAppendU16LE(out: &data, value: (left + width) as UInt16)
+    rdpAppendU16LE(out: &data, value: (top + height) as UInt16)
+    // TS_BITMAP_DATA_EX (12 bytes + bitmapData)
+    &data.append(element: 32)                 // bpp
+    &data.append(element: 0)                  // flags
+    &data.append(element: 0)                  // reserved
+    &data.append(element: 0)                  // codecID = CODEC_ID_NONE
+    rdpAppendU16LE(out: &data, value: width)
+    rdpAppendU16LE(out: &data, value: height)
+    rdpAppendU32LE(out: &data, value: bgraBottomUp.count as UInt32)
+    rdpAppendBytes(out: &data, bytes: bgraBottomUp)
+    return buildFastPathOutputUpdate(updateCode: 0x04, updateData: data)
+}
+
+// Fast-Path New Pointer Update (0x0B): sends RGBA8 cursor (<= 60x60 via CAPSTYPE_LARGE_POINTER)
+// as 32bpp BGRA bottom-up XOR bitmap + 1bpp AND mask for native zero-lag Windows HiDPI cursor.
+public func buildFastPathNewPointer(cacheIndex: UInt16, width: UInt16, height: UInt16,
+    hotspotX: UInt16, hotspotY: UInt16, rgba: [UInt8]): [UInt8] {
+    let w = width as Int
+    let h = height as Int
+    if w <= 0 || h <= 0 || w > 60 || h > 60 || rgba.count != w * h * 4 {
+        return buildFastPathOutputUpdate(updateCode: 0x05, updateData: []) // PTR_NULL
+    }
+    var xorMask: [UInt8] = []
+    var row = h - 1
+    while row >= 0 {
+        var col = 0
+        while col < w {
+            let off = (row * w + col) * 4
+            &xorMask.append(element: rgba[off + 2]) // B
+            &xorMask.append(element: rgba[off + 1]) // G
+            &xorMask.append(element: rgba[off + 0]) // R
+            &xorMask.append(element: rgba[off + 3]) // A
+            col = col + 1
+        }
+        row = row - 1
+    }
+    // 1bpp AND mask padded to 2-byte scanline boundary (all zeros since 32bpp alpha is present).
+    let andStride = ((w + 15) / 16) * 2
+    let andBytes = andStride * h
+
+    var data: [UInt8] = []
+    rdpAppendU16LE(out: &data, value: 32) // xorBpp = 32
+    rdpAppendU16LE(out: &data, value: cacheIndex)
+    rdpAppendU16LE(out: &data, value: hotspotX)
+    rdpAppendU16LE(out: &data, value: hotspotY)
+    rdpAppendU16LE(out: &data, value: width)
+    rdpAppendU16LE(out: &data, value: height)
+    rdpAppendU16LE(out: &data, value: andBytes as UInt16)
+    rdpAppendU16LE(out: &data, value: xorMask.count as UInt16)
+    rdpAppendBytes(out: &data, bytes: xorMask)
+    rdpAppendZeros(out: &data, count: andBytes)
+    return buildFastPathOutputUpdate(updateCode: 0x0B, updateData: data)
+}
+
+// Parses Fast-Path Input PDU body (numEvents from header byte 0, events starting at offset 0).
+public func parseFastPathInputEvents(numEvents: Int, eventBytes: [UInt8]): [RdpInputEvent] {
+    var out: [RdpInputEvent] = []
+    var pos = 0
+    var count = 0
+    while pos < eventBytes.count && (numEvents == 0 || count < numEvents) {
+        let header = eventBytes[pos]
+        pos = pos + 1
+        let eventFlags = header & 0x1F
+        let eventCode = (header >> 5) & 0x07
+
+        if eventCode == 0 {
+            // FASTPATH_INPUT_EVENT_SCANCODE
+            if pos >= eventBytes.count { break }
+            let scancode = eventBytes[pos]
+            pos = pos + 1
+            let pressed = (eventFlags & 0x01) == 0
+            let extended = (eventFlags & 0x02) != 0
+            let extended1 = (eventFlags & 0x04) != 0
+            &out.append(element: .Scancode(scancode, extended, extended1, pressed))
+        } else if eventCode == 1 {
+            // FASTPATH_INPUT_EVENT_MOUSE (6 bytes: pointerFlags, xPos, yPos)
+            if pos + 6 > eventBytes.count { break }
+            let flags = rdpReadU16LE(bytes: eventBytes, offset: pos)
+            let x = rdpReadU16LE(bytes: eventBytes, offset: pos + 2) as Int32
+            let y = rdpReadU16LE(bytes: eventBytes, offset: pos + 4) as Int32
+            pos = pos + 6
+            &out.append(element: .Mouse(x, y, flags))
+        } else if eventCode == 2 {
+            // FASTPATH_INPUT_EVENT_MOUSEX (6 bytes)
+            if pos + 6 > eventBytes.count { break }
+            let flags = rdpReadU16LE(bytes: eventBytes, offset: pos)
+            let x = rdpReadU16LE(bytes: eventBytes, offset: pos + 2) as Int32
+            let y = rdpReadU16LE(bytes: eventBytes, offset: pos + 4) as Int32
+            pos = pos + 6
+            &out.append(element: .MouseX(x, y, flags))
+        } else if eventCode == 3 {
+            // FASTPATH_INPUT_EVENT_SYNC (no payload; flags in eventFlags)
+            &out.append(element: .Sync(eventFlags))
+        } else if eventCode == 4 {
+            // FASTPATH_INPUT_EVENT_UNICODE (2 bytes UTF-16LE)
+            if pos + 2 > eventBytes.count { break }
+            let unit = rdpReadU16LE(bytes: eventBytes, offset: pos)
+            pos = pos + 2
+            let pressed = (eventFlags & 0x01) == 0
+            &out.append(element: .Unicode(unit, pressed))
+        } else {
+            break
+        }
+        count = count + 1
+    }
+    return out
+}
+
+// Parses Slow-Path Input PDU body (PDUTYPE2_INPUT = 28).
+public func parseSlowPathInputEvents(body: [UInt8]): [RdpInputEvent] {
+    var out: [RdpInputEvent] = []
+    if body.count < 4 { return out }
+    let numEvents = rdpReadU16LE(bytes: body, offset: 0) as Int
+    var pos = 4
+    var i = 0
+    while i < numEvents && pos + 12 <= body.count {
+        let msgType = rdpReadU16LE(bytes: body, offset: pos + 4)
+        if msgType == 0x0004 {
+            // INPUT_EVENT_SCANCODE
+            let flags = rdpReadU16LE(bytes: body, offset: pos + 6)
+            let code = rdpReadU16LE(bytes: body, offset: pos + 8) &as UInt8
+            let pressed = (flags & 0x8000) == 0
+            let extended = (flags & 0x0100) != 0
+            let extended1 = (flags & 0x0200) != 0
+            &out.append(element: .Scancode(code, extended, extended1, pressed))
+        } else if msgType == 0x0005 {
+            // INPUT_EVENT_UNICODE
+            let flags = rdpReadU16LE(bytes: body, offset: pos + 6)
+            let code = rdpReadU16LE(bytes: body, offset: pos + 8)
+            let pressed = (flags & 0x8000) == 0
+            &out.append(element: .Unicode(code, pressed))
+        } else if msgType == 0x8001 {
+            // INPUT_EVENT_MOUSE
+            let flags = rdpReadU16LE(bytes: body, offset: pos + 6)
+            let x = rdpReadU16LE(bytes: body, offset: pos + 8) as Int32
+            let y = rdpReadU16LE(bytes: body, offset: pos + 10) as Int32
+            &out.append(element: .Mouse(x, y, flags))
+        } else if msgType == 0x8002 {
+            // INPUT_EVENT_MOUSEX
+            let flags = rdpReadU16LE(bytes: body, offset: pos + 6)
+            let x = rdpReadU16LE(bytes: body, offset: pos + 8) as Int32
+            let y = rdpReadU16LE(bytes: body, offset: pos + 10) as Int32
+            &out.append(element: .MouseX(x, y, flags))
+        }
+        pos = pos + 12
+        i = i + 1
+    }
+    return out
+}

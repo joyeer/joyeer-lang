@@ -1,0 +1,1079 @@
+import remote_desktop.transport
+import System
+import Foundation
+
+private func check(name: String, ok: Bool): Int {
+    if ok { return 0 }
+    print(value: "FAIL: " + name)
+    return 1
+}
+
+private func makeBytes(count: Int, seed: Int): [UInt8] {
+    var out: [UInt8] = []
+    var index = 0
+    while index < count {
+        &out.append(element: ((index * 37 + seed * 13 + 5) & 255) &as UInt8)
+        index = index + 1
+    }
+    return out
+}
+
+private func expectPacketRoundTrip(name: String, packet: Packet): Int {
+    match encodePacket(packet: packet) {
+        .Err(_) => {
+            print(value: "FAIL: encode " + name)
+            return 1
+        },
+        .Ok(bytes) => {
+            if bytes.count > maxPacketBytes {
+                print(value: "FAIL: packet exceeds MTU " + name)
+                return 1
+            }
+            match decodePacket(bytes: bytes) {
+                .Ok(decoded) => {
+                    return check(name: "roundtrip " + name, ok: decoded == packet)
+                },
+                .Err(_) => {
+                    print(value: "FAIL: decode " + name)
+                    return 1
+                },
+            }
+        },
+    }
+}
+
+private func testPacketCodec(): Int {
+    var failures = 0
+    let sid: UInt32 = 0x12345678
+    failures = failures + expectPacketRoundTrip(name: "Hello",
+        packet: Packet(sessionId: 0, body: .Hello(HelloPayload(
+            width: 2560, height: 1440, dpiScaleMilli: 2000, codecMask: codecH264 | codecHevc))))
+    failures = failures + expectPacketRoundTrip(name: "HelloAck",
+        packet: Packet(sessionId: sid, body: .HelloAck(HelloPayload(
+            width: 2560, height: 1440, dpiScaleMilli: 2000, codecMask: codecHevc))))
+    failures = failures + expectPacketRoundTrip(name: "Ping",
+        packet: Packet(sessionId: sid, body: .Ping(PingPayload(sequence: 42, timestampNs: 9876543210123))))
+    failures = failures + expectPacketRoundTrip(name: "Pong",
+        packet: Packet(sessionId: sid, body: .Pong(PingPayload(sequence: 42, timestampNs: 9876543210123))))
+    failures = failures + expectPacketRoundTrip(name: "VideoSlice",
+        packet: Packet(sessionId: sid, body: .VideoSlice(VideoSlicePayload(
+            frameId: 7, sliceIndex: 2, sliceCount: 5, keyframe: true,
+            captureTimestampNs: 1234567890, bytes: makeBytes(count: 1168, seed: 3)))))
+    failures = failures + expectPacketRoundTrip(name: "RequestIdr",
+        packet: Packet(sessionId: sid, body: .RequestIdr(RequestIdrPayload(
+            lastCompleteFrameId: 100, failedFrameId: 101, reason: idrReasonPacketLoss))))
+    failures = failures + expectPacketRoundTrip(name: "ControlData",
+        packet: Packet(sessionId: sid, body: .ControlData(ControlDataPayload(
+            sequence: 9, ack: 8, ackMask: 0x00000005, messageEnd: true,
+            bytes: makeBytes(count: 64, seed: 9)))))
+    failures = failures + expectPacketRoundTrip(name: "ControlAck",
+        packet: Packet(sessionId: sid, body: .ControlAck(ControlAckPayload(ack: 15, ackMask: 0x80000001))))
+    failures = failures + expectPacketRoundTrip(name: "Goodbye",
+        packet: Packet(sessionId: sid, body: .Goodbye(goodbyeReasonNormal)))
+
+    // Malformed packets must be rejected cleanly.
+    failures = failures + check(name: "reject short packet",
+        ok: decodePacket(bytes: [1, 2, 3]) == .Err(.PacketTooShort))
+    failures = failures + check(name: "reject oversized packet",
+        ok: decodePacket(bytes: makeBytes(count: maxPacketBytes + 1, seed: 1)) == .Err(.PacketTooLarge))
+    var badMagic: [UInt8] = match encodePacket(packet: Packet(sessionId: 1, body: .Goodbye(0))) {
+        .Ok(b) => b,
+        .Err(_) => [],
+    }
+    &badMagic[0] = 0
+    failures = failures + check(name: "reject bad magic",
+        ok: decodePacket(bytes: badMagic) == .Err(.InvalidMagic))
+    var badVersion: [UInt8] = match encodePacket(packet: Packet(sessionId: 1, body: .Goodbye(0))) {
+        .Ok(b) => b,
+        .Err(_) => [],
+    }
+    &badVersion[4] = 99
+    failures = failures + check(name: "reject unsupported version",
+        ok: decodePacket(bytes: badVersion) == .Err(.UnsupportedVersion(99)))
+    var badLen: [UInt8] = match encodePacket(packet: Packet(sessionId: 1, body: .Goodbye(0))) {
+        .Ok(b) => b,
+        .Err(_) => [],
+    }
+    &badLen.append(element: 0)
+    failures = failures + check(name: "reject length mismatch",
+        ok: decodePacket(bytes: badLen) == .Err(.LengthMismatch))
+
+    return failures
+}
+
+private func expectControlRoundTrip(name: String, message: ControlMessage): Int {
+    match encodeControlMessage(message: message) {
+        .Err(_) => {
+            print(value: "FAIL: encode control " + name)
+            return 1
+        },
+        .Ok(bytes) => {
+            match decodeControlMessage(bytes: bytes) {
+                .Ok(decoded) => { return check(name: "control roundtrip " + name, ok: decoded == message) },
+                .Err(_) => {
+                    print(value: "FAIL: decode control " + name)
+                    return 1
+                },
+            }
+        },
+    }
+}
+
+private func testControlMessageCodec(): Int {
+    var failures = 0
+    failures = failures + expectControlRoundTrip(name: "MouseMove",
+        message: .MouseMove(MouseMoveMessage(x: -120, y: 840, relative: true)))
+    failures = failures + expectControlRoundTrip(name: "MouseButton",
+        message: .MouseButton(MouseButtonMessage(button: 1, pressed: true)))
+    failures = failures + expectControlRoundTrip(name: "MouseWheel",
+        message: .MouseWheel(MouseWheelMessage(deltaX: -3, deltaY: 120)))
+    failures = failures + expectControlRoundTrip(name: "KeyEvent",
+        message: .KeyEvent(KeyEventMessage(keyCode: 0x04, modifiers: 0x08, pressed: false)))
+    failures = failures + expectControlRoundTrip(name: "DisplayResize",
+        message: .DisplayResize(DisplayResizeMessage(logicalWidth: 1920, logicalHeight: 1080, dpiScaleMilli: 1500)))
+    failures = failures + expectControlRoundTrip(name: "CursorShape",
+        message: .CursorShape(CursorShapeMessage(
+            width: 32, height: 32, hotspotX: 4, hotspotY: 6, visible: true,
+            rgba: makeBytes(count: 32 * 32 * 4, seed: 11))))
+    let utf8Sample = byteString(bytes: [0x4A, 0x6F, 0x79, 0x65, 0x65, 0x72, 0x3A, 0x20, 0xE4, 0xBD, 0xA0, 0xE5, 0xA5, 0xBD])
+    failures = failures + expectControlRoundTrip(name: "ClipboardUtf8",
+        message: .ClipboardUtf8(utf8Sample))
+    let invalidUtf8 = byteString(bytes: [0xFF, 0xFE, 0x80])
+    failures = failures + check(name: "reject invalid UTF-8 clipboard",
+        ok: encodeControlMessage(message: .ClipboardUtf8(invalidUtf8)) == .Err(.InvalidUtf8))
+    return failures
+}
+
+private func decodeSlice(raw: [UInt8]): VideoSlicePayload {
+    return match decodePacket(bytes: raw) {
+        .Ok(packet) => match packet.body {
+            .VideoSlice(slice) => slice,
+            _ => fatalError(message: "expected VideoSlice"),
+        },
+        .Err(_) => fatalError(message: "expected valid VideoSlice packet"),
+    }
+}
+
+private func testVideoReassemblyAndIdr(): Int {
+    var failures = 0
+    let sid: UInt32 = 77
+    var reassembler = createVideoReassembler(maxFrameAgeNs: 50000000, idrCooldownNs: 100000000)
+
+    // 0. Fresh reassembler gates initial P-frames until a keyframe arrives.
+    let initialPPackets = match fragmentVideoFrame(sessionId: sid, frameId: 1, keyframe: false,
+        captureTimestampNs: 500, encodedBytes: makeBytes(count: 100, seed: 0)) {
+        .Ok(p) => p,
+        .Err(_) => { return 1 },
+    }
+    let initialP = &reassembler.pushSlice(slice: decodeSlice(raw: initialPPackets[0]), nowNs: 500000)
+    failures = failures + check(name: "fresh reassembler gates P-frame and requests IDR",
+        ok: initialP == .NeedIdr(RequestIdrPayload(
+            lastCompleteFrameId: 0, failedFrameId: 1, reason: idrReasonPacketLoss)))
+
+    // 1. Multi-slice keyframe (64 KiB -> 57 slices, every packet <= 1200 bytes), delivered out of order + duplicate.
+    let frame1Bytes = makeBytes(count: 65536, seed: 1)
+    let packets1 = match fragmentVideoFrame(sessionId: sid, frameId: 1, keyframe: true,
+        captureTimestampNs: 1000, encodedBytes: frame1Bytes) {
+        .Ok(p) => p,
+        .Err(_) => { return 1 },
+    }
+    failures = failures + check(name: "64 KiB frame splits into 57 slices", ok: packets1.count == 57)
+    var index = 0
+    while index < packets1.count {
+        if packets1[index].count > maxPacketBytes {
+            failures = failures + check(name: "video slice within 1200B MTU", ok: false)
+            break
+        }
+        index = index + 1
+    }
+
+    // Feed reverse order and duplicate slice 0.
+    var delivered1: Optional<AssembledFrame> = .None
+    index = packets1.count - 1
+    while index >= 0 {
+        let slice = decodeSlice(raw: packets1[index])
+        match &reassembler.pushSlice(slice: slice, nowNs: 1000000) {
+            .Frame(frame) => { delivered1 = .Some(frame) },
+            .Pending => { },
+            _ => { failures = failures + check(name: "unexpected outcome on frame 1", ok: false) },
+        }
+        if index == packets1.count - 1 {
+            // Send duplicate of the first arrived slice.
+            let dup = &reassembler.pushSlice(slice: slice, nowNs: 1000100)
+            failures = failures + check(name: "duplicate slice stays pending", ok: dup == .Pending)
+        }
+        index = index - 1
+    }
+    failures = failures + check(name: "duplicate slice counted", ok: reassembler.duplicateSlices == 1)
+    failures = failures + check(name: "frame 1 reassembled intact",
+        ok: delivered1 == .Some(AssembledFrame(frameId: 1, keyframe: true, captureTimestampNs: 1000, bytes: frame1Bytes)))
+
+    // 2. Interleaved arrival of consecutive frames 2 and 3 (both P-frames) succeeds cleanly.
+    let frame2Bytes = makeBytes(count: 3000, seed: 2)
+    let frame3Bytes = makeBytes(count: 3000, seed: 3)
+    let packets2 = match fragmentVideoFrame(sessionId: sid, frameId: 2, keyframe: false,
+        captureTimestampNs: 2000, encodedBytes: frame2Bytes) {
+        .Ok(p) => p,
+        .Err(_) => { return 1 },
+    }
+    let packets3 = match fragmentVideoFrame(sessionId: sid, frameId: 3, keyframe: false,
+        captureTimestampNs: 3000, encodedBytes: frame3Bytes) {
+        .Ok(p) => p,
+        .Err(_) => { return 1 },
+    }
+    let i20 = &reassembler.pushSlice(slice: decodeSlice(raw: packets2[0]), nowNs: 2000000)
+    failures = failures + check(name: "interleave f2[0]", ok: i20 == .Pending)
+    let i30 = &reassembler.pushSlice(slice: decodeSlice(raw: packets3[0]), nowNs: 2000100)
+    failures = failures + check(name: "interleave f3[0]", ok: i30 == .Pending)
+    let i21 = &reassembler.pushSlice(slice: decodeSlice(raw: packets2[1]), nowNs: 2000200)
+    failures = failures + check(name: "interleave f2[1]", ok: i21 == .Pending)
+    let i22 = &reassembler.pushSlice(slice: decodeSlice(raw: packets2[2]), nowNs: 2000300)
+    failures = failures + check(name: "interleave f2[2] completes frame 2",
+        ok: i22 == .Frame(AssembledFrame(frameId: 2, keyframe: false, captureTimestampNs: 2000, bytes: frame2Bytes)))
+    let i31 = &reassembler.pushSlice(slice: decodeSlice(raw: packets3[1]), nowNs: 2000400)
+    failures = failures + check(name: "interleave f3[1]", ok: i31 == .Pending)
+    let i32 = &reassembler.pushSlice(slice: decodeSlice(raw: packets3[2]), nowNs: 2000500)
+    failures = failures + check(name: "interleave f3[2] completes frame 3",
+        ok: i32 == .Frame(AssembledFrame(frameId: 3, keyframe: false, captureTimestampNs: 3000, bytes: frame3Bytes)))
+
+    // 3. Dropped slice in frame 4 followed by complete P-frame 5 triggers NeedIdr and gates P-frames.
+    let frame4Bytes = makeBytes(count: 2500, seed: 4)
+    let frame5Bytes = makeBytes(count: 1000, seed: 5)
+    let frame6Bytes = makeBytes(count: 1000, seed: 6)
+    let frame7Bytes = makeBytes(count: 4000, seed: 7)
+    let packets4 = match fragmentVideoFrame(sessionId: sid, frameId: 4, keyframe: false,
+        captureTimestampNs: 4000, encodedBytes: frame4Bytes) {
+        .Ok(p) => p,
+        .Err(_) => { return 1 },
+    }
+    let packets5 = match fragmentVideoFrame(sessionId: sid, frameId: 5, keyframe: false,
+        captureTimestampNs: 5000, encodedBytes: frame5Bytes) {
+        .Ok(p) => p,
+        .Err(_) => { return 1 },
+    }
+    let packets6 = match fragmentVideoFrame(sessionId: sid, frameId: 6, keyframe: false,
+        captureTimestampNs: 6000, encodedBytes: frame6Bytes) {
+        .Ok(p) => p,
+        .Err(_) => { return 1 },
+    }
+    let packets7 = match fragmentVideoFrame(sessionId: sid, frameId: 7, keyframe: true,
+        captureTimestampNs: 7000, encodedBytes: frame7Bytes) {
+        .Ok(p) => p,
+        .Err(_) => { return 1 },
+    }
+    // Only slice 0 of frame 4 arrives (slices 1, 2 dropped).
+    let p40 = &reassembler.pushSlice(slice: decodeSlice(raw: packets4[0]), nowNs: 3000000)
+    failures = failures + check(name: "partial frame 4 buffered", ok: p40 == .Pending)
+    // Frame 5 (1 slice, non-keyframe) arrives -> detects loss of frame 4, emits NeedIdr.
+    let needIdr = &reassembler.pushSlice(slice: decodeSlice(raw: packets5[0]), nowNs: 4000000)
+    failures = failures + check(name: "lost frame triggers NeedIdr",
+        ok: needIdr == .NeedIdr(RequestIdrPayload(
+            lastCompleteFrameId: 3, failedFrameId: 4, reason: idrReasonPacketLoss)))
+    failures = failures + check(name: "reassembler enters awaitingKeyframe", ok: reassembler.isAwaitingKeyframe())
+
+    // Within cooldown (100 ms), P-frame 6 is gated without spamming another IDR.
+    let gated = &reassembler.pushSlice(slice: decodeSlice(raw: packets6[0]), nowNs: 10000000)
+    failures = failures + check(name: "P-frame gated during IDR cooldown", ok: gated == .IgnoredStale)
+
+    // Keyframe 7 arrives -> clears awaitingKeyframe and delivers intact.
+    var delivered7: Optional<AssembledFrame> = .None
+    index = 0
+    while index < packets7.count {
+        match &reassembler.pushSlice(slice: decodeSlice(raw: packets7[index]), nowNs: 15000000) {
+            .Frame(frame) => { delivered7 = .Some(frame) },
+            .Pending => { },
+            _ => { failures = failures + check(name: "unexpected outcome on recovery keyframe", ok: false) },
+        }
+        index = index + 1
+    }
+    failures = failures + check(name: "recovery keyframe clears gating", ok: !reassembler.isAwaitingKeyframe())
+    failures = failures + check(name: "recovery keyframe delivered intact",
+        ok: delivered7 == .Some(AssembledFrame(frameId: 7, keyframe: true, captureTimestampNs: 7000, bytes: frame7Bytes)))
+
+    // 4. Stale incomplete frame expires via expireStale and requests IDR.
+    let packets8 = match fragmentVideoFrame(sessionId: sid, frameId: 8, keyframe: false,
+        captureTimestampNs: 8000, encodedBytes: makeBytes(count: 2500, seed: 8)) {
+        .Ok(p) => p,
+        .Err(_) => { return 1 },
+    }
+    &reassembler.pushSlice(slice: decodeSlice(raw: packets8[0]), nowNs: 200000000)
+    let exp1 = &reassembler.expireStale(nowNs: 220000000)
+    failures = failures + check(name: "not yet expired at +20ms", ok: exp1 == .None)
+    let exp2 = &reassembler.expireStale(nowNs: 260000000)
+    failures = failures + check(name: "expired at +60ms triggers NeedIdr",
+        ok: exp2 == .Some(RequestIdrPayload(
+            lastCompleteFrameId: 7, failedFrameId: 8, reason: idrReasonFrameExpired)))
+
+    // 5. Recovery multi-slice keyframe after full P-frame slot eviction must not emit spurious NeedIdr.
+    var evictReassembler = createVideoReassembler(maxFrameAgeNs: 50000000, idrCooldownNs: 100000000)
+    let seedKey = match fragmentVideoFrame(sessionId: sid, frameId: 1, keyframe: true,
+        captureTimestampNs: 100, encodedBytes: makeBytes(count: 100, seed: 1)) {
+        .Ok(p) => p,
+        .Err(_) => { return 1 },
+    }
+    let _seedDelivered = &evictReassembler.pushSlice(slice: decodeSlice(raw: seedKey[0]), nowNs: 1000)
+    // Fill all 4 slots with incomplete P-frames 2..5 (5th evicts slot 0 and enters awaitingKeyframe).
+    var pId: UInt32 = 2
+    while pId <= 6 {
+        let pPkts = match fragmentVideoFrame(sessionId: sid, frameId: pId, keyframe: false,
+            captureTimestampNs: (pId as UInt64) * 100, encodedBytes: makeBytes(count: 2500, seed: pId as Int)) {
+            .Ok(p) => p,
+            .Err(_) => { return 1 },
+        }
+        let _ignored = &evictReassembler.pushSlice(slice: decodeSlice(raw: pPkts[0]), nowNs: 2000)
+        pId = pId + 1
+    }
+    let recoveryKey = match fragmentVideoFrame(sessionId: sid, frameId: 7, keyframe: true,
+        captureTimestampNs: 700, encodedBytes: makeBytes(count: 3000, seed: 7)) {
+        .Ok(p) => p,
+        .Err(_) => { return 1 },
+    }
+    // Well past cooldown, first slice of recovery keyframe must stay .Pending, never .NeedIdr.
+    let recFirst = &evictReassembler.pushSlice(slice: decodeSlice(raw: recoveryKey[0]), nowNs: 500000000)
+    failures = failures + check(name: "recovery keyframe first slice does not trigger spurious NeedIdr",
+        ok: recFirst == .Pending)
+
+    return failures
+}
+
+private func feedControlPacket(receiver: inout ControlChannel, raw: [UInt8]): Result<ControlDelivery, ProtocolError> {
+    let packet = decodePacket(bytes: raw)?
+    return match packet.body {
+        .ControlData(data) => &receiver.onData(packet: data),
+        .ControlAck(ack) => {
+            &receiver.onAck(ack: ack.ack, ackMask: ack.ackMask)
+            .Ok(ControlDelivery(messages: [], droppedInvalidMessages: 0))
+        },
+        _ => .Err(.InvalidPayload),
+    }
+}
+
+private func testReliableControlChannel(): Int {
+    var failures = 0
+    let sid: UInt32 = 99
+    var client = createControlChannel()
+    var host = createControlChannel()
+
+    // Enqueue 3 messages: small input + large 32x32 RGBA cursor bitmap (4,106 bytes -> 4 chunks) + clipboard.
+    let msg1: ControlMessage = .MouseMove(MouseMoveMessage(x: 500, y: 300, relative: false))
+    let msg2: ControlMessage = .CursorShape(CursorShapeMessage(
+        width: 32, height: 32, hotspotX: 1, hotspotY: 2, visible: true,
+        rgba: makeBytes(count: 32 * 32 * 4, seed: 21)))
+    let msg3: ControlMessage = .ClipboardUtf8("Copied text after cursor bitmap")
+
+    let enq1 = &client.enqueueMessage(message: msg1)
+    let enq2 = &client.enqueueMessage(message: msg2)
+    let enq3 = &client.enqueueMessage(message: msg3)
+    failures = failures + check(name: "enqueue msg1", ok: enq1 == .Ok(()))
+    failures = failures + check(name: "enqueue msg2", ok: enq2 == .Ok(()))
+    failures = failures + check(name: "enqueue msg3", ok: enq3 == .Ok(()))
+    failures = failures + check(name: "in-flight packet count is 6 (1 + 4 + 1)", ok: client.inFlightCount() == 6)
+
+    let wirePackets = &client.pollOutgoing(sessionId: sid, nowNs: 1000000, baseRetransmitNs: 50000000)
+    failures = failures + check(name: "poll emits 6 wire packets", ok: wirePackets.count == 6)
+
+    // Simulate loss of packet index 1 (first chunk of cursor) and out-of-order arrival of packets 2..5 + dup of 0.
+    var delivered: [ControlMessage] = []
+    let order = [0, 0, 3, 2, 5, 4]
+    var index = 0
+    while index < order.count {
+        let pkt = wirePackets[order[index]]
+        match feedControlPacket(receiver: &host, raw: pkt) {
+            .Ok(batch) => {
+                var m = 0
+                while m < batch.messages.count {
+                    &delivered.append(element: batch.messages[m])
+                    m = m + 1
+                }
+            },
+            .Err(_) => { failures = failures + check(name: "feed packet failed", ok: false) },
+        }
+        index = index + 1
+    }
+    failures = failures + check(name: "only msg1 delivered before missing seq 2",
+        ok: delivered == [msg1])
+    failures = failures + check(name: "duplicate packet recorded", ok: host.duplicatePackets == 1)
+
+    // Send standalone ACK from host back to client: seq 1 cumulative + seq 3,4,5,6 in SACK mask!
+    let ackPkt = match &host.takeAckPacket(sessionId: sid) {
+        .Some(raw) => raw,
+        .None => {
+            failures = failures + check(name: "host emits ControlAck", ok: false)
+            return failures
+        },
+    }
+    feedControlPacket(receiver: &client, raw: ackPkt)
+    // Because of SACK, ONLY seq 2 remains unacknowledged on client!
+    failures = failures + check(name: "SACK prunes seq 1 and 3..6, leaving only seq 2",
+        ok: client.inFlightCount() == 1)
+
+    // Before 50 ms retransmit timeout, nothing retransmits.
+    let noneYet = &client.pollOutgoing(sessionId: sid, nowNs: 30000000, baseRetransmitNs: 50000000)
+    failures = failures + check(name: "no retransmit before timeout", ok: noneYet.count == 0)
+
+    // After 50 ms, seq 2 retransmits and unlocks msg2 (multi-chunk cursor) and msg3 in strict order!
+    let retx = &client.pollOutgoing(sessionId: sid, nowNs: 60000000, baseRetransmitNs: 50000000)
+    failures = failures + check(name: "retransmit emits exactly missing seq 2", ok: retx.count == 1)
+    failures = failures + check(name: "retransmit counter incremented", ok: client.packetsRetransmitted == 1)
+    match feedControlPacket(receiver: &host, raw: retx[0]) {
+        .Ok(batch) => {
+            var m = 0
+            while m < batch.messages.count {
+                &delivered.append(element: batch.messages[m])
+                m = m + 1
+            }
+        },
+        .Err(_) => { failures = failures + check(name: "feed retransmitted seq 2 failed", ok: false) },
+    }
+    failures = failures + check(name: "all 3 messages delivered in exact order",
+        ok: delivered == [msg1, msg2, msg3])
+
+    // Final ACK drains client send queue to 0.
+    match &host.takeAckPacket(sessionId: sid) {
+        .Some(raw) => {
+            let _ignored = feedControlPacket(receiver: &client, raw: raw)
+        },
+        .None => { failures = failures + check(name: "final host ack missing", ok: false) },
+    }
+    failures = failures + check(name: "client send queue empty after final ack", ok: client.inFlightCount() == 0)
+
+    // Regression: sequence == 0 must be rejected without mutating sendQueue or ackDirty.
+    var guardChannel = createControlChannel()
+    let _enqGuard = &guardChannel.enqueueMessage(message: msg1)
+    let _outGuard = &guardChannel.pollOutgoing(sessionId: sid, nowNs: 1000)
+    let badSeqRes = &guardChannel.onData(packet: ControlDataPayload(
+        sequence: 0, ack: 1, ackMask: 0, messageEnd: true, bytes: [1]))
+    failures = failures + check(name: "sequence 0 rejected without mutating ACK or sendQueue",
+        ok: badSeqRes == .Err(.InvalidPayload) && guardChannel.inFlightCount() == 1 && !guardChannel.hasPendingAck())
+
+    // Regression: corrupt message in middle of contiguous burst must not drop valid neighbors.
+    var burstRecv = createControlChannel()
+    let validBytes1: [UInt8] = match encodeControlMessage(message: msg1) { .Ok(b) => b, .Err(_) => [] }
+    let validBytes3: [UInt8] = match encodeControlMessage(message: msg3) { .Ok(b) => b, .Err(_) => [] }
+    let _b2 = &burstRecv.onData(packet: ControlDataPayload(
+        sequence: 2, ack: 0, ackMask: 0, messageEnd: true, bytes: [250]))
+    let _b3 = &burstRecv.onData(packet: ControlDataPayload(
+        sequence: 3, ack: 0, ackMask: 0, messageEnd: true, bytes: validBytes3))
+    let burstOut = &burstRecv.onData(packet: ControlDataPayload(
+        sequence: 1, ack: 0, ackMask: 0, messageEnd: true, bytes: validBytes1))
+    failures = failures + check(name: "corrupt middle message preserves neighbors in contiguous burst",
+        ok: burstOut == .Ok(ControlDelivery(messages: [msg1, msg3], droppedInvalidMessages: 1)))
+
+    // Regression: oversized multi-chunk message discards all remaining chunks through messageEnd.
+    var overRecv = createControlChannel()
+    let fullChunk = makeBytes(count: maxControlChunkBytes, seed: 5)
+    var overSeq: UInt32 = 1
+    while overSeq <= 57 {
+        let _r = &overRecv.onData(packet: ControlDataPayload(
+            sequence: overSeq, ack: 0, ackMask: 0, messageEnd: overSeq == 57, bytes: fullChunk))
+        overSeq = overSeq + 1
+    }
+    let afterOver = &overRecv.onData(packet: ControlDataPayload(
+        sequence: 58, ack: 0, ackMask: 0, messageEnd: true, bytes: validBytes1))
+    failures = failures + check(name: "oversized multi-chunk message resynchronizes cleanly at messageEnd",
+        ok: overRecv.droppedInvalidMessages == 1 &&
+            afterOver == .Ok(ControlDelivery(messages: [msg1], droppedInvalidMessages: 0)))
+
+    return failures
+}
+
+private func testSessionAndRtt(): Int {
+    var failures = 0
+    var client = createSessionState(pingIntervalNs: 100000000, idleTimeoutNs: 1000000000)
+    var host = createSessionState(pingIntervalNs: 100000000, idleTimeoutNs: 1000000000)
+
+    let helloReq = HelloPayload(width: 2560, height: 1440, dpiScaleMilli: 2000, codecMask: codecH264 | codecHevc)
+    let helloBytes = match &client.startClientHandshake(request: helloReq, nowNs: 1000) {
+        .Ok(b) => b,
+        .Err(_) => { return 1 },
+    }
+    failures = failures + check(name: "client enters Connecting", ok: client.phase == .Connecting)
+    let decodedHello = match decodePacket(bytes: helloBytes) {
+        .Ok(p) => p,
+        .Err(_) => { return 1 },
+    }
+    failures = failures + check(name: "hello decoded", ok: decodedHello == Packet(sessionId: 0, body: .Hello(helloReq)))
+
+    let ackPayload = HelloPayload(width: 2560, height: 1440, dpiScaleMilli: 2000, codecMask: codecHevc)
+    let ackBytes = match &host.acceptHostHandshake(assignedSessionId: 4242, response: ackPayload, nowNs: 2000) {
+        .Ok(b) => b,
+        .Err(_) => { return 1 },
+    }
+    let decodedAck = match decodePacket(bytes: ackBytes) {
+        .Ok(p) => p,
+        .Err(_) => { return 1 },
+    }
+    match decodedAck.body {
+        .HelloAck(resp) => {
+            let okHandshake = &client.completeClientHandshake(sessionId: decodedAck.sessionId,
+                response: resp, nowNs: 3000)
+            failures = failures + check(name: "client completes handshake", ok: okHandshake)
+        },
+        _ => { failures = failures + check(name: "expected HelloAck", ok: false) },
+    }
+    failures = failures + check(name: "both Connected with matching sessionId",
+        ok: client.phase == .Connected && host.phase == .Connected &&
+            client.sessionId == 4242 && client.negotiatedCodecMask == codecHevc)
+
+    // Ping/Pong RTT measurement.
+    let pingBytes = match &client.maybeBuildPing(nowNs: 10000000) {
+        .Some(b) => b,
+        .None => {
+            failures = failures + check(name: "client emits initial ping", ok: false)
+            return failures
+        },
+    }
+    let throttledPing = &client.maybeBuildPing(nowNs: 50000000)
+    failures = failures + check(name: "ping throttled within interval", ok: throttledPing == .None)
+    let pongBytes: [UInt8] = match decodePacket(bytes: pingBytes) {
+        .Ok(pkt) => match pkt.body {
+            .Ping(p) => match &host.buildPong(ping: p, nowNs: 12000000) {
+                .Ok(b) => b,
+                .Err(_) => [],
+            },
+            _ => [],
+        },
+        .Err(_) => [],
+    }
+    match decodePacket(bytes: pongBytes) {
+        .Ok(pkt) => match pkt.body {
+            .Pong(p) => { &client.onPong(pong: p, nowNs: 15000000) },
+            _ => { failures = failures + check(name: "expected Pong", ok: false) },
+        },
+        .Err(_) => { failures = failures + check(name: "pong decode failed", ok: false) },
+    }
+    failures = failures + check(name: "RTT recorded as 5ms",
+        ok: client.rtt.hasSample && client.rtt.lastRttNs == 5000000 && client.rtt.smoothedRttNs == 5000000)
+
+    // Regression: untrusted high-bit Pong timestamps must never trap on signed overflow.
+    &client.onPong(pong: PingPayload(sequence: 99, timestampNs: 0x8000000000000000), nowNs: 16000000)
+    &client.onPong(pong: PingPayload(sequence: 100, timestampNs: 0xA000000000000000), nowNs: 16000000)
+    failures = failures + check(name: "malicious high-bit Pong timestamps ignored safely",
+        ok: client.rtt.sampleCount == 1 && client.rtt.smoothedRttNs == 5000000)
+
+    failures = failures + check(name: "not timed out at +500ms", ok: !client.isTimedOut(nowNs: 516000000))
+    failures = failures + check(name: "timed out after idleTimeoutNs", ok: client.isTimedOut(nowNs: 1016000000))
+
+    &client.closeWithGoodbye(reason: goodbyeReasonNormal)
+    &host.onGoodbye()
+    failures = failures + check(name: "both Closed after Goodbye",
+        ok: client.phase == .Closed && host.phase == .Closed)
+
+    return failures
+}
+
+private struct HostTaskInput {
+    var endpoint: UdpEndpoint
+    var expectedControlCount: Int
+    var framesToSend: Int
+}
+
+private struct HostTaskResult {
+    let ok: Bool
+    let controlReceived: Int
+    let idrHandled: Int
+    let framesSent: Int
+}
+
+private func runLoopbackHost(input: consuming HostTaskInput): HostTaskResult {
+    var session = createSessionState()
+    var control = createControlChannel()
+    var clientAddress = ""
+    var clientPort = 0
+    var controlReceived = 0
+    var idrHandled = 0
+    var framesSent = 0
+
+    // Wait for Hello and send HelloAck.
+    match input.endpoint.receiveRaw(timeoutMillis: 5000) {
+        .Err(_) => { return HostTaskResult(ok: false, controlReceived: 0, idrHandled: 0, framesSent: 0) },
+        .Ok(datagram) => {
+            clientAddress = datagram.address
+            clientPort = datagram.port
+            match decodePacket(bytes: datagram.bytes) {
+                .Ok(pkt) => match pkt.body {
+                    .Hello(req) => {
+                        let ack = match &session.acceptHostHandshake(assignedSessionId: 101,
+                            response: req, nowNs: 1000) {
+                            .Ok(b) => b,
+                            .Err(_) => { return HostTaskResult(ok: false, controlReceived: 0, idrHandled: 0, framesSent: 0) },
+                        }
+                        match input.endpoint.sendRaw(bytes: ack, address: clientAddress, port: clientPort) {
+                            .Ok(_) => { },
+                            .Err(_) => { return HostTaskResult(ok: false, controlReceived: 0, idrHandled: 0, framesSent: 0) },
+                        }
+                    },
+                    _ => { return HostTaskResult(ok: false, controlReceived: 0, idrHandled: 0, framesSent: 0) },
+                },
+                .Err(_) => { return HostTaskResult(ok: false, controlReceived: 0, idrHandled: 0, framesSent: 0) },
+            }
+        },
+    }
+
+    // Stream frames and handle incoming Ping / ControlData / RequestIdr / Goodbye.
+    var frameId: UInt32 = 1
+    while framesSent < input.framesToSend {
+        let keyframe = frameId == 1
+        let payload = makeBytes(count: 4096, seed: frameId as Int)
+        match fragmentVideoFrame(sessionId: session.sessionId, frameId: frameId, keyframe: keyframe,
+            captureTimestampNs: (frameId as UInt64) * 16666666, encodedBytes: payload) {
+            .Ok(slices) => {
+                var i = 0
+                while i < slices.count {
+                    input.endpoint.sendRaw(bytes: slices[i], address: clientAddress, port: clientPort)
+                    i = i + 1
+                }
+                framesSent = framesSent + 1
+                frameId = frameId + 1
+            },
+            .Err(_) => { return HostTaskResult(ok: false, controlReceived: controlReceived, idrHandled: idrHandled, framesSent: framesSent) },
+        }
+    }
+
+    // Service client control messages, ping, IDR request, and Goodbye.
+    var done = false
+    while !done {
+        match input.endpoint.receiveRaw(timeoutMillis: 5000) {
+            .Err(_) => { return HostTaskResult(ok: false, controlReceived: controlReceived, idrHandled: idrHandled, framesSent: framesSent) },
+            .Ok(datagram) => {
+                match decodePacket(bytes: datagram.bytes) {
+                    .Ok(pkt) => match pkt.body {
+                        .Ping(p) => {
+                            match &session.buildPong(ping: p, nowNs: 2000) {
+                                .Ok(pong) => {
+                                    let _sent = input.endpoint.sendRaw(bytes: pong, address: clientAddress, port: clientPort)
+                                },
+                                .Err(_) => { },
+                            }
+                        },
+                        .ControlData(data) => {
+                            match &control.onData(packet: data) {
+                                .Ok(batch) => { controlReceived = controlReceived + batch.messages.count },
+                                .Err(_) => { },
+                            }
+                            match &control.takeAckPacket(sessionId: session.sessionId) {
+                                .Some(ackRaw) => {
+                                    let _sent = input.endpoint.sendRaw(bytes: ackRaw, address: clientAddress, port: clientPort)
+                                },
+                                .None => { },
+                            }
+                        },
+                        .RequestIdr(_) => {
+                            idrHandled = idrHandled + 1
+                            let keyPayload = makeBytes(count: 2048, seed: 99)
+                            match fragmentVideoFrame(sessionId: session.sessionId, frameId: frameId, keyframe: true,
+                                captureTimestampNs: (frameId as UInt64) * 16666666, encodedBytes: keyPayload) {
+                                .Ok(slices) => {
+                                    var i = 0
+                                    while i < slices.count {
+                                        input.endpoint.sendRaw(bytes: slices[i], address: clientAddress, port: clientPort)
+                                        i = i + 1
+                                    }
+                                    framesSent = framesSent + 1
+                                    frameId = frameId + 1
+                                },
+                                .Err(_) => { },
+                            }
+                        },
+                        .Goodbye(_) => {
+                            &session.onGoodbye()
+                            done = true
+                        },
+                        _ => { },
+                    },
+                    .Err(_) => { },
+                }
+            },
+        }
+    }
+
+    return HostTaskResult(
+        ok: controlReceived == input.expectedControlCount,
+        controlReceived: controlReceived,
+        idrHandled: idrHandled,
+        framesSent: framesSent)
+}
+
+private func driveLoopbackClient(clientEndpoint: UdpEndpoint, hostPort: Int): Result<Int, NetworkError> {
+    var failures = 0
+    var clientSession = createSessionState()
+    var clientControl = createControlChannel()
+    var reassembler = createVideoReassembler()
+
+    let helloReq = HelloPayload(width: 1920, height: 1080, dpiScaleMilli: 1000, codecMask: codecH264)
+    let helloBytes = match &clientSession.startClientHandshake(request: helloReq, nowNs: 1000) {
+        .Ok(b) => b,
+        .Err(_) => { return .Ok(1) },
+    }
+    clientEndpoint.sendRaw(bytes: helloBytes, address: "127.0.0.1", port: hostPort)?
+
+    let ackDatagram = clientEndpoint.receiveRaw(timeoutMillis: 5000)?
+    match decodePacket(bytes: ackDatagram.bytes) {
+        .Ok(pkt) => match pkt.body {
+            .HelloAck(resp) => {
+                let okHandshake = &clientSession.completeClientHandshake(sessionId: pkt.sessionId,
+                    response: resp, nowNs: 2000)
+                failures = failures + check(name: "loopback handshake completes", ok: okHandshake)
+            },
+            _ => { failures = failures + check(name: "expected HelloAck on loopback", ok: false) },
+        },
+        .Err(_) => { failures = failures + check(name: "decode HelloAck on loopback", ok: false) },
+    }
+
+    // Receive all 10 streamed video frames over real loopback UDP.
+    var framesReceived = 0
+    while framesReceived < 10 {
+        let dg = clientEndpoint.receiveRaw(timeoutMillis: 5000)?
+        match decodePacket(bytes: dg.bytes) {
+            .Ok(pkt) => match pkt.body {
+                .VideoSlice(slice) => {
+                    match &reassembler.pushSlice(slice: slice, nowNs: 3000) {
+                        .Frame(frame) => {
+                            let expected = makeBytes(count: 4096, seed: frame.frameId as Int)
+                            if frame.bytes != expected {
+                                failures = failures + check(name: "loopback frame payload intact", ok: false)
+                            }
+                            framesReceived = framesReceived + 1
+                        },
+                        .Pending => { },
+                        _ => { failures = failures + check(name: "unexpected reassembly state on loopback", ok: false) },
+                    }
+                },
+                _ => { },
+            },
+            .Err(_) => { failures = failures + check(name: "decode video slice on loopback", ok: false) },
+        }
+    }
+    failures = failures + check(name: "received all 10 UDP video frames", ok: framesReceived == 10)
+
+    // Send 2 reliable control messages (mouse move + 2.5 KiB multi-chunk UTF-8 clipboard) and verify ACKs.
+    &clientControl.enqueueMessage(message: .MouseMove(MouseMoveMessage(x: 100, y: 200, relative: false)))
+    var longText = "remote-clipboard-data-"
+    while longText.count < 2500 { longText = longText + longText }
+    &clientControl.enqueueMessage(message: .ClipboardUtf8(longText))
+    let ctrlPackets = &clientControl.pollOutgoing(sessionId: clientSession.sessionId, nowNs: 5000)
+    var i = 0
+    while i < ctrlPackets.count {
+        clientEndpoint.sendRaw(bytes: ctrlPackets[i], address: "127.0.0.1", port: hostPort)?
+        let ackDg = clientEndpoint.receiveRaw(timeoutMillis: 5000)?
+        match decodePacket(bytes: ackDg.bytes) {
+            .Ok(pkt) => match pkt.body {
+                .ControlAck(ack) => { &clientControl.onAck(ack: ack.ack, ackMask: ack.ackMask) },
+                _ => { },
+            },
+            .Err(_) => { },
+        }
+        i = i + 1
+    }
+    failures = failures + check(name: "all loopback control chunks acknowledged",
+        ok: clientControl.inFlightCount() == 0)
+
+    // Send Ping and wait for Pong over real monotonic clock.
+    let pingStart = match monotonicNanoseconds() { .Ok(ns) => ns, .Err(_) => 10000 }
+    match &clientSession.maybeBuildPing(nowNs: pingStart) {
+        .Some(pingRaw) => {
+            clientEndpoint.sendRaw(bytes: pingRaw, address: "127.0.0.1", port: hostPort)?
+            let pongDg = clientEndpoint.receiveRaw(timeoutMillis: 5000)?
+            let pingEnd = match monotonicNanoseconds() { .Ok(ns) => ns, .Err(_) => pingStart + 1000 }
+            match decodePacket(bytes: pongDg.bytes) {
+                .Ok(pkt) => match pkt.body {
+                    .Pong(p) => { &clientSession.onPong(pong: p, nowNs: pingEnd) },
+                    _ => { failures = failures + check(name: "expected Pong on loopback", ok: false) },
+                },
+                .Err(_) => { failures = failures + check(name: "decode Pong on loopback", ok: false) },
+            }
+        },
+        .None => { failures = failures + check(name: "expected loopback ping", ok: false) },
+    }
+    failures = failures + check(name: "loopback RTT sample recorded", ok: clientSession.rtt.hasSample)
+
+    // Request IDR and verify recovery keyframe arrives.
+    let idrRaw: [UInt8] = match encodePacket(packet: Packet(sessionId: clientSession.sessionId,
+        body: .RequestIdr(RequestIdrPayload(lastCompleteFrameId: 10, failedFrameId: 11, reason: idrReasonManual)))) {
+        .Ok(b) => b,
+        .Err(_) => [],
+    }
+    clientEndpoint.sendRaw(bytes: idrRaw, address: "127.0.0.1", port: hostPort)?
+    var gotIdrFrame = false
+    while !gotIdrFrame {
+        let dg = clientEndpoint.receiveRaw(timeoutMillis: 5000)?
+        match decodePacket(bytes: dg.bytes) {
+            .Ok(pkt) => match pkt.body {
+                .VideoSlice(slice) => {
+                    match &reassembler.pushSlice(slice: slice, nowNs: 9000) {
+                        .Frame(frame) => {
+                            failures = failures + check(name: "IDR recovery frame is keyframe with expected bytes",
+                                ok: frame.keyframe && frame.bytes == makeBytes(count: 2048, seed: 99))
+                            gotIdrFrame = true
+                        },
+                        .Pending => { },
+                        _ => { },
+                    }
+                },
+                _ => { },
+            },
+            .Err(_) => { },
+        }
+    }
+
+    // Send Goodbye so host task exits cleanly.
+    let byeRaw: [UInt8] = match &clientSession.closeWithGoodbye(reason: goodbyeReasonNormal) {
+        .Ok(b) => b,
+        .Err(_) => [],
+    }
+    clientEndpoint.sendRaw(bytes: byeRaw, address: "127.0.0.1", port: hostPort)?
+    return .Ok(failures)
+}
+
+private func testRealUdpLoopback(): Result<Int, NetworkError> {
+    let hostEndpoint = openUdpEndpoint(address: "127.0.0.1", port: 0)?
+    let hostPort = hostEndpoint.localPort()?
+    let clientEndpoint = openUdpEndpoint(address: "127.0.0.1", port: 0)?
+
+    let hostHandle = spawn(function: runLoopbackHost, input: consume HostTaskInput(
+        endpoint: consume hostEndpoint, expectedControlCount: 2, framesToSend: 10))
+
+    let clientOutcome = driveLoopbackClient(clientEndpoint: clientEndpoint, hostPort: hostPort)
+    let hostOutcome = consume hostHandle.join()
+    let closed = consume clientEndpoint.close()
+    closed?
+    var failures = clientOutcome?
+    failures = failures + check(name: "host task completed cleanly",
+        ok: hostOutcome.ok && hostOutcome.framesSent == 11 && hostOutcome.idrHandled == 1)
+    return .Ok(failures)
+}
+
+private func testVideoNackAndRetransmitCache(): Int {
+    var failures = 0
+
+    // Wire codec round-trip and validation for VideoNack.
+    let nack = VideoNackPayload(frameId: 42, firstSliceIndex: 2, missingMask: 0x05)
+    match encodePacket(packet: Packet(sessionId: 7, body: .VideoNack(nack))) {
+        .Ok(encoded) => {
+            match decodePacket(bytes: encoded) {
+                .Ok(decoded) => {
+                    failures = failures + check(name: "VideoNack roundtrip",
+                        ok: decoded == Packet(sessionId: 7, body: .VideoNack(nack)))
+                },
+                .Err(_) => { failures = failures + check(name: "decode VideoNack", ok: false) },
+            }
+        },
+        .Err(_) => { failures = failures + check(name: "encode VideoNack", ok: false) },
+    }
+    match encodePacket(packet: Packet(sessionId: 7,
+        body: .VideoNack(VideoNackPayload(frameId: 0, firstSliceIndex: 0, missingMask: 1)))) {
+        .Ok(_) => { failures = failures + check(name: "reject frameId 0 NACK", ok: false) },
+        .Err(err) => { failures = failures + check(name: "reject frameId 0 NACK", ok: err == .InvalidPayload) },
+    }
+    match encodePacket(packet: Packet(sessionId: 7,
+        body: .VideoNack(VideoNackPayload(frameId: 1, firstSliceIndex: 0, missingMask: 0)))) {
+        .Ok(_) => { failures = failures + check(name: "reject empty mask NACK", ok: false) },
+        .Err(err) => { failures = failures + check(name: "reject empty mask NACK", ok: err == .InvalidPayload) },
+    }
+
+    // End-to-end 1-RTT NACK recovery: drop slice 1 and slice 3 of a 5-slice keyframe,
+    // let VideoReassembler emit a NACK, serve missing slices from SliceRetransmitCache,
+    // and verify the frame completes without triggering REQUEST_IDR.
+    let frameBytes = makeBytes(count: maxVideoSlicePayloadBytes * 4 + 321, seed: 55)
+    let packets: [[UInt8]] = match fragmentVideoFrame(sessionId: 9, frameId: 1, keyframe: true,
+        captureTimestampNs: 1000, encodedBytes: frameBytes) {
+        .Ok(ps) => ps,
+        .Err(_) => [],
+    }
+    failures = failures + check(name: "5-slice frame for NACK recovery", ok: packets.count == 5)
+
+    var cache = createSliceRetransmitCache(capacity: 64)
+    &cache.recordFramePackets(frameId: 1, packets: packets)
+
+    var reassembler = createVideoReassembler()
+    // Deliver slices 0, 2, 4 (dropping 1 and 3).
+    let indices = [0, 2, 4]
+    var i = 0
+    while i < indices.count {
+        let idx = indices[i]
+        match decodePacket(bytes: packets[idx]) {
+            .Ok(pkt) => match pkt.body {
+                .VideoSlice(slice) => {
+                    let out = &reassembler.pushSlice(slice: slice, nowNs: 1000000)
+                    failures = failures + check(name: "partial slice pending", ok: out == .Pending)
+                },
+                _ => { failures = failures + check(name: "slice decode", ok: false) },
+            },
+            .Err(_) => { failures = failures + check(name: "slice decode", ok: false) },
+        }
+        i = i + 1
+    }
+
+    let nacks = &reassembler.pollNacks(nowNs: 1000000)
+    failures = failures + check(name: "interior gap triggers immediate NACK",
+        ok: nacks.count == 1 && nacks[0].frameId == 1 && nacks[0].firstSliceIndex == 1 &&
+            nacks[0].missingMask == 5)
+
+    // Cooldown suppresses immediate duplicate NACK.
+    let suppressed = &reassembler.pollNacks(nowNs: 2000000)
+    failures = failures + check(name: "NACK cooldown suppresses spam", ok: suppressed.count == 0)
+
+    // Replay cached packets into the reassembler and expect complete frame without IDR.
+    let resent = &cache.resolveNack(nack: nacks[0])
+    failures = failures + check(name: "retransmit cache serves 2 slices",
+        ok: resent.count == 2 && cache.retransmitsServed == 2 && cache.retransmitMisses == 0)
+
+    var recovered = false
+    var r = 0
+    while r < resent.count {
+        match decodePacket(bytes: resent[r]) {
+            .Ok(pkt) => match pkt.body {
+                .VideoSlice(slice) => {
+                    match &reassembler.pushSlice(slice: slice, nowNs: 3000000) {
+                        .Frame(frame) => {
+                            failures = failures + check(name: "NACK-recovered frame bytes exact",
+                                ok: frame.frameId == 1 && frame.keyframe && frame.bytes == frameBytes)
+                            recovered = true
+                        },
+                        .Pending => { },
+                        _ => { failures = failures + check(name: "unexpected outcome during NACK replay", ok: false) },
+                    }
+                },
+                _ => { },
+            },
+            .Err(_) => { },
+        }
+        r = r + 1
+    }
+    failures = failures + check(name: "frame recovered via 1-RTT NACK with zero IDRs",
+        ok: recovered && reassembler.idrRequests == 0 && reassembler.nackRequests == 1)
+
+    return failures
+}
+
+private func testAdaptiveBitrateController(): Int {
+    var failures = 0
+    var controller = createBitrateController(
+        initialBitrateBps: 12000000,
+        minBitrateBps: 2000000,
+        maxBitrateBps: 30000000,
+        adjustIntervalNs: 500000000,
+        rampHoldoffNs: 1000000000)
+    var rtt = createRttTracker()
+    &rtt.record(rttNs: 4000000)  // 4 ms baseline LAN RTT
+
+    // First evaluate initializes timer.
+    let initRes = &controller.evaluate(rtt: rtt, nowNs: 1000000000)
+    failures = failures + check(name: "initial bitrate evaluate defers", ok: initRes == .None)
+
+    // Severe loss (IDR request) cuts bitrate by 25% (12M -> 9M).
+    &controller.onIdrRequested(nowNs: 1200000000)
+    match &controller.evaluate(rtt: rtt, nowNs: 1600000000) {
+        .Some(bps) => {
+            failures = failures + check(name: "IDR cuts bitrate to 9 Mbps", ok: bps == 9000000)
+        },
+        .None => { failures = failures + check(name: "expected bitrate cut on IDR", ok: false) },
+    }
+
+    // During holdoff, clean window does not increase yet.
+    let holdoffRes = &controller.evaluate(rtt: rtt, nowNs: 2100000000)
+    failures = failures + check(name: "ramp holdoff blocks premature increase", ok: holdoffRes == .None)
+
+    // After holdoff, clean window ramps bitrate up.
+    match &controller.evaluate(rtt: rtt, nowNs: 2700000000) {
+        .Some(bps) => {
+            failures = failures + check(name: "clean window increases bitrate", ok: bps > 9000000)
+        },
+        .None => { failures = failures + check(name: "expected bitrate ramp after holdoff", ok: false) },
+    }
+
+    // RTT spike (>15ms above min) causes congestion backoff even without explicit loss.
+    let beforeSpike = controller.targetBitrateBps
+    &rtt.record(rttNs: 35000000)
+    &rtt.record(rttNs: 40000000)
+    &rtt.record(rttNs: 45000000)
+    &rtt.record(rttNs: 50000000)
+    match &controller.evaluate(rtt: rtt, nowNs: 3300000000) {
+        .Some(bps) => {
+            failures = failures + check(name: "RTT inflation backs off bitrate", ok: bps < beforeSpike)
+        },
+        .None => { failures = failures + check(name: "expected bitrate backoff on RTT inflation", ok: false) },
+    }
+
+    return failures
+}
+
+private func testKeyMappingAndErgonomics(): Int {
+    var failures = 0
+
+    // Productivity mode: Windows Ctrl+C -> macOS Cmd+C (kVK_ANSI_C = 0x08, modFlagMeta).
+    let copyProd = mapWindowsKeyToMac(winVk: 0x43, winModifiers: modFlagCtrl, mode: .Productivity)
+    failures = failures + check(name: "Productivity Ctrl+C -> Cmd+C",
+        ok: copyProd.valid && copyProd.keyCode == 0x08 && copyProd.modifiers == modFlagMeta)
+
+    // Productivity mode: Win key -> macOS Ctrl keycode (0x3B) + Ctrl modifier.
+    let winProd = mapWindowsKeyToMac(winVk: 0x5B, winModifiers: modFlagMeta, mode: .Productivity)
+    failures = failures + check(name: "Productivity Win -> macOS Ctrl",
+        ok: winProd.valid && winProd.keyCode == 0x3B && winProd.modifiers == modFlagCtrl)
+
+    // Direct mode: Windows Ctrl+C -> macOS Ctrl+C.
+    let copyDirect = mapWindowsKeyToMac(winVk: 0x43, winModifiers: modFlagCtrl, mode: .Direct)
+    failures = failures + check(name: "Direct Ctrl+C -> Ctrl+C",
+        ok: copyDirect.valid && copyDirect.keyCode == 0x08 && copyDirect.modifiers == modFlagCtrl)
+
+    // Unknown VK returns valid=false.
+    let unknown = mapWindowsKeyToMac(winVk: 0xFF, winModifiers: 0, mode: .Productivity)
+    failures = failures + check(name: "unknown VK marked invalid", ok: !unknown.valid)
+
+    // Clipboard sync echo-loop suppression.
+    var clip = createClipboardSyncState()
+    let c1 = &clip.onLocalChange(text: "hello")
+    failures = failures + check(name: "first local clipboard emits", ok: c1 == .Some("hello"))
+    let c2 = &clip.onLocalChange(text: "hello")
+    failures = failures + check(name: "same local clipboard suppressed", ok: c2 == .None)
+    let c3 = &clip.onRemoteUpdate(text: "from-peer")
+    failures = failures + check(name: "remote clipboard update applies", ok: c3 == .Some("from-peer"))
+    let c4 = &clip.onLocalChange(text: "from-peer")
+    failures = failures + check(name: "local poll after remote apply does not echo back", ok: c4 == .None)
+    let c5 = &clip.onLocalChange(text: "updated")
+    failures = failures + check(name: "subsequent distinct local change emits", ok: c5 == .Some("updated"))
+
+    // Resize controller: clamps odd dimensions to even & debounces rapid drags.
+    var resize = createResizeController(initialWidth: 1920, initialHeight: 1080,
+        initialDpiScaleMilli: 2000, debounceNs: 100000000)
+    &resize.request(logicalWidth: 1921, logicalHeight: 1081, dpiScaleMilli: 2000, nowNs: 100000000)
+    // Clamped 1920x1080 matches initial, so no pending resize.
+    let r1 = &resize.pollReady(nowNs: 500000000)
+    failures = failures + check(name: "redundant odd-to-even resize ignored", ok: r1 == .None)
+
+    &resize.request(logicalWidth: 2561, logicalHeight: 1441, dpiScaleMilli: 2000, nowNs: 500000000)
+    let r2 = &resize.pollReady(nowNs: 550000000)
+    failures = failures + check(name: "resize debounced before deadline", ok: r2 == .None)
+    match &resize.pollReady(nowNs: 650000000) {
+        .Some(msg) => {
+            failures = failures + check(name: "debounced resize emits clamped even dimensions",
+                ok: msg.logicalWidth == 2560 && msg.logicalHeight == 1440 && msg.dpiScaleMilli == 2000)
+        },
+        .None => { failures = failures + check(name: "expected debounced resize", ok: false) },
+    }
+
+    return failures
+}
+
+func main(args: [String]): Int {
+    var failures = 0
+    failures = failures + testPacketCodec()
+    failures = failures + testControlMessageCodec()
+    failures = failures + testVideoReassemblyAndIdr()
+    failures = failures + testReliableControlChannel()
+    failures = failures + testSessionAndRtt()
+    failures = failures + testVideoNackAndRetransmitCache()
+    failures = failures + testAdaptiveBitrateController()
+    failures = failures + testKeyMappingAndErgonomics()
+    failures = failures + match testRealUdpLoopback() {
+        .Ok(f) => f,
+        .Err(_) => {
+            print(value: "FAIL: real UDP loopback raised NetworkError")
+            1
+        },
+    }
+    if failures == 0 {
+        print(value: "remote_desktop.transport tests passed")
+    }
+    return failures
+}

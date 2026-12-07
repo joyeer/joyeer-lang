@@ -19,8 +19,12 @@ private let interrupted: Int = 4
 private let familyInet: Int = 2
 private let closeOnExec: Int = 524288
 private let typeStream: Int = 1
+private let typeDatagram: Int = 2
 private let levelSocket: Int = 1
 private let optionReuseAddress: Int = 2
+private let optionSendBuffer: Int = 7
+private let optionReceiveBuffer: Int = 8
+private let dontWait: Int = 64
 private let noSignal: Int = 16384
 private let addressSize: Int = 16
 
@@ -44,6 +48,9 @@ func networkInvalidCode(): Int { return 22 }
 @platform(linux)
 func networkTimeoutCode(): Int { return 110 }
 
+@platform(linux)
+func networkMessageTooLongCode(): Int { return 90 }
+
 // Stores `value` at `offset` as `width` little-endian bytes.
 @platform(linux)
 private func putInteger(bytes: inout [UInt8], offset: Int, width: Int, value: Int) {
@@ -62,8 +69,83 @@ func classifyNetworkError(code: Int): NetworkError {
     if code == 13 || code == 1 { return .PermissionDenied(code) }
     if code == 111 { return .ConnectionRefused(code) }
     if code == 104 || code == 103 || code == 32 { return .ConnectionReset(code) }
+    if code == 90 { return .MessageTooLong(code) }
     if code == 110 { return .TimedOut(code) }
     return .Other(code)
+}
+
+// socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0)
+@platform(linux)
+func nativeUdpOpen(): Int {
+    return linuxCall(x86: 41, arm: 198, first: familyInet, second: typeDatagram + closeOnExec, third: 0,
+        fourth: 0, fifth: 0, sixth: 0)
+}
+
+// sendto(fd, buffer, count, MSG_NOSIGNAL, &target, 16)
+@platform(linux)
+func nativeUdpSendTo(handle: Int, buffer: [UInt8], count: Int, address: Int, port: Int): Int {
+    var bytes = buffer
+    var target = socketAddress(address: address, port: port)
+    let bufferAddr = addressOfBytes(bytes: &bytes)
+    let targetAddr = addressOfBytes(bytes: &target)
+    var outcome = 0 - interrupted
+    while outcome == 0 - interrupted {
+        outcome = linuxCall(x86: 44, arm: 206, first: handle, second: bufferAddr, third: count,
+            fourth: noSignal, fifth: targetAddr, sixth: addressSize)
+    }
+    return outcome
+}
+
+@platform(linux)
+private func udpRecvFrom(handle: Int, buffer: inout [UInt8], count: Int, flags: Int, peer: inout [UInt8],
+    retry: Bool): Int {
+    let bufferAddr = addressOfBytes(bytes: &buffer)
+    let peerAddr = addressOfBytes(bytes: &peer)
+    var length: [UInt8] = [16, 0, 0, 0]
+    let lengthAddr = addressOfBytes(bytes: &length)
+    var outcome = linuxCall(x86: 45, arm: 207, first: handle, second: bufferAddr, third: count,
+        fourth: flags, fifth: peerAddr, sixth: lengthAddr)
+    while retry && outcome == 0 - interrupted {
+        &length[0] = 16
+        &length[1] = 0
+        &length[2] = 0
+        &length[3] = 0
+        outcome = linuxCall(x86: 45, arm: 207, first: handle, second: bufferAddr, third: count,
+            fourth: flags, fifth: peerAddr, sixth: lengthAddr)
+    }
+    return outcome
+}
+
+@platform(linux)
+func nativeUdpReceiveFrom(handle: Int, buffer: inout [UInt8], count: Int, peer: inout [UInt8]): Int {
+    return udpRecvFrom(handle: handle, buffer: &buffer, count: count, flags: 0, peer: &peer, retry: true)
+}
+
+@platform(linux)
+func nativeUdpReceiveFromNonblocking(handle: Int, buffer: inout [UInt8], count: Int, peer: inout [UInt8]): Int {
+    return udpRecvFrom(handle: handle, buffer: &buffer, count: count, flags: dontWait, peer: &peer, retry: false)
+}
+
+@platform(linux)
+func nativeUdpWaitOnce(handle: Int, timeoutMillis: Int): Int {
+    var descriptors = zeroBuffer(count: 8)
+    putInteger(bytes: &descriptors, offset: 0, width: 4, value: handle)
+    &descriptors[4] = 1  // POLLIN
+    let outcome = pollDescriptors(descriptors: &descriptors, count: 1, timeoutMillis: timeoutMillis, retry: false)
+    if outcome <= 0 { return outcome }
+    if (descriptors[6] & 0x20) != 0 { return -9 }
+    return 1
+}
+
+@platform(linux)
+func nativeUdpSetBufferSize(handle: Int, receive: Bool, sizeBytes: Int): Int {
+    var value = zeroBuffer(count: 4)
+    putInteger(bytes: &value, offset: 0, width: 4, value: sizeBytes)
+    let option = if receive { optionReceiveBuffer } else { optionSendBuffer }
+    let outcome = linuxCall(x86: 54, arm: 208, first: handle, second: levelSocket, third: option,
+        fourth: addressOfBytes(bytes: &value), fifth: 4, sixth: 0)
+    if kernelFailed(outcome: outcome) { return outcome }
+    return 0
 }
 
 // socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)

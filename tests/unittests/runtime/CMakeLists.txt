@@ -355,7 +355,7 @@ if(WIN32 AND JOYEER_RUNTIME_NM_EXECUTABLE)
         # `System` itself (files, processes, standard streams, the legacy reader) calls only
         # the operating system on Windows: a program using each part starts at its own entry
         # point and imports nothing that exists for the C startup or the C heap.
-        foreach(fixture IN ITEMS filesystem process read_file stdin_lines)
+        foreach(fixture IN ITEMS filesystem process read_file stdin_lines udp)
             add_test(NAME RuntimeSystemProgramHasNoCRuntime_${fixture}
                 COMMAND "${CMAKE_COMMAND}"
                     "-DJOYEER_EXECUTABLE=$<TARGET_FILE:joyeer>"

@@ -1,0 +1,8 @@
+schema-version = 1
+
+[module]
+name = "remote_desktop.transport.tests"
+kind = "test"
+output = "remote-desktop-transport-tests"
+sources = ["main.joyeer"]
+dependencies = ["remote_desktop.transport", "System", "Foundation"]

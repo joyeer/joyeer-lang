@@ -280,7 +280,7 @@ bool needsCRuntime(const std::filesystem::path& objectFile) {
         // Winsock exports its Berkeley socket functions in lower case; ws2_32.lib is always linked and
         // none of these needs the C runtime's startup (decision 0012).
         static const char* const winsock[] = {"socket", "bind", "listen", "accept", "connect", "recv", "send",
-            "closesocket", "getsockname", "getsockopt", "ioctlsocket", "select"};
+            "sendto", "recvfrom", "closesocket", "getsockname", "getsockopt", "setsockopt", "ioctlsocket", "select"};
         if (name.rfind("joyeer_", 0) == 0 || std::find(std::begin(support), std::end(support), name) != std::end(support) ||
             std::find(std::begin(winsock), std::end(winsock), name) != std::end(winsock)) {
             continue;

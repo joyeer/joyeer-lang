@@ -1,0 +1,187 @@
+// Authorized C ABI wrapper for RDP TCP + STARTTLS (TLS 1.2/1.3) transport.
+// Noncopyable deinit wrappers own listener and connection handles deterministically.
+
+import System
+import Foundation
+
+@c_extern(symbol: "joyeer_rdp_listen")
+private func nativeRdpListen(bindIp: String, port: Int32): Int
+
+@c_extern(symbol: "joyeer_rdp_listener_port")
+private func nativeRdpListenerPort(listener: Int): Int32
+
+@c_extern(symbol: "joyeer_rdp_close_listener")
+private func nativeRdpCloseListener(listener: Int): Void
+
+@c_extern(symbol: "joyeer_rdp_accept")
+private func nativeRdpAccept(listener: Int, timeoutMs: Int32): Int
+
+@c_extern(symbol: "joyeer_rdp_client_connect")
+private func nativeRdpClientConnect(hostIp: String, port: Int32): Int
+
+@c_extern(symbol: "joyeer_rdp_upgrade_tls_server")
+private func nativeRdpUpgradeTlsServer(conn: Int, certPath: String, keyPath: String): Int32
+
+@c_extern(symbol: "joyeer_rdp_upgrade_tls_client")
+private func nativeRdpUpgradeTlsClient(conn: Int): Int32
+
+@c_extern(symbol: "joyeer_rdp_read", pointer: "outBuf")
+private func nativeRdpRead(conn: Int, outBuf: inout [UInt8], count: Int32,
+    exact: Bool, timeoutMs: Int32): Int32
+
+@c_extern(symbol: "joyeer_rdp_write_all")
+private func nativeRdpWriteAll(conn: Int, buf: [UInt8]): Int32
+
+@c_extern(symbol: "joyeer_rdp_close_conn")
+private func nativeRdpCloseConn(conn: Int): Void
+
+public enum RdpTlsError {
+    InvalidArgument,
+    InvalidHandle,
+    IoError,
+    TimedOut,
+    Closed,
+    TlsHandshakeFailed,
+    Unknown(Int32),
+}
+
+extension RdpTlsError: Equatable {}
+
+private func mapTlsError(code: Int32): RdpTlsError {
+    if code == -1 { return .InvalidArgument }
+    if code == -2 { return .InvalidHandle }
+    if code == -3 { return .IoError }
+    if code == -4 { return .TimedOut }
+    if code == -5 { return .Closed }
+    if code == -6 { return .TlsHandshakeFailed }
+    return .Unknown(code)
+}
+
+private func makeZeroBytes(count: Int): [UInt8] {
+    var out: [UInt8] = []
+    var i = 0
+    while i < count {
+        &out.append(element: 0)
+        i = i + 1
+    }
+    return out
+}
+
+private func slicePrefix(buf: [UInt8], count: Int): [UInt8] {
+    var out: [UInt8] = []
+    var i = 0
+    while i < count {
+        &out.append(element: buf[i])
+        i = i + 1
+    }
+    return out
+}
+
+public struct RdpTlsConnection {
+    private var handle: Int
+
+    deinit() {
+        if self.handle > 0 {
+            nativeRdpCloseConn(conn: self.handle)
+            &self.handle = 0
+        }
+    }
+
+    public borrowing func upgradeTlsServer(certPath: String = "", keyPath: String = ""): Result<Void, RdpTlsError> {
+        let rc = nativeRdpUpgradeTlsServer(conn: self.handle, certPath: certPath, keyPath: keyPath)
+        if rc != 0 { return .Err(mapTlsError(code: rc)) }
+        return .Ok(())
+    }
+
+    public borrowing func upgradeTlsClient(): Result<Void, RdpTlsError> {
+        let rc = nativeRdpUpgradeTlsClient(conn: self.handle)
+        if rc != 0 { return .Err(mapTlsError(code: rc)) }
+        return .Ok(())
+    }
+
+    public borrowing func readExact(count: Int, timeoutMillis: Int32): Result<[UInt8], RdpTlsError> {
+        if count <= 0 { return .Ok([]) }
+        var buf = makeZeroBytes(count: count)
+        let rc = nativeRdpRead(conn: self.handle, outBuf: &buf, count: count as Int32,
+            exact: true, timeoutMs: timeoutMillis)
+        if rc == 0 { return .Err(.TimedOut) }
+        if rc < 0 { return .Err(mapTlsError(code: rc)) }
+        if (rc as Int) != count { return .Err(.TimedOut) }
+        return .Ok(buf)
+    }
+
+    // Reads 1 byte with timeout; returns .Ok(.None) on timeout.
+    public borrowing func readByte(timeoutMillis: Int32): Result<Optional<UInt8>, RdpTlsError> {
+        var buf: [UInt8] = [0]
+        let rc = nativeRdpRead(conn: self.handle, outBuf: &buf, count: 1,
+            exact: false, timeoutMs: timeoutMillis)
+        if rc == 0 { return .Ok(.None) }
+        if rc < 0 { return .Err(mapTlsError(code: rc)) }
+        return .Ok(.Some(buf[0]))
+    }
+
+    public borrowing func readAvailable(maxBytes: Int, timeoutMillis: Int32): Result<[UInt8], RdpTlsError> {
+        var buf = makeZeroBytes(count: maxBytes)
+        let rc = nativeRdpRead(conn: self.handle, outBuf: &buf, count: maxBytes as Int32,
+            exact: false, timeoutMs: timeoutMillis)
+        if rc == 0 { return .Ok([]) }
+        if rc < 0 { return .Err(mapTlsError(code: rc)) }
+        return .Ok(slicePrefix(buf: buf, count: rc as Int))
+    }
+
+    public borrowing func writeAll(bytes: [UInt8]): Result<Void, RdpTlsError> {
+        let rc = nativeRdpWriteAll(conn: self.handle, buf: bytes)
+        if rc != 0 { return .Err(mapTlsError(code: rc)) }
+        return .Ok(())
+    }
+
+    public consuming func close() {
+        if self.handle > 0 {
+            nativeRdpCloseConn(conn: self.handle)
+            &self.handle = 0
+        }
+    }
+}
+
+public struct RdpTcpListener {
+    private var handle: Int
+
+    deinit() {
+        if self.handle > 0 {
+            nativeRdpCloseListener(listener: self.handle)
+            &self.handle = 0
+        }
+    }
+
+    public borrowing func localPort(): Result<Int, RdpTlsError> {
+        let p = nativeRdpListenerPort(listener: self.handle)
+        if p <= 0 { return .Err(mapTlsError(code: p)) }
+        return .Ok(p as Int)
+    }
+
+    public borrowing func accept(timeoutMillis: Int32): Result<Optional<RdpTlsConnection>, RdpTlsError> {
+        let h = nativeRdpAccept(listener: self.handle, timeoutMs: timeoutMillis)
+        if h == 0 { return .Ok(.None) }
+        if h < 0 { return .Err(mapTlsError(code: h as Int32)) }
+        return .Ok(.Some(RdpTlsConnection(handle: h)))
+    }
+
+    public consuming func close() {
+        if self.handle > 0 {
+            nativeRdpCloseListener(listener: self.handle)
+            &self.handle = 0
+        }
+    }
+}
+
+public func listenRdpTcp(bindAddress: String, port: Int): Result<RdpTcpListener, RdpTlsError> {
+    let h = nativeRdpListen(bindIp: bindAddress, port: port as Int32)
+    if h <= 0 { return .Err(mapTlsError(code: h as Int32)) }
+    return .Ok(RdpTcpListener(handle: h))
+}
+
+public func connectRdpTcp(hostAddress: String, port: Int): Result<RdpTlsConnection, RdpTlsError> {
+    let h = nativeRdpClientConnect(hostIp: hostAddress, port: port as Int32)
+    if h <= 0 { return .Err(mapTlsError(code: h as Int32)) }
+    return .Ok(RdpTlsConnection(handle: h))
+}

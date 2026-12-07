@@ -118,7 +118,7 @@ private func checkOutcome(label: String, outcome: Result<Void, NetworkError>) {
             print(value: match error {
                 .InvalidInput(code) => code, .AddressInUse(code) => code, .AddressNotAvailable(code) => code,
                 .PermissionDenied(code) => code, .ConnectionRefused(code) => code, .ConnectionReset(code) => code,
-                .TimedOut(code) => code, .Other(code) => code,
+                .MessageTooLong(code) => code, .TimedOut(code) => code, .Other(code) => code,
             })
             fatalError(message: "TCP read queue native error test failed")
         },
