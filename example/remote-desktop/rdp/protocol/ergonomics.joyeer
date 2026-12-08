@@ -1,0 +1,178 @@
+// macOS RDP desktop ergonomics in pure Joyeer:
+// - Configurable Windows-to-macOS modifier mapping (Productivity vs Direct)
+// - Shared modifier and mouse button bitmask constants for the macOS HAL
+// - Bidirectional UTF-8 clipboard echo-loop suppression (for [MS-RDPECLIP])
+// - Encoder-safe even-dimension display resize normalization and debouncing
+
+// Modifier bitmask shared between RDP input translation and the macOS HAL.
+public let modFlagShift: UInt32 = 1
+public let modFlagCtrl: UInt32 = 2
+public let modFlagAlt: UInt32 = 4
+public let modFlagMeta: UInt32 = 8
+public let modFlagCapsLock: UInt32 = 16
+
+// Mouse button IDs shared between RDP pointer input and the macOS HAL.
+public let mouseButtonLeft: UInt8 = 0
+public let mouseButtonRight: UInt8 = 1
+public let mouseButtonMiddle: UInt8 = 2
+public let mouseButtonBack: UInt8 = 3
+public let mouseButtonForward: UInt8 = 4
+
+public enum KeyMapMode {
+    // Productivity RDP ergonomics: Windows Ctrl -> macOS Cmd, Win -> macOS Ctrl, Alt -> macOS Opt.
+    Productivity,
+    // 1:1 physical mapping: Windows Ctrl -> macOS Ctrl, Win -> macOS Cmd, Alt -> macOS Opt.
+    Direct,
+}
+
+extension KeyMapMode: Equatable {}
+
+public struct MappedMacKey {
+    public let keyCode: UInt16
+    public let modifiers: UInt32
+    public let valid: Bool
+}
+
+extension MappedMacKey: Equatable {}
+
+// Translates Windows modifier flags to macOS modifier flags according to KeyMapMode.
+public func mapWindowsModifiersToMac(winModifiers: UInt32, mode: KeyMapMode): UInt32 {
+    var out: UInt32 = 0
+    if (winModifiers & modFlagShift) != 0 { out = out | modFlagShift }
+    if (winModifiers & modFlagAlt) != 0 { out = out | modFlagAlt }
+    if (winModifiers & modFlagCapsLock) != 0 { out = out | modFlagCapsLock }
+    match mode {
+        .Productivity => {
+            if (winModifiers & modFlagCtrl) != 0 { out = out | modFlagMeta }
+            if (winModifiers & modFlagMeta) != 0 { out = out | modFlagCtrl }
+        },
+        .Direct => {
+            if (winModifiers & modFlagCtrl) != 0 { out = out | modFlagCtrl }
+            if (winModifiers & modFlagMeta) != 0 { out = out | modFlagMeta }
+        },
+    }
+    return out
+}
+
+// Bidirectional UTF-8 clipboard state with echo suppression so applying a
+// remote Windows clipboard update never bounces back over [MS-RDPECLIP].
+public struct ClipboardSyncState {
+    private var lastSyncedText: String
+    private var hasSynced: Bool
+    public var outgoingCount: Int
+    public var incomingCount: Int
+
+    public mutating func onLocalChange(text: String): Optional<String> {
+        if self.hasSynced && text == self.lastSyncedText {
+            return .None
+        }
+        &self.lastSyncedText = text
+        &self.hasSynced = true
+        &self.outgoingCount = self.outgoingCount + 1
+        return .Some(text)
+    }
+
+    public mutating func onRemoteUpdate(text: String): Optional<String> {
+        if self.hasSynced && text == self.lastSyncedText {
+            return .None
+        }
+        &self.lastSyncedText = text
+        &self.hasSynced = true
+        &self.incomingCount = self.incomingCount + 1
+        return .Some(text)
+    }
+}
+
+public func createClipboardSyncState(): ClipboardSyncState {
+    return ClipboardSyncState(
+        lastSyncedText: "",
+        hasSynced: false,
+        outgoingCount: 0,
+        incomingCount: 0)
+}
+
+public struct DisplayResizeRequest {
+    public let logicalWidth: UInt32
+    public let logicalHeight: UInt32
+    public let dpiScaleMilli: UInt32
+}
+
+extension DisplayResizeRequest: Equatable {}
+
+// Clamps requested display geometry to valid even pixel bounds required by
+// hardware H.264/HEVC 4:2:0 encoders.
+public func normalizeDisplayResize(logicalWidth: UInt32, logicalHeight: UInt32,
+    dpiScaleMilli: UInt32): DisplayResizeRequest {
+    var w = logicalWidth
+    var h = logicalHeight
+    var dpi = dpiScaleMilli
+    if w < 320 { w = 320 }
+    if w > 7680 { w = 7680 }
+    if h < 240 { h = 240 }
+    if h > 4320 { h = 4320 }
+    // Align to even pixel dimensions for YUV 4:2:0 hardware encoders.
+    w = w & 0xFFFFFFFE
+    h = h & 0xFFFFFFFE
+    if dpi < 500 { dpi = 1000 }
+    if dpi > 4000 { dpi = 4000 }
+    return DisplayResizeRequest(logicalWidth: w, logicalHeight: h, dpiScaleMilli: dpi)
+}
+
+// Coalesces rapid client resize events before reconfiguring CGVirtualDisplay / VideoToolbox.
+public struct ResizeController {
+    private var pending: Bool
+    private var pendingWidth: UInt32
+    private var pendingHeight: UInt32
+    private var pendingDpiScaleMilli: UInt32
+    private var pendingSinceNs: Int
+    private var lastAppliedWidth: UInt32
+    private var lastAppliedHeight: UInt32
+    private var lastAppliedDpiScaleMilli: UInt32
+    private var debounceNs: Int
+
+    public mutating func request(logicalWidth: UInt32, logicalHeight: UInt32,
+        dpiScaleMilli: UInt32, nowNs: Int) {
+        let clamped = normalizeDisplayResize(
+            logicalWidth: logicalWidth,
+            logicalHeight: logicalHeight,
+            dpiScaleMilli: dpiScaleMilli)
+        if clamped.logicalWidth == self.lastAppliedWidth &&
+            clamped.logicalHeight == self.lastAppliedHeight &&
+            clamped.dpiScaleMilli == self.lastAppliedDpiScaleMilli {
+            &self.pending = false
+            return
+        }
+        &self.pending = true
+        &self.pendingWidth = clamped.logicalWidth
+        &self.pendingHeight = clamped.logicalHeight
+        &self.pendingDpiScaleMilli = clamped.dpiScaleMilli
+        &self.pendingSinceNs = nowNs
+    }
+
+    public mutating func pollReady(nowNs: Int): Optional<DisplayResizeRequest> {
+        if !self.pending { return .None }
+        if nowNs - self.pendingSinceNs < self.debounceNs { return .None }
+        &self.pending = false
+        &self.lastAppliedWidth = self.pendingWidth
+        &self.lastAppliedHeight = self.pendingHeight
+        &self.lastAppliedDpiScaleMilli = self.pendingDpiScaleMilli
+        return .Some(DisplayResizeRequest(
+            logicalWidth: self.pendingWidth,
+            logicalHeight: self.pendingHeight,
+            dpiScaleMilli: self.pendingDpiScaleMilli))
+    }
+}
+
+public func createResizeController(initialWidth: UInt32 = 0, initialHeight: UInt32 = 0,
+    initialDpiScaleMilli: UInt32 = 1000, debounceNs: Int = 150000000): ResizeController {
+    return ResizeController(
+        pending: false,
+        pendingWidth: initialWidth,
+        pendingHeight: initialHeight,
+        pendingDpiScaleMilli: initialDpiScaleMilli,
+        pendingSinceNs: 0,
+        lastAppliedWidth: initialWidth,
+        lastAppliedHeight: initialHeight,
+        lastAppliedDpiScaleMilli: initialDpiScaleMilli,
+        debounceNs: debounceNs)
+}

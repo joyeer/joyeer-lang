@@ -1,0 +1,220 @@
+// [MS-RDPEUDP] RDP-UDP Transport wire codec (big-endian / network byte order)
+// and noncopyable RdpUdpEndpoint over System.UdpSocket for Windows mstsc.exe
+// UDP multitransport ([MS-RDPEMT] + [MS-RDPEGFX]).
+
+import System
+
+public let rdpUdpDefaultMtu: UInt16 = 1232
+public let rdpUdpMinMtu: UInt16 = 1132
+public let rdpUdpMaxMtu: UInt16 = 1232
+
+// [MS-RDPEUDP] §2.2.2.1 RDPUDP_FEC_HEADER.uFlags
+public let rdpUdpFlagSyn: UInt16 = 0x0001
+public let rdpUdpFlagFin: UInt16 = 0x0002
+public let rdpUdpFlagAck: UInt16 = 0x0004
+public let rdpUdpFlagData: UInt16 = 0x0008
+public let rdpUdpFlagFec: UInt16 = 0x0010
+public let rdpUdpFlagCn: UInt16 = 0x0020
+public let rdpUdpFlagCwr: UInt16 = 0x0040
+public let rdpUdpFlagAckOfAcks: UInt16 = 0x0100
+public let rdpUdpFlagSynLossy: UInt16 = 0x0200
+public let rdpUdpFlagAckDelayed: UInt16 = 0x0400
+public let rdpUdpFlagCorrelationId: UInt16 = 0x0800
+public let rdpUdpFlagSynEx: UInt16 = 0x1000
+
+public let rdpUdpHeaderBytes: Int = 8
+public let rdpUdpSynPayloadBytes: Int = 8
+public let rdpUdpSourcePayloadHeaderBytes: Int = 8
+
+public struct RdpUdpHeader {
+    public let snSourceAck: UInt32
+    public let receiveWindowSize: UInt16
+    public let flags: UInt16
+}
+
+extension RdpUdpHeader: Equatable {}
+
+public struct RdpUdpSynData {
+    public let initialSeq: UInt32
+    public let upstreamMtu: UInt16
+    public let downstreamMtu: UInt16
+}
+
+extension RdpUdpSynData: Equatable {}
+
+public struct RdpUdpSourceData {
+    public let snCoded: UInt32
+    public let snSourceStart: UInt32
+    public let payload: [UInt8]
+}
+
+extension RdpUdpSourceData: Equatable {}
+
+public struct RdpUdpDatagram {
+    public let header: RdpUdpHeader
+    public let synData: Optional<RdpUdpSynData>
+    public let ackVector: [UInt8]
+    public let sourceData: Optional<RdpUdpSourceData>
+}
+
+extension RdpUdpDatagram: Equatable {}
+
+private func appendU32BE(out: inout [UInt8], value: UInt32) {
+    &out.append(element: ((value >> 24) & 0xFF) &as UInt8)
+    &out.append(element: ((value >> 16) & 0xFF) &as UInt8)
+    &out.append(element: ((value >> 8) & 0xFF) &as UInt8)
+    &out.append(element: (value & 0xFF) &as UInt8)
+}
+
+private func readU32BE(bytes: [UInt8], offset: Int): UInt32 {
+    let b0 = (bytes[offset] as UInt32) << 24
+    let b1 = (bytes[offset + 1] as UInt32) << 16
+    let b2 = (bytes[offset + 2] as UInt32) << 8
+    let b3 = bytes[offset + 3] as UInt32
+    return b0 | b1 | b2 | b3
+}
+
+public func encodeRdpUdpSyn(snSourceAck: UInt32, receiveWindowSize: UInt16,
+    flags: UInt16, syn: RdpUdpSynData, padToMtu: Bool = false): [UInt8] {
+    var out: [UInt8] = []
+    appendU32BE(out: &out, value: snSourceAck)
+    rdpAppendU16BE(out: &out, value: receiveWindowSize)
+    rdpAppendU16BE(out: &out, value: flags | rdpUdpFlagSyn)
+    appendU32BE(out: &out, value: syn.initialSeq)
+    rdpAppendU16BE(out: &out, value: syn.upstreamMtu)
+    rdpAppendU16BE(out: &out, value: syn.downstreamMtu)
+    if padToMtu {
+        let target = syn.upstreamMtu as Int
+        let curLen = out.count
+        if curLen < target {
+            rdpAppendZeros(out: &out, count: target - curLen)
+        }
+    }
+    return out
+}
+
+// Encodes an [MS-RDPEUDP] ACK and/or Source Data datagram (RDPUDP_FEC_HEADER +
+// optional RDPUDP_ACK_VECTOR_HEADER + optional RDPUDP_SOURCE_PAYLOAD_HEADER + payload).
+public func encodeRdpUdpPacket(header: RdpUdpHeader, ackVector: [UInt8],
+    sourceData: Optional<RdpUdpSourceData>): [UInt8] {
+    var flags = header.flags
+    if ackVector.count > 0 { flags = flags | rdpUdpFlagAck }
+    match sourceData {
+        .Some(_) => { flags = flags | rdpUdpFlagData },
+        .None => { },
+    }
+    var out: [UInt8] = []
+    appendU32BE(out: &out, value: header.snSourceAck)
+    rdpAppendU16BE(out: &out, value: header.receiveWindowSize)
+    rdpAppendU16BE(out: &out, value: flags)
+
+    if (flags & rdpUdpFlagAck) != 0 {
+        rdpAppendU16BE(out: &out, value: ackVector.count as UInt16)
+        rdpAppendBytes(out: &out, bytes: ackVector)
+        // [MS-RDPEUDP] §2.2.2.7: odd ACK vector sizes include 1 padding byte when DATA follows.
+        if (flags & rdpUdpFlagData) != 0 && (ackVector.count % 2) != 0 {
+            &out.append(element: 0)
+        }
+    }
+
+    match sourceData {
+        .Some(sd) => {
+            appendU32BE(out: &out, value: sd.snCoded)
+            appendU32BE(out: &out, value: sd.snSourceStart)
+            rdpAppendBytes(out: &out, bytes: sd.payload)
+        },
+        .None => { },
+    }
+    return out
+}
+
+// Parses an incoming [MS-RDPEUDP] datagram (SYN, SYN+ACK, ACK, or Source Data).
+public func parseRdpUdpDatagram(bytes: [UInt8]): Result<RdpUdpDatagram, RdpProtocolError> {
+    if bytes.count < rdpUdpHeaderBytes { return .Err(.Truncated) }
+    let snSourceAck = readU32BE(bytes: bytes, offset: 0)
+    let rwnd = rdpReadU16BE(bytes: bytes, offset: 4)
+    let flags = rdpReadU16BE(bytes: bytes, offset: 6)
+    let hdr = RdpUdpHeader(snSourceAck: snSourceAck, receiveWindowSize: rwnd, flags: flags)
+    var pos = rdpUdpHeaderBytes
+
+    var synData: Optional<RdpUdpSynData> = .None
+    if (flags & rdpUdpFlagSyn) != 0 {
+        if pos + rdpUdpSynPayloadBytes > bytes.count { return .Err(.Truncated) }
+        let initSeq = readU32BE(bytes: bytes, offset: pos)
+        let upMtu = rdpReadU16BE(bytes: bytes, offset: pos + 4)
+        let downMtu = rdpReadU16BE(bytes: bytes, offset: pos + 6)
+        if upMtu < rdpUdpMinMtu || upMtu > rdpUdpMaxMtu ||
+            downMtu < rdpUdpMinMtu || downMtu > rdpUdpMaxMtu {
+            return .Err(.InvalidPayload)
+        }
+        synData = .Some(RdpUdpSynData(initialSeq: initSeq, upstreamMtu: upMtu, downstreamMtu: downMtu))
+        return .Ok(RdpUdpDatagram(header: hdr, synData: synData, ackVector: [], sourceData: .None))
+    }
+
+    var ackVec: [UInt8] = []
+    if (flags & rdpUdpFlagAck) != 0 {
+        if pos + 2 > bytes.count { return .Err(.Truncated) }
+        let vecSize = rdpReadU16BE(bytes: bytes, offset: pos) as Int
+        pos = pos + 2
+        if pos + vecSize > bytes.count { return .Err(.Truncated) }
+        ackVec = rdpSliceBytes(bytes: bytes, start: pos, count: vecSize)
+        pos = pos + vecSize
+        if (flags & rdpUdpFlagData) != 0 && (vecSize % 2) != 0 {
+            pos = pos + 1
+        }
+    }
+
+    if (flags & rdpUdpFlagAckOfAcks) != 0 {
+        if pos + 4 > bytes.count { return .Err(.Truncated) }
+        pos = pos + 4
+    }
+
+    var srcData: Optional<RdpUdpSourceData> = .None
+    if (flags & rdpUdpFlagData) != 0 && (flags & rdpUdpFlagFec) == 0 {
+        if pos + rdpUdpSourcePayloadHeaderBytes > bytes.count { return .Err(.Truncated) }
+        let snCoded = readU32BE(bytes: bytes, offset: pos)
+        let snSourceStart = readU32BE(bytes: bytes, offset: pos + 4)
+        pos = pos + rdpUdpSourcePayloadHeaderBytes
+        let payload = rdpSliceBytes(bytes: bytes, start: pos, count: bytes.count - pos)
+        srcData = .Some(RdpUdpSourceData(snCoded: snCoded, snSourceStart: snSourceStart, payload: payload))
+    }
+
+    return .Ok(RdpUdpDatagram(header: hdr, synData: synData, ackVector: ackVec, sourceData: srcData))
+}
+
+// Noncopyable UDP endpoint over System.UdpSocket sized for 60 fps [MS-RDPEUDP] streaming.
+public struct RdpUdpEndpoint {
+    private var socket: UdpSocket
+
+    public borrowing func localPort(): Result<Int, NetworkError> {
+        return udpLocalPort(socket: self.socket)
+    }
+
+    public borrowing func send(bytes: [UInt8], address: String, port: Int): Result<Void, NetworkError> {
+        return udpSendTo(socket: self.socket, bytes: bytes, address: address, port: port)
+    }
+
+    public borrowing func receive(timeoutMillis: Int): Result<UdpDatagram, NetworkError> {
+        return udpReceiveFrom(socket: self.socket, maximumBytes: rdpUdpMaxMtu as Int, timeoutMillis: timeoutMillis)
+    }
+
+    public consuming func close(): Result<Void, NetworkError> {
+        return udpClose(socket: consume self.socket)
+    }
+}
+
+public func openRdpUdpEndpoint(address: String, port: Int,
+    bufferBytes: Int = 4194304): Result<RdpUdpEndpoint, NetworkError> {
+    var socket = udpBind(address: address, port: port)?
+    if bufferBytes > 0 {
+        match udpSetReceiveBufferSize(socket: &socket, sizeBytes: bufferBytes) {
+            .Ok(_) => { },
+            .Err(_) => { let _fb = udpSetReceiveBufferSize(socket: &socket, sizeBytes: 1048576) },
+        }
+        match udpSetSendBufferSize(socket: &socket, sizeBytes: bufferBytes) {
+            .Ok(_) => { },
+            .Err(_) => { let _fb = udpSetSendBufferSize(socket: &socket, sizeBytes: 1048576) },
+        }
+    }
+    return .Ok(RdpUdpEndpoint(socket: consume socket))
+}

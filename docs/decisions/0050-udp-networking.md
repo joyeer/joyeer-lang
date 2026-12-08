@@ -147,7 +147,6 @@ Add provisional IPv4 UDP networking to `System` as
 - **macOS ARM64 (2026-12-06, Apple Silicon, Darwin 27.2.0, MacOSX26.5.sdk,
   LLVM/LLD 22.1.8):** Debug (`macos-debug`) and Release (`macos-release`)
   passed `E2EUdpO0`, `E2EUdpO2`,
-  `ModuleServiceTest.TheSystemLibraryChecksForEveryTargetPlatform`, root
-  `fern test` 7/7 (including `SystemTests` UDP suite), and
-  `remote_desktop.transport.tests` 1/1.
+  `ModuleServiceTest.TheSystemLibraryChecksForEveryTargetPlatform`, and root
+  `fern test` 7/7 (including `SystemTests` UDP suite).
 - **Linux:** native execution validation pending.

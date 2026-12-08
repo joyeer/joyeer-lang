@@ -2,6 +2,6 @@ schema-version = 1
 
 [workspace]
 members = [
-    "protocol",
-    "tests/protocol",
+    "rdp/protocol",
+    "tests/rdp_wire",
 ]

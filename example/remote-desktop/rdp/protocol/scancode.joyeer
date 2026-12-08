@@ -1,8 +1,6 @@
 // PC AT XT Set-1 Scancode -> macOS Carbon/CoreGraphics CGKeyCode (kVK_*)
 // translation and live modifier tracking for RDP Fast-Path / Slow-Path input.
 
-import remote_desktop.transport
-
 public struct RdpModifierTracker {
     public var shiftDown: Bool
     public var ctrlDown: Bool

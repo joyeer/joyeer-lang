@@ -1,0 +1,8 @@
+schema-version = 1
+
+[module]
+name = "remote_desktop.rdp.wire.tests"
+kind = "test"
+output = "remote-desktop-rdp-wire-tests"
+sources = ["main.joyeer"]
+dependencies = ["remote_desktop.rdp.wire", "System", "Foundation"]

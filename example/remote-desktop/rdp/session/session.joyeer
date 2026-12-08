@@ -6,7 +6,6 @@
 
 import System
 import Foundation
-import remote_desktop.transport
 import remote_desktop.host.hal
 import remote_desktop.rdp.tls
 import remote_desktop.rdp.wire
