@@ -5,5 +5,5 @@ name = "remote_desktop.rdp.e2e"
 kind = "test"
 output = "remote-desktop-rdp-e2e"
 sources = ["main.joyeer"]
-path-dependencies = ["../../protocol", "../../host/hal", "../../rdp/tls", "../../rdp/protocol", "../../rdp/session"]
-dependencies = ["remote_desktop.transport", "remote_desktop.host.hal", "remote_desktop.rdp.tls", "remote_desktop.rdp.wire", "remote_desktop.rdp.session", "System", "Foundation"]
+path-dependencies = ["../../hal", "../../rdp/tls", "../../rdp/protocol", "../../rdp/session"]
+dependencies = ["remote_desktop.host.hal", "remote_desktop.rdp.tls", "remote_desktop.rdp.wire", "remote_desktop.rdp.session", "System", "Foundation"]

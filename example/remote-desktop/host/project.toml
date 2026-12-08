@@ -1,9 +1,0 @@
-schema-version = 1
-
-[module]
-name = "remote_desktop.host"
-kind = "bin"
-output = "remote-desktop-host"
-sources = ["main.joyeer"]
-path-dependencies = ["../protocol", "hal"]
-dependencies = ["remote_desktop.transport", "remote_desktop.host.hal", "System", "Foundation"]

@@ -1,11 +1,11 @@
 cmake_minimum_required(VERSION 3.20)
-project(JoyeerRemoteDesktopHAL LANGUAGES C)
+project(JoyeerRemoteDesktopMacOS LANGUAGES C)
 
 if(APPLE)
     enable_language(OBJC)
     add_library(JoyeerRemoteDesktopHostMacOS STATIC
-        host/hal/native/rd_host_macos.m
-        host/hal/native/rd_decoder_macos.m)
+        hal/native/rd_host_macos.m
+        hal/native/rd_decoder_macos.m)
     # -fmodules emits Mach-O LC_LINKER_OPTION entries for Apple frameworks so
     # ld64.lld resolves ScreenCaptureKit, VideoToolbox, CoreMedia, CoreVideo,
     # CoreGraphics, AppKit, Foundation, and IOSurface automatically.
@@ -15,11 +15,11 @@ if(APPLE)
         -Wall
         -Wextra)
     target_include_directories(JoyeerRemoteDesktopHostMacOS PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/host/hal/native")
+        "${CMAKE_CURRENT_SOURCE_DIR}/hal/native")
     set_target_properties(JoyeerRemoteDesktopHostMacOS PROPERTIES
-        ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/host/hal/native"
-        ARCHIVE_OUTPUT_DIRECTORY_DEBUG "${CMAKE_CURRENT_SOURCE_DIR}/host/hal/native"
-        ARCHIVE_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_SOURCE_DIR}/host/hal/native")
+        ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/hal/native"
+        ARCHIVE_OUTPUT_DIRECTORY_DEBUG "${CMAKE_CURRENT_SOURCE_DIR}/hal/native"
+        ARCHIVE_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_SOURCE_DIR}/hal/native")
 
     # RDP STARTTLS (TLS 1.2/1.3) transport archive bundled with static OpenSSL 3
     # so remote-desktop-rdp-server links self-contained without dylib search issues.
@@ -50,24 +50,6 @@ if(APPLE)
     else()
         message(WARNING "OpenSSL 3 static archives not found; skipping JoyeerRemoteDesktopTls.")
     endif()
-elseif(WIN32)
-    enable_language(CXX)
-    add_library(JoyeerRemoteDesktopClientWin32 STATIC
-        client/hal/native/rd_client_win32.cpp)
-    target_compile_definitions(JoyeerRemoteDesktopClientWin32 PRIVATE
-        WIN32_LEAN_AND_MEAN
-        NOMINMAX
-        UNICODE
-        _UNICODE)
-    target_include_directories(JoyeerRemoteDesktopClientWin32 PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/client/hal/native")
-    set_target_properties(JoyeerRemoteDesktopClientWin32 PROPERTIES
-        CXX_STANDARD 20
-        CXX_STANDARD_REQUIRED ON
-        MSVC_RUNTIME_LIBRARY MultiThreaded
-        ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/client/hal/native"
-        ARCHIVE_OUTPUT_DIRECTORY_DEBUG "${CMAKE_CURRENT_SOURCE_DIR}/client/hal/native"
-        ARCHIVE_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_SOURCE_DIR}/client/hal/native")
 else()
-    message(STATUS "Remote desktop native HALs target macOS (host) and Windows (client).")
+    message(STATUS "Joyeer macOS RDP Server native HALs are macOS-only (connect from Windows mstsc.exe).")
 endif()

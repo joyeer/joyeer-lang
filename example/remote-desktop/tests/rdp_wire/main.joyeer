@@ -1,0 +1,244 @@
+// Pure-Joyeer unit tests for the macOS RDP server protocol stack
+// ([MS-RDPBCGR], [MS-RDPEDYC], [MS-RDPEGFX], [MS-RDPEUDP] over System.udp*,
+// XT scancode key mapping, clipboard echo suppression, and resize debouncing).
+// Portable across macOS, Windows, and Linux without native HAL archives.
+
+import System
+import Foundation
+import remote_desktop.rdp.wire
+
+private func check(name: String, ok: Bool): Int {
+    if !ok {
+        print(value: "FAIL: " + name)
+        return 1
+    }
+    return 0
+}
+
+private func testX224AndMcs(): Int {
+    var failures = 0
+
+    // Standard X.224 CR with Cookie + RDP_NEG_REQ + trailing 36-byte RDP_CORRELATION_INFO.
+    var cr: [UInt8] = [0x3E, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x00]
+    let cookie = "Cookie: mstshash=joyeer\r\n".utf8()
+    rdpAppendBytes(out: &cr, bytes: cookie)
+    // RDP_NEG_REQ: type=1, flags=0x08 (CORRELATION_INFO_PRESENT), len=8, protos=SSL|HYBRID|HYBRID_EX (11)
+    &cr.append(element: 0x01)
+    &cr.append(element: 0x08)
+    rdpAppendU16LE(out: &cr, value: 8)
+    rdpAppendU32LE(out: &cr, value: rdpProtocolSsl | rdpProtocolHybrid | rdpProtocolHybridEx)
+    // 36-byte RDP_CORRELATION_INFO trailer
+    &cr.append(element: 0x06)
+    &cr.append(element: 0x00)
+    rdpAppendU16LE(out: &cr, value: 36)
+    rdpAppendZeros(out: &cr, count: 32)
+
+    match parseX224ConnectionRequest(tpktPayload: cr) {
+        .Ok(parsed) => {
+            failures = failures + check(name: "X.224 CR with Cookie + CORRELATION_INFO parsed",
+                ok: parsed.hasNegReq && (parsed.requestedProtocols & rdpProtocolSsl) != 0 && parsed.negFlags == 0x08)
+        },
+        .Err(_) => { failures = failures + check(name: "X.224 CR parse error", ok: false) },
+    }
+
+    // X.224 RDP_NEG_FAILURE builder.
+    let failPkt = buildX224NegotiationFailure(failureCode: rdpNegFailSslRequiredByServer)
+    failures = failures + check(name: "X.224 RDP_NEG_FAILURE format",
+        ok: failPkt.count == 19 && failPkt[5] == 0xD0 && failPkt[11] == 0x03 &&
+            rdpReadU32LE(bytes: failPkt, offset: 15) == rdpNegFailSslRequiredByServer)
+
+    // MCS Connect-Initial CS_CORE offsets (212 = serverSelectedProtocol, 226 = desktopScaleFactor).
+    let ciTpkt = buildMcsConnectInitialForTest(width: 2880, height: 1800, channelNames: ["cliprdr", "drdynvc"])
+    let ciMcs = rdpSliceBytes(bytes: ciTpkt, start: 7, count: ciTpkt.count - 7)
+    match parseMcsConnectInitial(mcsBytes: ciMcs) {
+        .Ok(cs) => {
+            failures = failures + check(name: "MCS CS_CORE width/height/scale/proto",
+                ok: cs.desktopWidth == 2880 && cs.desktopHeight == 1800 &&
+                    cs.desktopScaleFactor == 100 && cs.requestedProtocols == rdpProtocolSsl &&
+                    cs.channelNames.count == 2 && cs.channelNames[1] == "drdynvc")
+        },
+        .Err(_) => { failures = failures + check(name: "MCS Connect-Initial parse", ok: false) },
+    }
+
+    // DemandActive advertises CAPSTYPE_LARGE_POINTER (27) and uses server channel 1002.
+    let da = buildDemandActivePdu(userId: 1007, width: 2880, height: 1800)
+    failures = failures + check(name: "DemandActive uses mcsServerChannelId initiator",
+        ok: da.count > 200 && rdpReadU16BE(bytes: da, offset: 8) == (mcsServerChannelId - 1001))
+
+    return failures
+}
+
+private func testEgfxAndZgfx(): Int {
+    var failures = 0
+
+    // ZGFX single-segment uncompressed header uses 0xE0 0x04 (PACKET_COMPR_TYPE_RDP8).
+    let small: [UInt8] = [1, 2, 3, 4, 5, 6]
+    let zSmall = wrapZgfxUncompressed(payload: small)
+    failures = failures + check(name: "ZGFX single header 0xE0 0x04",
+        ok: zSmall.count == 8 && zSmall[0] == 0xE0 && zSmall[1] == 0x04)
+    failures = failures + check(name: "ZGFX single roundtrip",
+        ok: unwrapZgfxUncompressed(zgfx: zSmall) == .Some(small))
+
+    // ZGFX multipart (> 65535 bytes) roundtrip.
+    var large: [UInt8] = []
+    var i = 0
+    while i < 70000 {
+        &large.append(element: (i & 0xFF) &as UInt8)
+        i = i + 1
+    }
+    let zLarge = wrapZgfxUncompressed(payload: large)
+    failures = failures + check(name: "ZGFX multipart header 0xE1", ok: zLarge[0] == 0xE1)
+    match unwrapZgfxUncompressed(zgfx: zLarge) {
+        .Some(unwrapped) => {
+            failures = failures + check(name: "ZGFX multipart exact length and bytes",
+                ok: unwrapped.count == large.count && unwrapped[0] == 0 && unwrapped[69999] == large[69999])
+        },
+        .None => { failures = failures + check(name: "ZGFX multipart unwrap", ok: false) },
+    }
+
+    // Concatenated client EGFX PDUs (FrameAck #1 + FrameAck #2 in one DYNVC message).
+    var batch: [UInt8] = []
+    var fid: UInt32 = 1
+    while fid <= 2 {
+        rdpAppendU16LE(out: &batch, value: rdpgfxCmdFrameAck)
+        rdpAppendU16LE(out: &batch, value: 0)
+        rdpAppendU32LE(out: &batch, value: 20)
+        rdpAppendU32LE(out: &batch, value: 0)
+        rdpAppendU32LE(out: &batch, value: fid)
+        rdpAppendU32LE(out: &batch, value: fid)
+        fid = fid + 1
+    }
+    let pdus = parseEgfxClientPdus(bytes: batch)
+    failures = failures + check(name: "Concatenated EGFX FrameAck PDUs parsed",
+        ok: pdus.count == 2 &&
+            pdus[0] == .FrameAck(EgfxFrameAck(queueDepth: 0, frameId: 1, totalFramesDecoded: 1)) &&
+            pdus[1] == .FrameAck(EgfxFrameAck(queueDepth: 0, frameId: 2, totalFramesDecoded: 2)))
+
+    // Separate EGFX init sequence produces 3 ZGFX packets (CAPS_CONFIRM, RESET_GRAPHICS, CREATE+MAP).
+    let initPkts = buildEgfxInitPackets(
+        caps: EgfxSelectedCaps(version: rdpgfxCapVersion105, flags: 0, avc420Supported: true),
+        width: 2880, height: 1800)
+    failures = failures + check(name: "EGFX init emits 3 ZGFX packets with 0x04 header",
+        ok: initPkts.count == 3 && initPkts[0][1] == 0x04 && initPkts[1][1] == 0x04 && initPkts[2][1] == 0x04)
+
+    return failures
+}
+
+private func testScancodeAndErgonomics(): Int {
+    var failures = 0
+
+    var tracker = createRdpModifierTracker()
+    let ctrl = &tracker.applyScancode(code: 0x1D, extended: false, pressed: true, mode: .Productivity)
+    failures = failures + check(name: "Productivity Left Ctrl -> macOS Command",
+        ok: ctrl.valid && ctrl.keyCode == 0x37 && ctrl.modifiers == modFlagMeta)
+    let cKey = &tracker.applyScancode(code: 0x2E, extended: false, pressed: true, mode: .Productivity)
+    failures = failures + check(name: "Productivity Ctrl+C -> Cmd+C",
+        ok: cKey.valid && cKey.keyCode == 0x08 && cKey.modifiers == modFlagMeta)
+
+    var clip = createClipboardSyncState()
+    let c1 = &clip.onLocalChange(text: "hello-rdp")
+    let c2 = &clip.onLocalChange(text: "hello-rdp")
+    let c3 = &clip.onRemoteUpdate(text: "from-windows")
+    let c4 = &clip.onLocalChange(text: "from-windows")
+    failures = failures + check(name: "Clipboard echo suppression",
+        ok: c1 == .Some("hello-rdp") && c2 == .None && c3 == .Some("from-windows") && c4 == .None)
+
+    var resize = createResizeController(initialWidth: 1920, initialHeight: 1080,
+        initialDpiScaleMilli: 2000, debounceNs: 100000000)
+    &resize.request(logicalWidth: 2881, logicalHeight: 1801, dpiScaleMilli: 2000, nowNs: 100000000)
+    let early = &resize.pollReady(nowNs: 150000000)
+    let ready = &resize.pollReady(nowNs: 250000000)
+    failures = failures + check(name: "Resize debounces and aligns even dimensions",
+        ok: early == .None && ready == .Some(DisplayResizeRequest(
+            logicalWidth: 2880, logicalHeight: 1800, dpiScaleMilli: 2000)))
+
+    return failures
+}
+
+private func testRdpUdpCodecAndLoopback(): Result<Int, NetworkError> {
+    var failures = 0
+
+    // 1. [MS-RDPEUDP] SYN datagram padded to 1232B MTU.
+    let syn = RdpUdpSynData(initialSeq: 0x00000042, upstreamMtu: rdpUdpDefaultMtu, downstreamMtu: rdpUdpDefaultMtu)
+    let synBytes = encodeRdpUdpSyn(snSourceAck: 0xFFFFFFFF, receiveWindowSize: 64,
+        flags: rdpUdpFlagSynLossy, syn: syn, padToMtu: true)
+    failures = failures + check(name: "MS-RDPEUDP SYN padded to 1232B", ok: synBytes.count == 1232)
+    match parseRdpUdpDatagram(bytes: synBytes) {
+        .Ok(dg) => {
+            failures = failures + check(name: "MS-RDPEUDP SYN roundtrip",
+                ok: dg.header.snSourceAck == 0xFFFFFFFF && dg.header.receiveWindowSize == 64 &&
+                    (dg.header.flags & rdpUdpFlagSyn) != 0 && dg.synData == .Some(syn))
+        },
+        .Err(_) => { failures = failures + check(name: "MS-RDPEUDP SYN parse", ok: false) },
+    }
+
+    // 2. Real System.udp* loopback: client SYN -> server SYN+ACK -> client Source Data + ACK vector.
+    let serverEp = openRdpUdpEndpoint(address: "127.0.0.1", port: 0)?
+    let serverPort = serverEp.localPort()?
+    let clientEp = openRdpUdpEndpoint(address: "127.0.0.1", port: 0)?
+
+    clientEp.send(bytes: synBytes, address: "127.0.0.1", port: serverPort)?
+    let rxSyn = serverEp.receive(timeoutMillis: 2000)?
+    match parseRdpUdpDatagram(bytes: rxSyn.bytes) {
+        .Ok(parsedSyn) => {
+            failures = failures + check(name: "Loopback UDP received SYN",
+                ok: parsedSyn.synData == .Some(syn))
+            // Server replies SYN+ACK.
+            let srvSyn = RdpUdpSynData(initialSeq: 1000, upstreamMtu: rdpUdpDefaultMtu, downstreamMtu: rdpUdpDefaultMtu)
+            let synAck = encodeRdpUdpSyn(snSourceAck: syn.initialSeq, receiveWindowSize: 128,
+                flags: rdpUdpFlagAck, syn: srvSyn, padToMtu: false)
+            serverEp.send(bytes: synAck, address: rxSyn.address, port: rxSyn.port)?
+        },
+        .Err(_) => { failures = failures + check(name: "Loopback UDP parse SYN", ok: false) },
+    }
+
+    let rxSynAck = clientEp.receive(timeoutMillis: 2000)?
+    match parseRdpUdpDatagram(bytes: rxSynAck.bytes) {
+        .Ok(parsedAck) => {
+            failures = failures + check(name: "Loopback UDP received SYN+ACK",
+                ok: parsedAck.header.snSourceAck == syn.initialSeq &&
+                    (parsedAck.header.flags & (rdpUdpFlagSyn | rdpUdpFlagAck)) == (rdpUdpFlagSyn | rdpUdpFlagAck))
+        },
+        .Err(_) => { failures = failures + check(name: "Loopback UDP parse SYN+ACK", ok: false) },
+    }
+
+    // Client sends DATA + odd-length ACK vector (verifies 1-byte padding alignment).
+    let payload: [UInt8] = [0x16, 0xFE, 0xFD, 0x00, 0x01]
+    let dataPkt = encodeRdpUdpPacket(
+        header: RdpUdpHeader(snSourceAck: 1000, receiveWindowSize: 64, flags: rdpUdpFlagAck | rdpUdpFlagData),
+        ackVector: [0x01],
+        sourceData: .Some(RdpUdpSourceData(snCoded: 0x43, snSourceStart: 0x43, payload: payload)))
+    clientEp.send(bytes: dataPkt, address: "127.0.0.1", port: serverPort)?
+    let rxData = serverEp.receive(timeoutMillis: 2000)?
+    match parseRdpUdpDatagram(bytes: rxData.bytes) {
+        .Ok(parsedData) => {
+            failures = failures + check(name: "Loopback UDP DATA + odd ACK vector roundtrip",
+                ok: parsedData.ackVector == [0x01] &&
+                    parsedData.sourceData == .Some(RdpUdpSourceData(
+                        snCoded: 0x43, snSourceStart: 0x43, payload: payload)))
+        },
+        .Err(_) => { failures = failures + check(name: "Loopback UDP parse DATA", ok: false) },
+    }
+
+    let _c1 = consume clientEp.close()
+    let _c2 = consume serverEp.close()
+    return .Ok(failures)
+}
+
+func main(args: [String]): Int {
+    var failures = 0
+    failures = failures + testX224AndMcs()
+    failures = failures + testEgfxAndZgfx()
+    failures = failures + testScancodeAndErgonomics()
+    failures = failures + match testRdpUdpCodecAndLoopback() {
+        .Ok(f) => f,
+        .Err(_) => {
+            print(value: "FAIL: System UDP loopback error in rdp_wire tests")
+            1
+        },
+    }
+    if failures == 0 {
+        print(value: "remote_desktop.rdp.wire tests passed")
+    }
+    return failures
+}
